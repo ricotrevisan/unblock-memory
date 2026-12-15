@@ -10,8 +10,8 @@ import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import { ErrorCodes } from "openclaw/plugin-sdk/gateway-runtime";
 import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
-import { EXTRACTION_INPUT_TARGET, EXTRACTION_VERSION, extractWithDecisionModel, validateExtractedMemories, type ExtractionMessage, type MemoryProposal } from "../src/extraction-model.js";
-import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, readExtractedKeys, readExtractedRecords, type ExtractionSession } from "../src/extraction-store.js";
+import { emptyProposalDrops, EXTRACTION_INPUT_TARGET, EXTRACTION_VERSION, extractWithDecisionModel, validateExtractedMemories, type ExtractionMessage, type MemoryProposal } from "../src/extraction-model.js";
+import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, extractionReport, ExtractionStore, readExtractedKeys, readExtractedRecords, type ExtractionSession } from "../src/extraction-store.js";
 import { extractionRunFingerprint, runExtraction } from "../src/extraction-worker.js";
 import { readExtractionPage, type ExtractionPage } from "../src/extraction-source.js";
 import { registerExtraction } from "../src/extraction-runtime.js";
@@ -1696,4 +1696,127 @@ test("an unchanged complete session skips the checkpoint write; policy, backfill
     assert.equal(store.isUnchangedSession({ ...meta, sessionId: "missing" }, owner, completeRevision, fp), false);
     store.release(owner);
   } finally { store.close(); }
+});
+
+test("proposal drops are counted by the stage that stopped each item", async t => {
+  const question: ExtractionMessage = { id: "q", speaker: "Bill", role: "assistant", text: "Is your favorite color blue?", timestamp: 1000 };
+  const answer: ExtractionMessage = { ...messages[0]!, text: "No, it is red. I also like jazz.", timestamp: 2000 };
+  let reply: (state: string) => object = () => ({});
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { state, model } = JSON.parse(String(init.body));
+    return Response.json({ model, answers: { memories: reply(state) } });
+  });
+  const params = { messages: [question, answer], newIds: ["m1"], apiKey: "test", signal: signal(),
+    maxFactChars: 0, maxQuoteChars: 0, maxEvidencePerProposal: 0 };
+  const spanned = (state: string) => {
+    const start = state.indexOf(question.text);
+    const end = state.indexOf("No, it is red.") + "No, it is red.".length;
+    return {
+      value: ["resolved exchange", question.text, "I also like jazz.", "duplicate", 42, "  "],
+      spans: [[start, end], [start, start + question.text.length], [end + 1, end + 18], [start, end], [start, end], [start, end]],
+      confidences: [0.99, 0.99, 0.49, 0.99, 0.99, 0.99],
+    };
+  };
+  const run = async (overrides: object = {}) => {
+    const drops = emptyProposalDrops();
+    const proposals = await extractWithDecisionModel({ ...params, ...overrides }, undefined, drops);
+    return { proposals: proposals.length, drops };
+  };
+
+  reply = spanned;
+  assert.deepEqual(await run(), { proposals: 1, drops: { ...emptyProposalDrops(),
+    returned: 6, blank: 2, lowConfidence: 1, noNewEvidence: 1, duplicate: 1 } });
+  assert.deepEqual(await run({ maxEvidencePerProposal: 1 }), { proposals: 0, drops: { ...emptyProposalDrops(),
+    returned: 6, blank: 2, lowConfidence: 1, noNewEvidence: 1, evidenceLimits: 2 } },
+    "a two-quote exchange over the evidence limit is counted there, before the duplicate check");
+
+  reply = () => ({ value: ["No, it is red.", "I also like jazz.", "Bek prefers tea."], confidences: [0.9, 0.9, 0.9] });
+  assert.deepEqual(await run(), { proposals: 2, drops: { ...emptyProposalDrops(), returned: 3, unmappedQuote: 1 } },
+    "an item whose text is in no new message has no quote to cite");
+  assert.deepEqual(await run({ maxProposals: 1 }), { proposals: 1, drops: { ...emptyProposalDrops(), returned: 3, overCap: 2 } },
+    "items after the proposal cap are counted, not examined");
+
+  reply = () => ({ value: [], p_null: 1 });
+  assert.deepEqual(await run(), { proposals: 0, drops: emptyProposalDrops() }, "an empty answer is distinguishable from an answer that was all dropped");
+  assert.deepEqual((await extractWithDecisionModel(params)), [], "callers that do not ask for counts are unaffected");
+});
+
+test("each committed chunk records where its candidates stopped, without their text", async t => {
+  const f = await fixture(t);
+  const source = ["likes red", "ships on Friday", "maybe likes jazz", "is the tech lead", "prefers tea"].map((text, i) =>
+    ({ ...messages[0]!, id: `m${i + 1}`, text: `Bek ${text}.`, timestamp: (i + 1) * 1000 }));
+  const proposals = source.map(message => ({ text: `SECRET-FACT ${message.text}`, replaces: null, evidence: [{ messageId: message.id, quote: message.text }] }));
+  const judged = (supported: number, useful: number, accepted = false) => ({ accepted, reason: "judged" as const,
+    scores: { supported, useful }, thresholds: { minSupport: 0.9, minRetention: 0.9 } });
+  const result = await runExtraction({ config: config(), storePath: f.storePath, agentId: "main", agentName: "Bill",
+    sessions: () => [session], since: 0, signal: signal(), readPage: async () => page("c1", source),
+    extract: async (_params, _tokens, drops) => {
+      Object.assign(drops!, { returned: 9, lowConfidence: 3, noNewEvidence: 1 });
+      return proposals;
+    },
+    validate: async () => [
+      judged(0.99, 0.97, true),
+      judged(0.99, 0.6124),          // lasting-fact gate
+      judged(0.55, 0.99),            // support gate
+      judged(0.95, 0.95),            // both scores clear, but the support choice was not "supported"
+      { accepted: false, reason: "invalid_evidence" as const },
+    ],
+  });
+  assert.deepEqual(result, { status: "completed", processed: 1, accepted: 1, rejected: 4, unchanged: 0, failed: 0 },
+    "the run result keeps its shape");
+
+  const store = new ExtractionStore(f.storePath);
+  try {
+    const rows = store.db.prepare("SELECT session_id,prompt_version,stats FROM extraction_funnel").all();
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]!.session_id, session.sessionId);
+    assert.equal(rows[0]!.prompt_version, EXTRACTION_VERSION);
+    assert.doesNotMatch(String(rows[0]!.stats), /SECRET-FACT|Bek |Friday|jazz/u, "counts and scores only");
+    const expected = {
+      retentionDays: 90, chunks: 1, sessions: 1, newMessages: 5, returned: 9,
+      dropped: { blank: 0, lowConfidence: 3, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 1, duplicate: 0, overCap: 0 },
+      proposed: 5,
+      rejected: { invalidEvidence: 1, stateTooLarge: 0, supportBelowThreshold: 1, retentionBelowThreshold: 1, notSupported: 1, evidenceUnavailable: 0 },
+      accepted: 1, written: 1,
+      rejectedScores: { judged: 3, supported: { min: 0.55, median: 0.95, max: 0.99 }, useful: { min: 0.612, median: 0.95, max: 0.99 },
+        // 0.55/0.99 passes from 0.5 down; 0.99/0.612 from 0.6 down. The "not supported" choice never counts.
+        wouldPassAt: { "0.8": 0, "0.7": 0, "0.6": 1, "0.5": 2 } },
+    };
+    assert.partialDeepStrictEqual(store.report().funnel, expected);
+    assert.partialDeepStrictEqual(extractionReport(store.db), { funnel: expected });
+    const firstPage = extractionReport(store.db, 1) as { next?: string; funnel?: unknown };
+    assert.ok(firstPage.funnel, "the paginated report sends the summary with its first page");
+    assert.equal("funnel" in extractionReport(store.db, 1, firstPage.next), false, "and not again on later pages");
+  } finally { store.close(); }
+});
+
+test("funnel rows expire after 90 days and a chunk that fails is not counted", async t => {
+  const f = await fixture(t);
+  const store = new ExtractionStore(f.storePath);
+  try {
+    store.db.prepare("INSERT INTO extraction_funnel(session_id,processed_at,prompt_version,stats) VALUES('old',?,'v','{}')")
+      .run(Date.now() - 91 * 24 * 60 * 60 * 1000);
+    store.db.prepare("INSERT INTO extraction_funnel(session_id,processed_at,prompt_version,stats) VALUES('recent',?,'v','{}')")
+      .run(Date.now() - 89 * 24 * 60 * 60 * 1000);
+  } finally { store.close(); }
+  const run = (validate: Parameters<typeof runExtraction>[0]["validate"], cursor: string) => runExtraction({ config: config(),
+    storePath: f.storePath, agentId: "main", agentName: "Bill", sessions: () => [{ ...session, sourceRevision: cursor }], since: 0,
+    signal: signal(), readPage: async () => page(cursor), extract: async () => [proposal], validate });
+
+  const failed = await run(async () => { throw new Error("validator down"); }, "c1");
+  assert.equal(failed.failed, 1);
+  const after = new ExtractionStore(f.storePath);
+  try {
+    assert.deepEqual(after.db.prepare("SELECT session_id FROM extraction_funnel ORDER BY id").all().map(row => row.session_id), ["old", "recent"],
+      "a failed chunk is uncommitted, so it adds no funnel row and prunes nothing");
+  } finally { after.close(); }
+
+  assert.equal((await run(acceptAll, "c1")).accepted, 1);
+  const done = new ExtractionStore(f.storePath);
+  try {
+    assert.deepEqual(done.db.prepare("SELECT session_id FROM extraction_funnel ORDER BY id").all().map(row => row.session_id), ["recent", session.sessionId]);
+    assert.equal(done.report().funnel?.chunks, 2, "a row with no counts is tolerated and still counts as a chunk");
+    done.db.exec("DROP TABLE extraction_funnel");
+    assert.equal("funnel" in extractionReport(done.db), false, "a store without the table reports as before");
+  } finally { done.close(); }
 });

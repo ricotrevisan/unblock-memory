@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, requireRegularFile, tableExists } from "./memory-database.js";
-import type { ExtractionMessage, MemoryProposal } from "./extraction-model.js";
+import type { ExtractionMessage, MemoryProposal, ProposalDrops } from "./extraction-model.js";
 import type { SessionMetadata } from "./session-projector.js";
 import { jsonHash } from "./json-hash.js";
 
@@ -14,6 +14,94 @@ export type ExtractionSession = SessionMetadata & {
 type Checkpoint = { cursor: string | null; context: ExtractionMessage[]; since: number; completeRevision: string | null; policyFingerprint: string | null };
 export type ExtractedRecord = { id: string; revision: number; text: string; sessionId: string;
   observedAt: number; evidence: MemoryProposal["evidence"]; metadata: ExtractionSession; judgment: unknown };
+
+/** Proposals that reached validation and were not stored, by the first gate that stopped them. */
+export type ValidationRejections = {
+  invalidEvidence: number;
+  stateTooLarge: number;
+  supportBelowThreshold: number;
+  retentionBelowThreshold: number;
+  /** Both scores cleared their thresholds but the model's support choice was not `supported`. */
+  notSupported: number;
+  /** Accepted by the validator, then a cited message was missing from the chunk. */
+  evidenceUnavailable: number;
+};
+/** `[supported, useful, gate]` of one judged rejection: `s` support, `r` retention, `n` not supported. */
+export type RejectedScore = [supported: number, useful: number, gate: "s" | "r" | "n"];
+/** What one committed chunk did at each stage. Counts and scores only: no transcript, quote or proposal text. */
+export type ExtractionFunnel = {
+  newMessages: number;
+  drops: ProposalDrops;
+  proposed: number;
+  rejections: ValidationRejections;
+  rejectedScores: RejectedScore[];
+  accepted: number;
+};
+const FUNNEL_RETENTION_DAYS = 90;
+const FUNNEL_RETENTION_MS = FUNNEL_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+/** Thresholds at which the report says how many threshold rejections would have passed. */
+const FUNNEL_WHAT_IF_THRESHOLDS = [0.8, 0.7, 0.6, 0.5] as const;
+
+function addCounts<T extends Record<string, number>>(total: T, part: Partial<Record<keyof T, unknown>> | undefined): void {
+  for (const key of Object.keys(total) as (keyof T)[]) {
+    const value = part?.[key];
+    if (typeof value === "number" && Number.isFinite(value)) total[key] = (total[key] + value) as T[keyof T];
+  }
+}
+
+function spread(values: readonly number[]) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return { min: sorted[0]!, median: sorted[Math.floor(sorted.length / 2)]!, max: sorted.at(-1)! };
+}
+
+/**
+ * Totals of the per-chunk funnel rows: where candidate facts stopped between the model's answer and storage.
+ * Read-only. Absent on a store that predates the table or has not committed a chunk since.
+ */
+function extractionFunnelSummary(db: DatabaseSync) {
+  if (!tableExists(db, "extraction_funnel")) return undefined;
+  const rows = db.prepare("SELECT session_id,processed_at,stats FROM extraction_funnel ORDER BY id").all();
+  if (!rows.length) return undefined;
+  const totals = { newMessages: 0, proposed: 0, accepted: 0, written: 0 };
+  const dropped: ProposalDrops = { returned: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0,
+    noNewEvidence: 0, duplicate: 0, overCap: 0 };
+  const rejected: ValidationRejections = { invalidEvidence: 0, stateTooLarge: 0, supportBelowThreshold: 0,
+    retentionBelowThreshold: 0, notSupported: 0, evidenceUnavailable: 0 };
+  const scores: RejectedScore[] = [];
+  const sessions = new Set<string>();
+  for (const row of rows) {
+    sessions.add(String(row.session_id));
+    const stats = JSON.parse(String(row.stats)) as Partial<ExtractionFunnel> & { written?: number };
+    addCounts(totals, stats);
+    addCounts(dropped, stats.drops);
+    addCounts(rejected, stats.rejections);
+    if (Array.isArray(stats.rejectedScores)) scores.push(...stats.rejectedScores);
+  }
+  const { returned, ...droppedByReason } = dropped;
+  const thresholdRejections = scores.filter(([, , gate]) => gate !== "n");
+  return {
+    since: new Date(Number(rows[0]!.processed_at)).toISOString(),
+    until: new Date(Number(rows.at(-1)!.processed_at)).toISOString(),
+    retentionDays: FUNNEL_RETENTION_DAYS,
+    chunks: rows.length,
+    sessions: sessions.size,
+    newMessages: totals.newMessages,
+    returned,
+    dropped: droppedByReason,
+    proposed: totals.proposed,
+    rejected,
+    accepted: totals.accepted,
+    written: totals.written,
+    ...(scores.length ? { rejectedScores: {
+      judged: scores.length,
+      supported: spread(scores.map(([supported]) => supported)),
+      useful: spread(scores.map(([, useful]) => useful)),
+      // Had both thresholds been this value, this many of the threshold rejections would have been stored.
+      wouldPassAt: Object.fromEntries(FUNNEL_WHAT_IF_THRESHOLDS.map(threshold => [String(threshold),
+        thresholdRejections.filter(([supported, useful]) => supported >= threshold && useful >= threshold).length])),
+    } } : {}),
+  };
+}
 
 export class ExtractionLeaseLostError extends Error {
   constructor() {
@@ -196,20 +284,23 @@ export function extractionReport(db: DatabaseSync, limit = 0, cursor?: string) {
     const sessionAfter = after && "sessionId" in after ? after.sessionId : undefined;
     const memories = sessionAfter !== undefined ? [] : selectRecords(db, undefined, undefined,
       { limit: limit ? probe(limit) : -1, after: after && "observedAt" in after ? after : undefined });
+    // The funnel is a fixed-size summary: send it once, with the first page.
+    const summary = after === undefined ? extractionFunnelSummary(db) : undefined;
+    const funnel = summary ? { funnel: summary } : {};
     if (limit && memories.length > limit) {
       memories.pop();
       const { observedAt, id } = memories.at(-1)!;
-      return { memories, sessions: [], next: encode({ observedAt, id }) };
+      return { memories, sessions: [], ...funnel, next: encode({ observedAt, id }) };
     }
     const remaining = limit - memories.length;
     const sessions = db.prepare(`SELECT session_id,updated_at,error,cursor IS NOT NULL AS checkpointed FROM extraction_sessions
       ${sessionAfter !== undefined ? "WHERE session_id>?" : ""} ORDER BY session_id LIMIT ?`)
       .all(...(sessionAfter !== undefined ? [sessionAfter] : []), limit ? probe(remaining) : -1);
-    if (!limit || sessions.length <= remaining) return { memories, sessions };
+    if (!limit || sessions.length <= remaining) return { memories, sessions, ...funnel };
     sessions.pop();
     const session = sessions.at(-1);
     // If memories used the entire page, resume immediately before the first session.
-    return { memories, sessions, next: encode({ sessionId: session ? String(session.session_id) : "" }) };
+    return { memories, sessions, ...funnel, next: encode({ sessionId: session ? String(session.session_id) : "" }) };
   });
 }
 
@@ -257,6 +348,11 @@ export class ExtractionStore {
         id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL
       ) STRICT;
       INSERT OR IGNORE INTO extraction_fact_set VALUES(1, lower(hex(randomblob(16))));
+      CREATE TABLE IF NOT EXISTS extraction_funnel (
+        id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, processed_at INTEGER NOT NULL,
+        prompt_version TEXT NOT NULL, stats TEXT NOT NULL CHECK(json_valid(stats))
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS extraction_funnel_time ON extraction_funnel(processed_at);
       CREATE TRIGGER IF NOT EXISTS extraction_fact_insert AFTER INSERT ON extracted_memories
       WHEN NEW.status='active' BEGIN
         UPDATE extraction_fact_set SET revision=lower(hex(randomblob(16))) WHERE id=1;
@@ -432,7 +528,9 @@ export class ExtractionStore {
   }
   commit(params: { session: ExtractionSession; expected: string | null; cursor: string; context: ExtractionMessage[];
     accepted: { proposal: MemoryProposal; observedAt: number; judgment: unknown }[]; owner: string; version: string;
-    replayedFences?: readonly string[]; completeRevision?: string; policyFingerprint?: string }) {
+    replayedFences?: readonly string[]; completeRevision?: string; policyFingerprint?: string;
+    /** Stage counts for this chunk, stored with the checkpoint so a failed or retried chunk is never counted twice. */
+    funnel?: ExtractionFunnel }) {
     return immediateTransaction(this.db, () => {
       let written = 0;
       this.renew(params.owner);
@@ -459,6 +557,12 @@ export class ExtractionStore {
       if (advanced || written) fences.add(params.cursor);
       this.db.prepare("UPDATE extraction_sessions SET cursor=?,context=?,updated_at=?,complete_revision=?,policy_fingerprint=?,source_fences=?,error=NULL WHERE session_id=?")
         .run(params.cursor, JSON.stringify(params.context), Date.now(), params.completeRevision ?? null, nextPolicy, JSON.stringify([...fences]), params.session.sessionId);
+      if (params.funnel) {
+        const now = Date.now();
+        this.db.prepare("DELETE FROM extraction_funnel WHERE processed_at<?").run(now - FUNNEL_RETENTION_MS);
+        this.db.prepare("INSERT INTO extraction_funnel(session_id,processed_at,prompt_version,stats) VALUES(?,?,?,?)")
+          .run(params.session.sessionId, now, params.version, JSON.stringify({ ...params.funnel, written }));
+      }
       return written;
     });
   }
@@ -475,6 +579,8 @@ export class ExtractionStore {
     });
   }
   report() {
-    return { memories: this.records(), sessions: this.db.prepare("SELECT session_id,updated_at,error,cursor IS NOT NULL AS checkpointed FROM extraction_sessions").all() };
+    const funnel = extractionFunnelSummary(this.db);
+    return { memories: this.records(), sessions: this.db.prepare("SELECT session_id,updated_at,error,cursor IS NOT NULL AS checkpointed FROM extraction_sessions").all(),
+      ...(funnel ? { funnel } : {}) };
   }
 }

@@ -12,13 +12,50 @@ export declare function sinceParam(params: Record<string, unknown>, key: string,
 export declare function enumParam<T extends string>(params: Record<string, unknown>, key: string, values: readonly T[]): T | undefined;
 export declare const oodaResponseCohort: (config: UnblockMemoryConfig) => string;
 export declare function readOodaReport(method: OfflineMethod, env: AgentEnv, config: UnblockMemoryConfig, params: Record<string, unknown>, offline: boolean): {
+    funnel: {
+        rejectedScores?: {
+            judged: number;
+            supported: {
+                min: number;
+                median: number;
+                max: number;
+            };
+            useful: {
+                min: number;
+                median: number;
+                max: number;
+            };
+            wouldPassAt: {
+                [k: string]: number;
+            };
+        } | undefined;
+        since: string;
+        until: string;
+        retentionDays: number;
+        chunks: number;
+        sessions: number;
+        newMessages: number;
+        returned: number;
+        dropped: {
+            blank: number;
+            lowConfidence: number;
+            unmappedQuote: number;
+            evidenceLimits: number;
+            noNewEvidence: number;
+            duplicate: number;
+            overCap: number;
+        };
+        proposed: number;
+        rejected: import("./extraction-store.js").ValidationRejections;
+        accepted: number;
+        written: number;
+    };
     memories: import("./extraction-store.js").ExtractedRecord[];
     sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
-    next?: undefined;
 } | {
+    funnel?: undefined;
     memories: import("./extraction-store.js").ExtractedRecord[];
     sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
-    next: string;
 } | {
     status: string;
 } | Record<string, unknown>[] | {

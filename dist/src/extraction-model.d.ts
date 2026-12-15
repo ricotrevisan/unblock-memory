@@ -39,7 +39,24 @@ type ProposeParams = {
     signal: AbortSignal;
     timeoutMs?: number;
 } & ExtractionProposalLimits;
-export declare function extractWithDecisionModel(params: ProposeParams, budgetedTokens?: number): Promise<MemoryProposal[]>;
+/** Why items the model returned never became proposals. Counts only: a dropped item's text is not kept anywhere. */
+export type ProposalDrops = {
+    /** Items in the model's answer, before any filtering. */
+    returned: number;
+    blank: number;
+    lowConfidence: number;
+    /** No quote could be located in the transcript for the item. */
+    unmappedQuote: number;
+    /** More quotes than `maxEvidencePerProposal`, a quote over `maxQuoteChars`, or a lone surrogate. */
+    evidenceLimits: number;
+    /** Every quote came from context; none from a message new to this chunk. */
+    noNewEvidence: number;
+    duplicate: number;
+    /** Left unexamined once `maxProposals` was reached. */
+    overCap: number;
+};
+export declare const emptyProposalDrops: () => ProposalDrops;
+export declare function extractWithDecisionModel(params: ProposeParams, budgetedTokens?: number, drops?: ProposalDrops): Promise<MemoryProposal[]>;
 type ValidationThresholds = Pick<ExtractionConfig, "minSupport" | "minRetention">;
 type ValidationJudgment = {
     accepted: false;

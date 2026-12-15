@@ -4,6 +4,72 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, requireRegularFile, tableExists } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
+const FUNNEL_RETENTION_DAYS = 90;
+const FUNNEL_RETENTION_MS = FUNNEL_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+/** Thresholds at which the report says how many threshold rejections would have passed. */
+const FUNNEL_WHAT_IF_THRESHOLDS = [0.8, 0.7, 0.6, 0.5];
+function addCounts(total, part) {
+    for (const key of Object.keys(total)) {
+        const value = part?.[key];
+        if (typeof value === "number" && Number.isFinite(value))
+            total[key] = (total[key] + value);
+    }
+}
+function spread(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    return { min: sorted[0], median: sorted[Math.floor(sorted.length / 2)], max: sorted.at(-1) };
+}
+/**
+ * Totals of the per-chunk funnel rows: where candidate facts stopped between the model's answer and storage.
+ * Read-only. Absent on a store that predates the table or has not committed a chunk since.
+ */
+function extractionFunnelSummary(db) {
+    if (!tableExists(db, "extraction_funnel"))
+        return undefined;
+    const rows = db.prepare("SELECT session_id,processed_at,stats FROM extraction_funnel ORDER BY id").all();
+    if (!rows.length)
+        return undefined;
+    const totals = { newMessages: 0, proposed: 0, accepted: 0, written: 0 };
+    const dropped = { returned: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0,
+        noNewEvidence: 0, duplicate: 0, overCap: 0 };
+    const rejected = { invalidEvidence: 0, stateTooLarge: 0, supportBelowThreshold: 0,
+        retentionBelowThreshold: 0, notSupported: 0, evidenceUnavailable: 0 };
+    const scores = [];
+    const sessions = new Set();
+    for (const row of rows) {
+        sessions.add(String(row.session_id));
+        const stats = JSON.parse(String(row.stats));
+        addCounts(totals, stats);
+        addCounts(dropped, stats.drops);
+        addCounts(rejected, stats.rejections);
+        if (Array.isArray(stats.rejectedScores))
+            scores.push(...stats.rejectedScores);
+    }
+    const { returned, ...droppedByReason } = dropped;
+    const thresholdRejections = scores.filter(([, , gate]) => gate !== "n");
+    return {
+        since: new Date(Number(rows[0].processed_at)).toISOString(),
+        until: new Date(Number(rows.at(-1).processed_at)).toISOString(),
+        retentionDays: FUNNEL_RETENTION_DAYS,
+        chunks: rows.length,
+        sessions: sessions.size,
+        newMessages: totals.newMessages,
+        returned,
+        dropped: droppedByReason,
+        proposed: totals.proposed,
+        rejected,
+        accepted: totals.accepted,
+        written: totals.written,
+        ...(scores.length ? { rejectedScores: {
+                judged: scores.length,
+                supported: spread(scores.map(([supported]) => supported)),
+                useful: spread(scores.map(([, useful]) => useful)),
+                // Had both thresholds been this value, this many of the threshold rejections would have been stored.
+                wouldPassAt: Object.fromEntries(FUNNEL_WHAT_IF_THRESHOLDS.map(threshold => [String(threshold),
+                    thresholdRejections.filter(([supported, useful]) => supported >= threshold && useful >= threshold).length])),
+            } } : {}),
+    };
+}
 export class ExtractionLeaseLostError extends Error {
     constructor() {
         super("Extraction lease lost");
@@ -158,21 +224,24 @@ export function extractionReport(db, limit = 0, cursor) {
     return readTransaction(db, () => {
         const sessionAfter = after && "sessionId" in after ? after.sessionId : undefined;
         const memories = sessionAfter !== undefined ? [] : selectRecords(db, undefined, undefined, { limit: limit ? probe(limit) : -1, after: after && "observedAt" in after ? after : undefined });
+        // The funnel is a fixed-size summary: send it once, with the first page.
+        const summary = after === undefined ? extractionFunnelSummary(db) : undefined;
+        const funnel = summary ? { funnel: summary } : {};
         if (limit && memories.length > limit) {
             memories.pop();
             const { observedAt, id } = memories.at(-1);
-            return { memories, sessions: [], next: encode({ observedAt, id }) };
+            return { memories, sessions: [], ...funnel, next: encode({ observedAt, id }) };
         }
         const remaining = limit - memories.length;
         const sessions = db.prepare(`SELECT session_id,updated_at,error,cursor IS NOT NULL AS checkpointed FROM extraction_sessions
       ${sessionAfter !== undefined ? "WHERE session_id>?" : ""} ORDER BY session_id LIMIT ?`)
             .all(...(sessionAfter !== undefined ? [sessionAfter] : []), limit ? probe(remaining) : -1);
         if (!limit || sessions.length <= remaining)
-            return { memories, sessions };
+            return { memories, sessions, ...funnel };
         sessions.pop();
         const session = sessions.at(-1);
         // If memories used the entire page, resume immediately before the first session.
-        return { memories, sessions, next: encode({ sessionId: session ? String(session.session_id) : "" }) };
+        return { memories, sessions, ...funnel, next: encode({ sessionId: session ? String(session.session_id) : "" }) };
     });
 }
 function withReadOnly(path, busyTimeoutMs, empty, read) {
@@ -224,6 +293,11 @@ export class ExtractionStore {
         id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL
       ) STRICT;
       INSERT OR IGNORE INTO extraction_fact_set VALUES(1, lower(hex(randomblob(16))));
+      CREATE TABLE IF NOT EXISTS extraction_funnel (
+        id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, processed_at INTEGER NOT NULL,
+        prompt_version TEXT NOT NULL, stats TEXT NOT NULL CHECK(json_valid(stats))
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS extraction_funnel_time ON extraction_funnel(processed_at);
       CREATE TRIGGER IF NOT EXISTS extraction_fact_insert AFTER INSERT ON extracted_memories
       WHEN NEW.status='active' BEGIN
         UPDATE extraction_fact_set SET revision=lower(hex(randomblob(16))) WHERE id=1;
@@ -434,6 +508,12 @@ export class ExtractionStore {
                 fences.add(params.cursor);
             this.db.prepare("UPDATE extraction_sessions SET cursor=?,context=?,updated_at=?,complete_revision=?,policy_fingerprint=?,source_fences=?,error=NULL WHERE session_id=?")
                 .run(params.cursor, JSON.stringify(params.context), Date.now(), params.completeRevision ?? null, nextPolicy, JSON.stringify([...fences]), params.session.sessionId);
+            if (params.funnel) {
+                const now = Date.now();
+                this.db.prepare("DELETE FROM extraction_funnel WHERE processed_at<?").run(now - FUNNEL_RETENTION_MS);
+                this.db.prepare("INSERT INTO extraction_funnel(session_id,processed_at,prompt_version,stats) VALUES(?,?,?,?)")
+                    .run(params.session.sessionId, now, params.version, JSON.stringify({ ...params.funnel, written }));
+            }
             return written;
         });
     }
@@ -450,6 +530,8 @@ export class ExtractionStore {
         });
     }
     report() {
-        return { memories: this.records(), sessions: this.db.prepare("SELECT session_id,updated_at,error,cursor IS NOT NULL AS checkpointed FROM extraction_sessions").all() };
+        const funnel = extractionFunnelSummary(this.db);
+        return { memories: this.records(), sessions: this.db.prepare("SELECT session_id,updated_at,error,cursor IS NOT NULL AS checkpointed FROM extraction_sessions").all(),
+            ...(funnel ? { funnel } : {}) };
     }
 }

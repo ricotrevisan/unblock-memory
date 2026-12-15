@@ -5,6 +5,7 @@ import { abortable } from "./abortable.js";
 import type { UnblockMemoryConfig } from "./config.js";
 import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS, type ExtractionProposalLimits } from "./extraction-config.js";
 import {
+  emptyProposalDrops,
   extractWithDecisionModel,
   validateExtractedMemories,
   EXTRACTION_VERSION,
@@ -17,6 +18,8 @@ import {
   extractionPolicyFingerprint,
   ExtractionStore,
   type ExtractionSession,
+  type RejectedScore,
+  type ValidationRejections,
 } from "./extraction-store.js";
 import { bindExtractionPageReader, readExtractionPage, type ReadVisibleDelta } from "./extraction-source.js";
 import { checkpointFence, prepareExtractionChunk, type ExtractionChunkInput } from "./extraction-chunk.js";
@@ -69,7 +72,10 @@ async function validateProposals(params: {
   const { proposals, messages, newIds, apiKey, config, signal, validate } = params;
   const messageById = new Map(messages.map(m => [m.id, m]));
   const accepted: AcceptedCandidate[] = [];
-  let rejected = 0;
+  const rejections: ValidationRejections = { invalidEvidence: 0, stateTooLarge: 0, supportBelowThreshold: 0,
+    retentionBelowThreshold: 0, notSupported: 0, evidenceUnavailable: 0 };
+  const rejectedScores: RejectedScore[] = [];
+  const score = (value: number) => Math.round(value * 1000) / 1000;
 
   signal.throwIfAborted();
   const judgments = proposals.length ? await validate({
@@ -81,7 +87,15 @@ async function validateProposals(params: {
   for (const [order, proposal] of proposals.entries()) {
     const judgment = judgments[order]!;
     if (!judgment.accepted) {
-      rejected++;
+      if (judgment.reason !== "judged") {
+        rejections[judgment.reason === "invalid_evidence" ? "invalidEvidence" : "stateTooLarge"]++;
+        continue;
+      }
+      // The first gate that stopped it, in the order the validator applies them.
+      const { scores, thresholds } = judgment;
+      const gate = scores.supported < thresholds.minSupport ? "s" : scores.useful < thresholds.minRetention ? "r" : "n";
+      rejections[gate === "s" ? "supportBelowThreshold" : gate === "r" ? "retentionBelowThreshold" : "notSupported"]++;
+      rejectedScores.push([score(scores.supported), score(scores.useful), gate]);
       continue;
     }
     let observedAt = -Infinity;
@@ -97,12 +111,13 @@ async function validateProposals(params: {
       mappedEvidence.push({ ...item, messageId: message.sourceMessageId ?? item.messageId });
     }
     if (missingEvidence || !Number.isFinite(observedAt)) {
-      rejected++;
+      rejections.evidenceUnavailable++;
       continue;
     }
     accepted.push({ proposal: { ...proposal, evidence: mappedEvidence }, judgment, observedAt });
   }
-  return { accepted, rejected };
+  const rejected = Object.values(rejections).reduce((sum, count) => sum + count, 0);
+  return { accepted, rejected, rejections, rejectedScores };
 }
 
 async function processSession(params: {
@@ -212,12 +227,13 @@ async function processSession(params: {
     const messages = page.messages;
     const newIds = page.eligibleIds;
     stage = "propose";
+    const drops = emptyProposalDrops();
     const proposals = newIds.length ? await extract({ messages, newIds, apiKey, signal,
       ...extractionProposalLimits(extractionConfig),
-      endpoint: config.decisionModel.endpoint, model: config.decisionModel.model }, page.inputTokens) : [];
+      endpoint: config.decisionModel.endpoint, model: config.decisionModel.model }, page.inputTokens, drops) : [];
 
     stage = "validate";
-    const { accepted, rejected } = await validateProposals({
+    const { accepted, rejected, rejections, rejectedScores } = await validateProposals({
       proposals,
       messages,
       newIds,
@@ -252,6 +268,7 @@ async function processSession(params: {
       replayedFences: page.exhausted ? replayAnchors : undefined,
       completeRevision: page.exhausted ? expectedCompleteRevision : undefined,
       policyFingerprint,
+      funnel: { newMessages: newIds.length, drops, proposed: proposals.length, rejections, rejectedScores, accepted: accepted.length },
     });
     return sessionOutcome({ processed: 1, accepted: written, rejected, more: !page.exhausted });
   } catch (error) {

@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import type { ExtractionMessage, MemoryProposal } from "./extraction-model.js";
+import type { ExtractionMessage, MemoryProposal, ProposalDrops } from "./extraction-model.js";
 import type { SessionMetadata } from "./session-projector.js";
 export type ExtractionSession = SessionMetadata & {
     chatType: Exclude<SessionMetadata["chatType"], "internal">;
@@ -23,6 +23,28 @@ export type ExtractedRecord = {
     evidence: MemoryProposal["evidence"];
     metadata: ExtractionSession;
     judgment: unknown;
+};
+/** Proposals that reached validation and were not stored, by the first gate that stopped them. */
+export type ValidationRejections = {
+    invalidEvidence: number;
+    stateTooLarge: number;
+    supportBelowThreshold: number;
+    retentionBelowThreshold: number;
+    /** Both scores cleared their thresholds but the model's support choice was not `supported`. */
+    notSupported: number;
+    /** Accepted by the validator, then a cited message was missing from the chunk. */
+    evidenceUnavailable: number;
+};
+/** `[supported, useful, gate]` of one judged rejection: `s` support, `r` retention, `n` not supported. */
+export type RejectedScore = [supported: number, useful: number, gate: "s" | "r" | "n"];
+/** What one committed chunk did at each stage. Counts and scores only: no transcript, quote or proposal text. */
+export type ExtractionFunnel = {
+    newMessages: number;
+    drops: ProposalDrops;
+    proposed: number;
+    rejections: ValidationRejections;
+    rejectedScores: RejectedScore[];
+    accepted: number;
 };
 export declare class ExtractionLeaseLostError extends Error {
     constructor();
@@ -63,13 +85,50 @@ export declare function readExtractedRevision(source: string | DatabaseSync): st
 export declare const extractedRevisionGenerationKey: (revision: string) => string;
 export declare function parseExtractionReportCursor(cursor: string): ExtractionReportCursor;
 export declare function extractionReport(db: DatabaseSync, limit?: number, cursor?: string): {
+    funnel: {
+        rejectedScores?: {
+            judged: number;
+            supported: {
+                min: number;
+                median: number;
+                max: number;
+            };
+            useful: {
+                min: number;
+                median: number;
+                max: number;
+            };
+            wouldPassAt: {
+                [k: string]: number;
+            };
+        } | undefined;
+        since: string;
+        until: string;
+        retentionDays: number;
+        chunks: number;
+        sessions: number;
+        newMessages: number;
+        returned: number;
+        dropped: {
+            blank: number;
+            lowConfidence: number;
+            unmappedQuote: number;
+            evidenceLimits: number;
+            noNewEvidence: number;
+            duplicate: number;
+            overCap: number;
+        };
+        proposed: number;
+        rejected: ValidationRejections;
+        accepted: number;
+        written: number;
+    };
     memories: ExtractedRecord[];
     sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
-    next?: undefined;
 } | {
+    funnel?: undefined;
     memories: ExtractedRecord[];
     sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
-    next: string;
 } | {
     status: string;
 };
@@ -121,10 +180,50 @@ export declare class ExtractionStore {
         replayedFences?: readonly string[];
         completeRevision?: string;
         policyFingerprint?: string;
+        /** Stage counts for this chunk, stored with the checkpoint so a failed or retried chunk is never counted twice. */
+        funnel?: ExtractionFunnel;
     }): number;
     markVerified(sessionId: string, owner: string): void;
     error(sessionId: string, code: string, owner: string): void;
     report(): {
+        funnel?: {
+            rejectedScores?: {
+                judged: number;
+                supported: {
+                    min: number;
+                    median: number;
+                    max: number;
+                };
+                useful: {
+                    min: number;
+                    median: number;
+                    max: number;
+                };
+                wouldPassAt: {
+                    [k: string]: number;
+                };
+            } | undefined;
+            since: string;
+            until: string;
+            retentionDays: number;
+            chunks: number;
+            sessions: number;
+            newMessages: number;
+            returned: number;
+            dropped: {
+                blank: number;
+                lowConfidence: number;
+                unmappedQuote: number;
+                evidenceLimits: number;
+                noNewEvidence: number;
+                duplicate: number;
+                overCap: number;
+            };
+            proposed: number;
+            rejected: ValidationRejections;
+            accepted: number;
+            written: number;
+        } | undefined;
         memories: ExtractedRecord[];
         sessions: Record<string, import("node:sqlite").SQLOutputValue>[];
     };

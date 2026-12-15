@@ -106,7 +106,10 @@ function resolveUtf16Span(state, span, value) {
         return converted;
     return end <= state.length ? span : undefined;
 }
-export async function extractWithDecisionModel(params, budgetedTokens) {
+export const emptyProposalDrops = () => ({
+    returned: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 0, duplicate: 0, overCap: 0,
+});
+export async function extractWithDecisionModel(params, budgetedTokens, drops = emptyProposalDrops()) {
     const { maxProposals, maxFactChars, maxQuoteChars, maxEvidencePerProposal } = extractionProposalLimits(params);
     const fresh = new Set(params.newIds);
     if (!params.messages.length || !fresh.size)
@@ -125,11 +128,18 @@ export async function extractWithDecisionModel(params, budgetedTokens) {
     // Without spans a repeated quote is ambiguous. Bind it to the first fresh message containing it; a repeat may
     // only claim another fresh occurrence by the same speaker and role, never an unrelated speaker's message.
     const matchedWithoutSpan = new Map();
-    for (const [index, value] of (answers.memories.value ?? []).entries()) {
+    const values = answers.memories.value ?? [];
+    drops.returned += values.length;
+    for (const [index, value] of values.entries()) {
         const confidence = confidences?.[index];
-        if (typeof value !== "string" || !value.trim() ||
-            (confidence !== undefined && confidence < limits.minProposalConfidence))
+        if (typeof value !== "string" || !value.trim()) {
+            drops.blank++;
             continue;
+        }
+        if (confidence !== undefined && confidence < limits.minProposalConfidence) {
+            drops.lowConfidence++;
+            continue;
+        }
         const span = spans?.[index];
         let quotes;
         if (spans !== undefined) {
@@ -146,19 +156,32 @@ export async function extractWithDecisionModel(params, budgetedTokens) {
                 matchedWithoutSpan.set(quote, [...(matched ?? []), message]);
             quotes = message ? [{ message, quote }] : [];
         }
-        if ((maxEvidencePerProposal > 0 && quotes.length > maxEvidencePerProposal) ||
-            quotes.some(({ quote }) => (maxQuoteChars > 0 && quote.length > maxQuoteChars) || /[\uD800-\uDFFF]/u.test(quote)) ||
-            !quotes.some(({ message }) => fresh.has(message.id)))
+        if (!quotes.length) {
+            drops.unmappedQuote++;
             continue;
+        }
+        if ((maxEvidencePerProposal > 0 && quotes.length > maxEvidencePerProposal) ||
+            quotes.some(({ quote }) => (maxQuoteChars > 0 && quote.length > maxQuoteChars) || /[\uD800-\uDFFF]/u.test(quote))) {
+            drops.evidenceLimits++;
+            continue;
+        }
+        if (!quotes.some(({ message }) => fresh.has(message.id))) {
+            drops.noNewEvidence++;
+            continue;
+        }
         const text = attributedText(quotes, maxFactChars);
         const evidence = quotes.map(({ message, quote }) => ({ messageId: message.id, quote }));
         const key = JSON.stringify([normalize(text), evidence.map(({ messageId, quote }) => [messageId, normalize(quote)])]);
-        if (seen.has(key))
+        if (seen.has(key)) {
+            drops.duplicate++;
             continue;
+        }
         seen.add(key);
         candidates.push({ text, evidence, replaces: null });
-        if (maxProposals > 0 && candidates.length >= maxProposals)
+        if (maxProposals > 0 && candidates.length >= maxProposals) {
+            drops.overCap += values.length - index - 1;
             break;
+        }
     }
     return candidates;
 }

@@ -120,7 +120,28 @@ function resolveUtf16Span(state: string, span: [number, number], value: string):
   return end <= state.length ? span : undefined;
 }
 
-export async function extractWithDecisionModel(params: ProposeParams, budgetedTokens?: number): Promise<MemoryProposal[]> {
+/** Why items the model returned never became proposals. Counts only: a dropped item's text is not kept anywhere. */
+export type ProposalDrops = {
+  /** Items in the model's answer, before any filtering. */
+  returned: number;
+  blank: number;
+  lowConfidence: number;
+  /** No quote could be located in the transcript for the item. */
+  unmappedQuote: number;
+  /** More quotes than `maxEvidencePerProposal`, a quote over `maxQuoteChars`, or a lone surrogate. */
+  evidenceLimits: number;
+  /** Every quote came from context; none from a message new to this chunk. */
+  noNewEvidence: number;
+  duplicate: number;
+  /** Left unexamined once `maxProposals` was reached. */
+  overCap: number;
+};
+export const emptyProposalDrops = (): ProposalDrops => ({
+  returned: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 0, duplicate: 0, overCap: 0,
+});
+
+export async function extractWithDecisionModel(params: ProposeParams, budgetedTokens?: number,
+  drops: ProposalDrops = emptyProposalDrops()): Promise<MemoryProposal[]> {
   const { maxProposals, maxFactChars, maxQuoteChars, maxEvidencePerProposal } = extractionProposalLimits(params);
   const fresh = new Set(params.newIds);
   if (!params.messages.length || !fresh.size) return [];
@@ -139,10 +160,12 @@ export async function extractWithDecisionModel(params: ProposeParams, budgetedTo
   // Without spans a repeated quote is ambiguous. Bind it to the first fresh message containing it; a repeat may
   // only claim another fresh occurrence by the same speaker and role, never an unrelated speaker's message.
   const matchedWithoutSpan = new Map<string, ExtractionMessage[]>();
-  for (const [index, value] of (answers.memories.value ?? []).entries()) {
+  const values = answers.memories.value ?? [];
+  drops.returned += values.length;
+  for (const [index, value] of values.entries()) {
     const confidence = confidences?.[index];
-    if (typeof value !== "string" || !value.trim() ||
-        (confidence !== undefined && confidence < limits.minProposalConfidence)) continue;
+    if (typeof value !== "string" || !value.trim()) { drops.blank++; continue; }
+    if (confidence !== undefined && confidence < limits.minProposalConfidence) { drops.lowConfidence++; continue; }
     const span = spans?.[index];
     let quotes: QuotedMessage[];
     if (spans !== undefined) {
@@ -157,16 +180,23 @@ export async function extractWithDecisionModel(params: ProposeParams, budgetedTo
       if (message) matchedWithoutSpan.set(quote, [...(matched ?? []), message]);
       quotes = message ? [{ message, quote }] : [];
     }
+    if (!quotes.length) { drops.unmappedQuote++; continue; }
     if ((maxEvidencePerProposal > 0 && quotes.length > maxEvidencePerProposal) ||
-        quotes.some(({ quote }) => (maxQuoteChars > 0 && quote.length > maxQuoteChars) || /[\uD800-\uDFFF]/u.test(quote)) ||
-        !quotes.some(({ message }) => fresh.has(message.id))) continue;
+        quotes.some(({ quote }) => (maxQuoteChars > 0 && quote.length > maxQuoteChars) || /[\uD800-\uDFFF]/u.test(quote))) {
+      drops.evidenceLimits++;
+      continue;
+    }
+    if (!quotes.some(({ message }) => fresh.has(message.id))) { drops.noNewEvidence++; continue; }
     const text = attributedText(quotes, maxFactChars);
     const evidence = quotes.map(({ message, quote }) => ({ messageId: message.id, quote }));
     const key = JSON.stringify([normalize(text), evidence.map(({ messageId, quote }) => [messageId, normalize(quote)])]);
-    if (seen.has(key)) continue;
+    if (seen.has(key)) { drops.duplicate++; continue; }
     seen.add(key);
     candidates.push({ text, evidence, replaces: null });
-    if (maxProposals > 0 && candidates.length >= maxProposals) break;
+    if (maxProposals > 0 && candidates.length >= maxProposals) {
+      drops.overCap += values.length - index - 1;
+      break;
+    }
   }
   return candidates;
 }
