@@ -276,6 +276,28 @@ test("memoryWhisperer.maxConcurrentJudgments bounds judgments in flight without 
   }
 });
 
+test("memoryWhisperer.minJudgePerCorpus gets a curated file judged ahead of higher-ranked session chunks", async t => {
+  t.mock.method(ApiQueryGenerator.prototype, "generate", async () => ({ lex: "query", vec: "query" }));
+  const judged: string[] = [];
+  t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof fetch>) => {
+    judged.push(JSON.parse(String(init?.body)).state[0].candidates[0].excerpt);
+    return response(0.95);
+  });
+  const hits = [
+    ...Array.from({ length: 3 }, (_, i) => hit(`session chunk ${i}`, { score: 0.9 - i / 100, corpus: "sessions", source: "sessions" })),
+    hit("client dossier", { score: 0.1 }),
+  ];
+  for (const [minJudgePerCorpus, expected] of [[undefined, ["session chunk 0", "session chunk 1"]], [1, ["client dossier", "session chunk 0"]]] as const) {
+    judged.length = 0;
+    const h = harness([], { config: { minJudgeBudgetMs: 0, maxJudgeCandidates: 2, ...(minJudgePerCorpus === undefined ? {} : { minJudgePerCorpus }) },
+      hybrid: async () => hits });
+    try {
+      await h.before(event, { ...context, runId: `run-corpus-share-${minJudgePerCorpus}` });
+      assert.deepEqual(judged.toSorted(), expected, `judge pool for minJudgePerCorpus=${minJudgePerCorpus}`);
+    } finally { h.stop(); }
+  }
+});
+
 test("query API failures and inner timeouts fall back to deterministic lex/vec queries and still judge with decision model", async t => {
   for (const mode of ["invalid_response", "unavailable", "credentials", "inner_timeout"] as const) {
     await t.test(mode, async t => {

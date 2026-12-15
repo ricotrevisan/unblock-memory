@@ -1234,6 +1234,11 @@
             "minimum": 0,
             "description": "Maximum candidates judged per turn; 0 is unlimited."
           },
+          "minJudgePerCorpus": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "With a judge cap, judge slots reserved for every corpus that has candidates before the rest fill by fused score. Default 0 = off."
+          },
           "maxConcurrentJudgments": {
             "type": "integer",
             "minimum": 0,

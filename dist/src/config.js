@@ -36,7 +36,7 @@ const SKILL_LIMITS = { maxCandidates: skill.maxCandidates, maxDirectCatalogSkill
     maxMatchesPerTurn: skill.maxMatchesPerTurn, maxInjectedChars: skill.maxInjectedChars, timeoutMs: skill.timeoutMs };
 const memory = DEFAULTS.memoryWhisperer;
 const MEMORY_LIMITS = { maxJudgeCandidates: memory.maxJudgeCandidates, maxConcurrentJudgments: memory.maxConcurrentJudgments,
-    maxFinalists: memory.maxFinalists,
+    minJudgePerCorpus: memory.minJudgePerCorpus, maxFinalists: memory.maxFinalists,
     minJudgeBudgetMs: memory.minJudgeBudgetMs, renderReserveMs: memory.renderReserveMs,
     judgeConversationMaxBytes: memory.judgeConversationMaxBytes, judgeConversationMaxTokens: memory.judgeConversationMaxTokens,
     maxInjectedChars: memory.maxInjectedChars, maxTopics: memory.maxTopics, planningTimeoutMs: memory.planningTimeoutMs,

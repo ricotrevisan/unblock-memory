@@ -97,6 +97,11 @@ export declare function searchMemory(manager: MemoryCandidateManager, queries: Q
     allowRetrievalFallback?: boolean;
     /** Cap top retrieval-ranked candidates sent to the decision endpoint (after dedup and cooldown filtering). */
     maxJudgeCandidates?: number;
+    /**
+     * With a judge cap, reserve this many judge slots for every corpus that has candidates before filling by fused
+     * score, so one large corpus cannot take the whole cap. Unset or `0` keeps pure fused-score selection.
+     */
+    minJudgePerCorpus?: number;
     /** Judgments in flight at once (default 8; `0` = unlimited). Every judged candidate is still judged. */
     maxConcurrentJudgments?: number;
     minUsefulness?: number;

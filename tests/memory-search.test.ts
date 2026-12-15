@@ -462,6 +462,61 @@ test("multi-topic reservation still caps at maxJudgeCandidates and tolerates one
   await assert.rejects(searchMemory(failing, topics, judgeOptions), /all down/u);
 });
 
+test("minJudgePerCorpus reserves judge slots for every corpus before filling by fused score", async t => {
+  // Session transcripts outscore the curated files, as they do in production recall.
+  const sessions = Array.from({ length: 8 }, (_, i) => topicHit(`session chunk ${i}`, 0.9 - i / 100, "sessions"));
+  const memory = [topicHit("client dossier", 0.2, "memory"), topicHit("daily note", 0.19, "memory")];
+  const knowledge = [topicHit("brand profile", 0.1, "knowledge")];
+  // Shuffled input: selection must depend on fused score and corpus, not discovery order.
+  const manager = { searchCandidates: async () => [...knowledge, ...sessions.slice(4), ...memory, ...sessions.slice(0, 4)] };
+  const judged = judgeAll(t);
+  const names = (hits: { snippet: string }[]) => hits.map(hit => hit.snippet);
+  const run = async (minJudgePerCorpus: number | undefined, maxJudgeCandidates = 6) => {
+    judged.length = 0;
+    const traces: RecallCandidateTrace[] = [];
+    await searchMemory(manager, { lex: "k", vec: "v" }, { ...judgeOptions, maxJudgeCandidates, maxResults: 20,
+      ...(minJudgePerCorpus === undefined ? {} : { minJudgePerCorpus }), onTrace: candidates => traces.push(...candidates) });
+    return { judged: [...judged], unjudged: traces.filter(trace => trace.disposition === "unjudged_cap").map(trace => trace.hit.snippet) };
+  };
+
+  const off = await run(undefined);
+  assert.deepEqual(off.judged, names(sessions.slice(0, 6)), "without the option the top fused candidates fill the cap");
+  assert.deepEqual((await run(0)).judged, off.judged, "0 is off");
+  assert.deepEqual((await run(Number.NaN)).judged, off.judged, "a non-finite value is ignored");
+
+  const one = await run(1);
+  assert.deepEqual(one.judged, names([...sessions.slice(0, 4), memory[0]!, knowledge[0]!]),
+    "each corpus gets its best candidate, the rest fill by fused score, and the pool stays in fused order");
+  assert.deepEqual(one.unjudged.toSorted(), names([...sessions.slice(4), memory[1]!]).toSorted(),
+    "candidates left out keep the unjudged_cap disposition");
+
+  assert.deepEqual((await run(2)).judged, names([...sessions.slice(0, 3), ...memory, knowledge[0]!]),
+    "a corpus with fewer candidates than its share gives the spare slots back to the fill");
+  assert.deepEqual((await run(1, 2)).judged, names([sessions[0]!, memory[0]!]),
+    "a cap smaller than the number of corpora serves corpora in order of their best fused score");
+  assert.deepEqual((await run(9)).judged, names([...sessions.slice(0, 3), ...memory, knowledge[0]!]),
+    "shares are taken in rounds, so an oversized share cannot let the first corpus take the whole cap");
+});
+
+test("minJudgePerCorpus reserves after per-topic slots and never exceeds the cap", async t => {
+  const topics = [{ lex: "a", vec: "a" }, { lex: "b", vec: "b" }];
+  const results: Record<string, ReturnType<typeof topicHit>[]> = {
+    a: [...Array.from({ length: 4 }, (_, i) => topicHit(`a session ${i}`, 0.9 - i / 100, "sessions")), topicHit("a dossier", 0.1, "memory")],
+    b: Array.from({ length: 3 }, (_, i) => topicHit(`b session ${i}`, 0.8 - i / 100, "sessions")),
+  };
+  const manager = { searchCandidates: async (queries: { lex: string }) => results[queries.lex]! };
+  const judged = judgeAll(t);
+  await searchMemory(manager, topics, { ...judgeOptions, maxJudgeCandidates: 3 });
+  assert.ok(!judged.includes("a dossier"), "without the option three session chunks take the cap");
+  judged.length = 0;
+  await searchMemory(manager, topics, { ...judgeOptions, maxJudgeCandidates: 3, minJudgePerCorpus: 1 });
+  assert.deepEqual(judged.toSorted(), ["a dossier", "a session 0", "b session 0"],
+    "both topics keep their best hit and the remaining slot goes to the unrepresented corpus");
+  judged.length = 0;
+  await searchMemory(manager, topics, { ...judgeOptions, maxJudgeCandidates: 2, minJudgePerCorpus: 1 });
+  assert.deepEqual(judged.toSorted(), ["a session 0", "b session 0"], "topic reservations win when the cap leaves no room");
+});
+
 function judgeBy(t: test.TestContext, score: (excerpt: string) => number, bodies: string[] = []) {
   t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof fetch>) => {
     bodies.push(String(init?.body));

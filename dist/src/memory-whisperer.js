@@ -445,6 +445,8 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
     // `0` = unlimited: searchMemory judges every candidate when the cap is undefined and keeps all finalists at Infinity.
     const maxJudgeCandidates = (config.maxJudgeCandidates ?? DEFAULTS.memoryWhisperer.maxJudgeCandidates) || undefined;
     const maxFinalists = (config.maxFinalists ?? DEFAULTS.memoryWhisperer.maxFinalists) || Number.POSITIVE_INFINITY;
+    // `0` = off: the judge pool is the top fused candidates regardless of corpus.
+    const minJudgePerCorpus = config.minJudgePerCorpus ?? DEFAULTS.memoryWhisperer.minJudgePerCorpus;
     // `0` = unlimited judgments in flight; `searchMemory` handles it natively.
     const maxConcurrentJudgments = config.maxConcurrentJudgments ?? DEFAULTS.memoryWhisperer.maxConcurrentJudgments;
     const planningLimits = {
@@ -669,7 +671,8 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 corpora: recall.corpora, signal, apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs, conversation: judgeConversation,
                 turnBudget: judgment, minJudgeBudgetMs: config.minJudgeBudgetMs ?? DEFAULTS.memoryWhisperer.minJudgeBudgetMs,
                 asOf, timings: turn.measurement, minUsefulness: config.minUsefulness, maxResults: maxFinalists,
-                ...(maxJudgeCandidates !== undefined ? { maxJudgeCandidates } : {}), maxConcurrentJudgments, excludedPassages: passages,
+                ...(maxJudgeCandidates !== undefined ? { maxJudgeCandidates } : {}), ...(minJudgePerCorpus ? { minJudgePerCorpus } : {}),
+                maxConcurrentJudgments, excludedPassages: passages,
                 ...(brightness && brightnessPool ? { brightness: {
                         recipe: brightness.recipe, weight: brightness.weight, maxBoost: brightness.maxBoost,
                         lookup: (subjects) => brightnessPool.lookup(brightness.dbPathForAgent(agentId), {

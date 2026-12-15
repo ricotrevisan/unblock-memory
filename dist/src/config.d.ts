@@ -67,6 +67,7 @@ declare const SKILL_LIMITS: {
 declare const MEMORY_LIMITS: {
     maxJudgeCandidates: number;
     maxConcurrentJudgments: number;
+    minJudgePerCorpus: number;
     maxFinalists: number;
     minJudgeBudgetMs: number;
     renderReserveMs: number;

@@ -49,6 +49,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     memoryWhisperer: {
         defaultApiEndpoint: string;
         maxJudgeCandidates: number;
+        minJudgePerCorpus: number;
         maxConcurrentJudgments: number;
         minJudgeBudgetMs: number;
         renderReserveMs: number;

@@ -46,6 +46,7 @@ const unlimited = new Set([
   "retrieval.maxResults", "retrieval.candidatesPerLane", "retrieval.maxConcurrentJudgments",
   "memoryWhisperer.maxTrackedSessions", "memoryWhisperer.maxRunsPerSession",
   "memoryWhisperer.maxJudgeCandidates", "memoryWhisperer.maxConcurrentJudgments", "memoryWhisperer.maxFinalists",
+  "memoryWhisperer.minJudgePerCorpus",
   "memoryWhisperer.defaultMaxHints", "memoryWhisperer.defaultCooldownTurns",
   "memoryWhisperer.maxInjectedChars", "memoryWhisperer.maxTopics",
   "memoryWhisperer.minJudgeBudgetMs", "memoryWhisperer.renderReserveMs",

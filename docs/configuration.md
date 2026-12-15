@@ -518,6 +518,7 @@ contract; these tables explain their effects.
 | `memoryWhisperer.cooldownTurns` | `10` | Turns before recently injected evidence can appear again. |
 | `memoryWhisperer.timeoutMs` | `5000` | Total whisper deadline in ms; `0` = host prompt-hook deadline. |
 | `memoryWhisperer.maxJudgeCandidates` / `maxFinalists` / `maxInjectedChars` | `6` / `4` / `5000` | Judge, finalist and payload budgets; `0` = unlimited. |
+| `memoryWhisperer.minJudgePerCorpus` | `0` | With a judge cap, reserve this many judge slots for every corpus that has candidates, taken in rounds (each corpus's best, then each corpus's second) before the remaining slots fill by fused score. Stops a large corpus such as `sessions` from taking every slot ahead of curated `memory` or `knowledge` files. Topic reservations still come first; the cap is never exceeded. `0` = off (pure fused-score order). |
 | `memoryWhisperer.minJudgeBudgetMs` | `500` | Minimum time left before the soft deadline to start another judgment. Does not cancel work in flight. Ignored when this floor or the turn timeout is `0`. |
 | `memoryWhisperer.renderReserveMs` | `25` | Reserve the lesser of this many milliseconds and 5% of the turn (rounded up) for rendering. `0` = no reserve. |
 | `memoryWhisperer.judgeConversationMaxBytes` / `judgeConversationMaxTokens` | `24000` / `4096` | Fit the newest whole history messages around the intact request. Each cap is independent; `0` disables it. |

@@ -407,7 +407,7 @@ test("host schema and runtime preserve large budgets and explicit zero sentinels
     decisionModel: { timeoutMs: 60_000 },
     retrieval: { defaultResults: 25, maxResults: 0, candidatesPerLane: 0, maxConcurrentJudgments: 0 },
     memoryWhisperer: { maxHints: 0, timeoutMs: 25_000, cooldownTurns: 1001, planningTurnShare: 0,
-      maxTopics: 20, maxJudgeCandidates: 30, maxConcurrentJudgments: 0, maxFinalists: 15, maxInjectedChars: 7500,
+      maxTopics: 20, maxJudgeCandidates: 30, minJudgePerCorpus: 3, maxConcurrentJudgments: 0, maxFinalists: 15, maxInjectedChars: 7500,
       minJudgeBudgetMs: 0, renderReserveMs: 0, judgeConversationMaxBytes: 0, judgeConversationMaxTokens: 0,
       planningTimeoutMs: 21_000, gateTimeoutMs: 0, extractTimeoutMs: 18_000 },
     skillWhisperer: { maxCandidates: 0, maxDirectCatalogSkills: 700, maxMatchesPerTurn: 10, maxInjectedChars: 9000, timeoutMs: 0 },

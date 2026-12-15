@@ -42,6 +42,7 @@
   "memoryWhisperer": {
     "defaultApiEndpoint": "",
     "maxJudgeCandidates": 6,
+    "minJudgePerCorpus": 0,
     "maxConcurrentJudgments": 8,
     "minJudgeBudgetMs": 500,
     "renderReserveMs": 25,
