@@ -14,7 +14,7 @@ export const peoplePrimerSchema = Type.Object({
 export function resolvePeoplePrimer(value, corpora, peopleEnabled) {
     let config;
     try {
-        const withDefaults = Value.Default(peoplePrimerSchema, value === undefined ? {} : value);
+        const withDefaults = Value.Default(peoplePrimerSchema, value === undefined ? {} : structuredClone(value));
         if (!Value.Check(peoplePrimerSchema, withDefaults))
             throw new Error("Invalid config");
         config = withDefaults;

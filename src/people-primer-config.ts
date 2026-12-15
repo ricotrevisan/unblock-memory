@@ -19,7 +19,7 @@ export type PeoplePrimerConfig = Static<typeof peoplePrimerSchema> & { timeoutMs
 export function resolvePeoplePrimer(value: unknown, corpora: readonly CorpusConfig[], peopleEnabled: boolean): PeoplePrimerConfig {
   let config: Static<typeof peoplePrimerSchema>;
   try {
-    const withDefaults: unknown = Value.Default(peoplePrimerSchema, value === undefined ? {} : value);
+    const withDefaults: unknown = Value.Default(peoplePrimerSchema, value === undefined ? {} : structuredClone(value));
     if (!Value.Check(peoplePrimerSchema, withDefaults)) throw new Error("Invalid config");
     config = withDefaults;
   }

@@ -16,7 +16,8 @@ import type { QmdMemoryRuntime } from "../src/runtime.js";
 import type { CorpusMemorySearchResult } from "../src/contracts.js";
 import { DEFAULTS } from "../src/defaults.js";
 
-const config = resolveConfig({ people: { enabled: true }, peoplePrimer: { enabled: true, corpora: ["memory"] } });
+const config = resolveConfig({ people: { enabled: true },
+  peoplePrimer: Object.freeze({ enabled: true, corpora: Object.freeze(["memory"]) }) });
 async function fixture(t: test.TestContext) {
   const root = await mkdtemp(join(tmpdir(), "people-primer-"));
   const path = join(root, "people.sqlite");
