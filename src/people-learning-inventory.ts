@@ -17,7 +17,7 @@ import {
   writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { AgentTranscriptReader, decodeTranscriptEvent, hostSessionCatalog } from "./agent-transcript.js";
+import { AgentTranscriptReader, decodeTranscriptEvent, hostSessionCatalog, inspectTranscriptColumns } from "./agent-transcript.js";
 import { detachString, record, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { isInteractionCategory } from "./people-background.js";
@@ -480,15 +480,29 @@ export function inventoryPeople(options: {
     db = new DatabaseSync(options.databasePath, { readOnly: true });
     db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.peopleInventoryBusyTimeoutMs}; BEGIN`);
     const reader = new AgentTranscriptReader(db, agentId);
-    // Hot event timestamps establish possible review-window activity before decoding or applying a byte budget.
-    // Check raw events here because an incomplete active projection must still surface as a source gap.
+    // Only omit a cold archive when it has valid positive archive/transcript timing and every
+    // recorded session activity timestamp strictly predates the window. `archived_at` records when
+    // the retention sweeper ran (not when messages occurred), so an old session swept inside the
+    // window stays excluded while missing, invalid, or contradictory timing still surfaces a gap.
+    const columns = inspectTranscriptColumns(db);
+    const coldCols = columns("session_transcript_cold_archives");
+    const windowCols = columns("session_windows");
+    const beforeSince = (expr: string) => `(typeof(${expr})='integer' AND ${expr}>0 AND ${expr}<$since)`;
+    const optionalBeforeSince = (col: string) => windowCols.has(col)
+      ? ` AND (w.${col} IS NULL OR ${beforeSince(`w.${col}`)})` : "";
+    const coldMayOverlap = coldCols.has("session_id") && coldCols.has("archived_at") && windowCols.has("transcript_updated_at")
+      ? `EXISTS (SELECT 1 FROM session_transcript_cold_archives cold WHERE cold.session_id=w.session_id
+          AND NOT (typeof(cold.archived_at)='integer' AND cold.archived_at>0
+            AND ${beforeSince("w.transcript_updated_at")}${optionalBeforeSince("ended_at")}${optionalBeforeSince("updated_at")}))`
+      : reader.coldSql("w.session_id");
+    // Check raw hot events even for a cold-marked window because an incomplete projection must remain visible.
     const sessions = db.prepare(`SELECT w.session_id sessionId, w.session_key sessionKey,
       w.primary_conversation_id conversationId, COALESCE(${hostSessionCatalog.accountId},'') accountId,
       COALESCE(${hostSessionCatalog.provider},'') provider, w.chat_type chatType
       ${hostSessionCatalog.from}
-      WHERE ${reader.coldSql("w.session_id")} OR EXISTS (SELECT 1 FROM transcript_events e
-        WHERE e.session_id=w.session_id AND e.created_at>=? AND e.created_at<?)
-      ORDER BY w.session_id`).all(window.since, window.until);
+      WHERE ${coldMayOverlap} OR EXISTS (SELECT 1 FROM transcript_events e
+        WHERE e.session_id=w.session_id AND e.created_at>=$since AND e.created_at<$until)
+      ORDER BY w.session_id`).all({ $since: window.since, $until: window.until });
     const orphaned = db.prepare(`SELECT DISTINCT e.session_id sessionId FROM transcript_events e
       LEFT JOIN session_windows w ON w.session_id=e.session_id
       WHERE w.session_id IS NULL AND e.created_at>=? AND e.created_at<?`).all(window.since, window.until);
