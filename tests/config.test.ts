@@ -619,7 +619,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
   for (const fleet of [{}, { decisionModel: { enabled: true } }]) {
     const host = validate(fleet);
     assert.equal(host.ok, true);
-    assert.deepEqual(host.value?.steward, { enabled: true, maxActiveBackground: 1 });
+    assert.deepEqual(host.value?.steward, { enabled: true, maxActiveBackground: 1, maxPassMinutes: 0 });
     const steward = resolveConfig(host.value).steward;
     assert.equal(steward.enabled, true);
     assert.equal(steward.deepThought.enabled, true);
@@ -631,13 +631,11 @@ test("steward is optional and enabled by default; host manifest and runtime reso
       matchWindowMs: 1_800_000, retentionDays: 0,
     }, "lateEvidenceRescanMs stays unset: the ledger's own two-day default applies");
     assert.deepEqual(steward.expectations, {
-      enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, sweepAfterMinutes: 1440, maxSessionsPerRun: 0,
-      maxCharsPerSession: 0, maxSweepItems: 0, sweepBatchSize: 25, maxSweepEvidenceChars: 100_000, timeoutMs: 0,
-      excludeChatTypes: ["direct"], workspaceSweepChatTypes: ["channel"],
-      extract: true, sweep: true, blockerAutoExpireMinutes: 4320,
-      captainsLogDecisionResolve: true, captainsLogResolveChatTypes: ["workspace", "channel"],
-      captainsLogResolveMinConfidence: 0.85, captainsLogResolveTimeoutMs: 15_000,
-      decisionBatchSize: 24, maxVerifyAttempts: 3, mirrorSelfWork: true, signalBridge: true,
+      enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, maxSessionsPerRun: 0,
+      maxCharsPerSession: 0, timeoutMs: 0, excludeChatTypes: ["direct"], extract: true,
+      blockerAutoExpireMinutes: 4320, undatedExpireMinutes: 20160, overdueGraceMinutes: 10080,
+      decisionResolveChatTypes: ["workspace", "channel"], decisionResolveMinConfidence: 0.85,
+      decisionResolveTimeoutMs: 15_000, decisionBatchSize: 24, mirrorSelfWork: true, signalBridge: true,
     });
     assert.deepEqual(resolveConfig(fleet).steward, steward);
   }
@@ -658,6 +656,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
       captainsLog: {
         enabled: true, intervalMinutes: 120, lookbackMinutes: 130, maxSessionsPerRun: 10,
         maxCharsPerSession: 8_000, maxExistingLogChars: 12_000, timeoutMs: 60_000, excludeChatTypes: ["direct" as const],
+        dailyLogChatTypes: ["workspace" as const, "channel" as const, "direct" as const],
         includeEmotionalSalience: false, minSalienceScore: 0.6, minAbsoluteIntensity: 2.5, minRelativeIntensity: 1,
       },
       outcomeLedger: {
@@ -665,15 +664,12 @@ test("steward is optional and enabled by default; host manifest and runtime reso
         lateEvidenceRescanMs: 0, publicationChunkSize: 11,
       },
       expectations: {
-        enabled: false, intervalMinutes: 30, lookbackMinutes: 40, dueLeadMinutes: 0, sweepAfterMinutes: 0, maxSessionsPerRun: 10,
-        maxCharsPerSession: 4_000, maxSweepItems: 25, sweepBatchSize: 0, maxSweepEvidenceChars: 0, timeoutMs: 45_000,
-        excludeChatTypes: ["direct" as const, "group" as const],
-        workspaceSweepChatTypes: ["channel" as const, "group" as const, "direct" as const],
-        extract: false, sweep: false, blockerAutoExpireMinutes: 0,
-        captainsLogDecisionResolve: false,
-        captainsLogResolveChatTypes: ["workspace" as const, "channel" as const, "group" as const, "direct" as const],
-        captainsLogResolveMinConfidence: 0.9, captainsLogResolveTimeoutMs: 0,
-        decisionBatchSize: 0, maxVerifyAttempts: 0, mirrorSelfWork: false, signalBridge: false,
+        enabled: false, intervalMinutes: 30, lookbackMinutes: 40, dueLeadMinutes: 0, maxSessionsPerRun: 10,
+        maxCharsPerSession: 4_000, timeoutMs: 45_000, excludeChatTypes: ["direct" as const, "group" as const],
+        extract: false, blockerAutoExpireMinutes: 0, undatedExpireMinutes: 0, overdueGraceMinutes: 0,
+        decisionResolveChatTypes: ["workspace" as const, "channel" as const, "group" as const, "direct" as const],
+        decisionResolveMinConfidence: 0.9, decisionResolveTimeoutMs: 0,
+        decisionBatchSize: 0, mirrorSelfWork: false, signalBridge: false,
       },
     },
   };

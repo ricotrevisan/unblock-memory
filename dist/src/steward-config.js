@@ -19,6 +19,7 @@ const skillReplayChatTypes = ["workspace", "channel", "group", "direct", "unknow
 const DEFAULT_STEWARD_CONFIG = {
     enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
     maxActiveBackground: DEFAULTS.steward.maxActiveBackground,
+    maxPassMinutes: DEFAULTS.steward.maxPassMinutes,
     shutdownGraceMs: DEFAULTS.steward.shutdownGraceMs,
     work: DEFAULTS.steward.work,
     provider: DEFAULTS.steward.provider,
@@ -63,6 +64,7 @@ const DEFAULT_STEWARD_CONFIG = {
         maxExistingLogChars: 0,
         timeoutMs: 0,
         excludeChatTypes: ["direct"],
+        dailyLogChatTypes: ["workspace", "channel"],
         includeEmotionalSalience: true,
         minSalienceScore: DEFAULT_EMOTIONAL_SALIENCE_OPTIONS.minSalienceScore,
         minAbsoluteIntensity: DEFAULT_EMOTIONAL_SALIENCE_OPTIONS.minAbsoluteIntensity,
@@ -82,24 +84,18 @@ const DEFAULT_STEWARD_CONFIG = {
         intervalMinutes: 60,
         lookbackMinutes: 70,
         dueLeadMinutes: 60,
-        sweepAfterMinutes: 1440,
         maxSessionsPerRun: 0,
         maxCharsPerSession: 0,
-        maxSweepItems: 0,
-        sweepBatchSize: 25,
-        maxSweepEvidenceChars: 100_000,
         timeoutMs: 0,
         excludeChatTypes: ["direct"],
-        workspaceSweepChatTypes: ["channel"],
         extract: true,
-        sweep: true,
         blockerAutoExpireMinutes: 4320,
-        captainsLogDecisionResolve: true,
-        captainsLogResolveChatTypes: ["workspace", "channel"],
-        captainsLogResolveMinConfidence: 0.85,
-        captainsLogResolveTimeoutMs: 15_000,
+        undatedExpireMinutes: 20160,
+        overdueGraceMinutes: 10080,
+        decisionResolveChatTypes: ["workspace", "channel"],
+        decisionResolveMinConfidence: 0.85,
+        decisionResolveTimeoutMs: 15_000,
         decisionBatchSize: 24,
-        maxVerifyAttempts: 3,
         mirrorSelfWork: true,
         signalBridge: true,
     },
@@ -246,6 +242,7 @@ function resolveProvider(value) {
     return {
         stream: f.bool("stream"),
         maxTransientRetries: f.int("maxTransientRetries"),
+        maxConsecutiveFailures: f.int("maxConsecutiveFailures"),
         retryBaseMs: f.int("retryBaseMs", 0, MAX_TIMEOUT_MS),
         maxSchemaRetries: f.int("maxSchemaRetries"),
         maxResponseBytes: f.int("maxResponseBytes"),
@@ -305,6 +302,7 @@ function resolveCaptainsLog(value) {
         maxExistingLogChars: f.int("maxExistingLogChars"),
         timeoutMs: f.int("timeoutMs"),
         excludeChatTypes: f.chatTypes("excludeChatTypes"),
+        dailyLogChatTypes: f.expectationChatTypes("dailyLogChatTypes"),
         includeEmotionalSalience: f.bool("includeEmotionalSalience"),
         minSalienceScore: f.unit("minSalienceScore"),
         minAbsoluteIntensity: f.intensity("minAbsoluteIntensity"),
@@ -325,31 +323,49 @@ function resolveOutcomeLedger(value) {
         ...(o.lateEvidenceRescanMs === undefined ? {} : { lateEvidenceRescanMs: f.int("lateEvidenceRescanMs") }),
     };
 }
+/** Retired keys accepted for backward compatibility with existing node configs; ignored unless aliased below. */
+const DEPRECATED_EXPECTATION_KEYS = [
+    "sweepAfterMinutes", "maxSweepItems", "sweepBatchSize", "maxSweepEvidenceChars", "workspaceSweepChatTypes",
+    "sweep", "captainsLogDecisionResolve", "captainsLogResolveChatTypes", "captainsLogResolveMinConfidence",
+    "captainsLogResolveTimeoutMs", "maxVerifyAttempts",
+];
 function resolveExpectations(value) {
-    const f = sectionFields(section(value, DEFAULT_STEWARD_CONFIG.expectations, "steward.expectations"), "expectations");
+    const raw = isRecord(value) ? value : {};
+    const e = section(value, DEFAULT_STEWARD_CONFIG.expectations, "steward.expectations", DEPRECATED_EXPECTATION_KEYS);
+    const f = sectionFields(e, "expectations");
+    for (const key of ["sweepAfterMinutes", "maxSweepItems", "sweepBatchSize", "maxSweepEvidenceChars", "maxVerifyAttempts"]) {
+        if (raw[key] !== undefined)
+            f.int(key);
+    }
+    for (const key of ["sweep", "captainsLogDecisionResolve"]) {
+        if (raw[key] !== undefined)
+            f.bool(key);
+    }
+    if (raw.workspaceSweepChatTypes !== undefined)
+        f.chatTypes("workspaceSweepChatTypes");
+    const legacyChatTypes = raw.captainsLogResolveChatTypes !== undefined ? f.expectationChatTypes("captainsLogResolveChatTypes") : undefined;
+    const legacyMinConf = raw.captainsLogResolveMinConfidence !== undefined ? f.unit("captainsLogResolveMinConfidence") : undefined;
+    const legacyTimeout = raw.captainsLogResolveTimeoutMs !== undefined ? f.int("captainsLogResolveTimeoutMs") : undefined;
     return {
         enabled: f.bool("enabled"),
         intervalMinutes: f.int("intervalMinutes", 1),
         lookbackMinutes: f.int("lookbackMinutes"),
         dueLeadMinutes: f.int("dueLeadMinutes"),
-        sweepAfterMinutes: f.int("sweepAfterMinutes"),
         maxSessionsPerRun: f.int("maxSessionsPerRun"),
         maxCharsPerSession: f.int("maxCharsPerSession"),
-        maxSweepItems: f.int("maxSweepItems"),
-        sweepBatchSize: f.int("sweepBatchSize"),
-        maxSweepEvidenceChars: f.int("maxSweepEvidenceChars"),
         timeoutMs: f.int("timeoutMs"),
         excludeChatTypes: f.chatTypes("excludeChatTypes"),
-        workspaceSweepChatTypes: f.chatTypes("workspaceSweepChatTypes"),
         extract: f.bool("extract"),
-        sweep: f.bool("sweep"),
         blockerAutoExpireMinutes: f.int("blockerAutoExpireMinutes"),
-        captainsLogDecisionResolve: f.bool("captainsLogDecisionResolve"),
-        captainsLogResolveChatTypes: f.expectationChatTypes("captainsLogResolveChatTypes"),
-        captainsLogResolveMinConfidence: f.unit("captainsLogResolveMinConfidence"),
-        captainsLogResolveTimeoutMs: f.int("captainsLogResolveTimeoutMs"),
+        undatedExpireMinutes: f.int("undatedExpireMinutes"),
+        overdueGraceMinutes: f.int("overdueGraceMinutes"),
+        decisionResolveChatTypes: raw.decisionResolveChatTypes === undefined && legacyChatTypes !== undefined
+            ? legacyChatTypes : f.expectationChatTypes("decisionResolveChatTypes"),
+        decisionResolveMinConfidence: raw.decisionResolveMinConfidence === undefined && legacyMinConf !== undefined
+            ? legacyMinConf : f.unit("decisionResolveMinConfidence"),
+        decisionResolveTimeoutMs: raw.decisionResolveTimeoutMs === undefined && legacyTimeout !== undefined
+            ? legacyTimeout : f.int("decisionResolveTimeoutMs"),
         decisionBatchSize: f.int("decisionBatchSize"),
-        maxVerifyAttempts: f.int("maxVerifyAttempts"),
         mirrorSelfWork: f.bool("mirrorSelfWork"),
         signalBridge: f.bool("signalBridge"),
     };
@@ -471,6 +487,7 @@ export function resolveStewardConfig(value) {
         enabled: boolean(c.enabled, "steward.enabled"), model: text(c.model, "model"), reasoning, endpoint: endpoint(c.endpoint),
         ...(apiKey ? { apiKey } : {}), ...(c.apiKeyFile === undefined ? {} : { apiKeyFile: absolutePath(c.apiKeyFile) }),
         maxActiveBackground: integer(c.maxActiveBackground, 0, "maxActiveBackground"),
+        maxPassMinutes: integer(c.maxPassMinutes, 0, "maxPassMinutes"),
         shutdownGraceMs: integer(c.shutdownGraceMs, 0, "shutdownGraceMs", MAX_TIMEOUT_MS),
         work: { maxStrikes: integer(w.maxStrikes, 0, "work.maxStrikes") },
         provider: resolveProvider(c.provider),

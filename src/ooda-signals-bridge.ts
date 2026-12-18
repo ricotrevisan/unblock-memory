@@ -2,8 +2,8 @@ import type { MatchableSignal, OodaHostContext, OodaSignals, SignalAudience, Sig
 import { ExpectationsStore, listExpectations, SIGNAL_DECISION_SOURCE, type Expectation, type ExpectationChatType, type ResolvedExpectationStatus } from "./expectations-store.js";
 import type { HostDecisionCredential } from "./decision-client.js";
 import { isRecord } from "./guards.js";
-import { defaultExpectationDecide, resolveExpectationVerdicts, type ExpectationDecide, type ResolvedExpectation,
-  type ResolveFromCaptainsLogOptions } from "./steward-expectations.js";
+import { defaultExpectationDecide, resolveExpectationVerdicts, type ExpectationDecide, type ExpectationDecisionModel,
+  type ResolvedExpectation } from "./steward-expectations.js";
 
 /**
  * OODA Signal Bus bridge (consumer + surprise producer). Tails `host.signals` from a durable cursor, matches open
@@ -105,7 +105,7 @@ export type ExpectationSignalsOptions = {
   logger: Pick<OodaHostContext["logger"], "warn">;
   /** d1.2 verification of matched signals; without it the bridge only emits resolutions and never tails the bus. */
   verify?: {
-    decisionModel: ResolveFromCaptainsLogOptions["decisionModel"]; minConfidence: number; timeoutMs: number; batchSize: number;
+    decisionModel: ExpectationDecisionModel; minConfidence: number; timeoutMs: number; batchSize: number;
     allowedChatTypes?: readonly ExpectationChatType[];
     decide?: ExpectationDecide<SignalDecisionState>;
     /** The host's provider key, consulted only after explicit `decisionModel` config and the ambient Codex key. */

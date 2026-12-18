@@ -943,11 +943,11 @@ const channelTurn = (runId: string, senderId = "U-bob") => ({
   messageProvider: "slack", channel: "slack", accountId: "workspace", chatId: "c0launch", channelId: "c0launch", senderId,
 });
 
-test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectations pass and whispered on a matching turn", async t => {
+test("integration: a scoped blocker expectation is whispered on a matching turn and never leaks to a DM", async t => {
   const plugin = await integrationPlugin(t, { decisionModel: { enabled: false } });
-  // The WorkStore opens (and marks) the plugin memory database, exactly as the Steward tick does.
   const store = new WorkStore(plugin.dbPath);
   try {
+    // Legacy Captain's Log [BLOCKED] rows are no longer mirrored into expectations (expectations owns open loops).
     store.db.exec(`CREATE TABLE captains_log_entries (
       id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, day TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, section_hash TEXT NOT NULL,
       ordinal INTEGER NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL, blocked INTEGER NOT NULL CHECK(blocked IN (0, 1)),
@@ -959,10 +959,17 @@ test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectatio
 
     const turn = { prompt: "Any update on the Acme sync?", messages: [] };
     assert.equal(await plugin.prompt(turn, channelTurn("before-pass")), undefined, "nothing is whispered before ingestion");
-    // No runner: deterministic ingestion only, zero model cost.
     const pass = await runExpectationsPass({ agentId: "bill", workStore: store, owner: "integration" });
     assert.equal(pass.status, "deterministic_only", JSON.stringify(pass));
-    assert.equal(pass.deterministic?.captainsLog.upserted, 1);
+    assert.equal(await plugin.prompt(turn, channelTurn("after-empty")), undefined, "Captain's Log blockers are not mirrored");
+
+    // Insert a canonical blocker expectation in the channel audience.
+    const now = Date.now();
+    store.db.prepare(`INSERT INTO expectations (id, agent_id, dedup_key, kind, source_kind, source_ref, audience_key, chat_type,
+        channel, summary, expected_state, trigger_spec_json, evidence_json, status, created_at_ms, updated_at_ms, last_evidence_at_ms)
+      VALUES ('exp-1', 'bill', 'session_steward:shopify', 'blocker', 'session_steward', 's-launch', 'channel:slack:workspace:c0launch',
+        'channel', '#c0launch', 'Shopify API quota', 'Acme catalog sync is blocked on the Shopify API quota', ?, '{}', 'open', ?, ?, ?)`)
+      .run(JSON.stringify({ channels: ["#c0launch", "c0launch"] }), now - 60_000, now - 60_000, now - 60_000);
   } finally { store.close(); }
 
   const turn = { prompt: "Any update on the Acme sync?", messages: [] };
@@ -974,14 +981,14 @@ test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectatio
   assert.equal(hint!.summary, "Shopify API quota");
   assert.equal(hint!.expectedState, "Acme catalog sync is blocked on the Shopify API quota");
   assert.deepEqual(hint!.matchedBy, ["channel_match", "active_blocker"]);
-  // A scoped Captain's Log blocker must never become a workspace-wide whisper.
+  // A scoped blocker must never become a workspace-wide whisper.
   const dm = await plugin.prompt(turn, { trigger: "user", agentId: "bill", sessionKey: "agent:bill:slack:direct:u-bob",
     sessionId: "s-dm", runId: "dm-1", messageProvider: "slack", accountId: "workspace", senderId: "U-bob" });
   assert.equal(dm, undefined);
 
   const listed = await plugin.cli("expectations", "--agent", "bill");
   assert.equal((listed.summary as { byStatus: { open: number } }).byStatus.open, 1);
-  assert.deepEqual((listed.expectations as { sourceKind: string }[]).map(item => item.sourceKind), ["captains_log"]);
+  assert.deepEqual((listed.expectations as { sourceKind: string }[]).map(item => item.sourceKind), ["session_steward"]);
 });
 
 test("integration: a saved deep_thought synthesis is whispered by the Memory Whisperer until its QMD generation advances", async t => {

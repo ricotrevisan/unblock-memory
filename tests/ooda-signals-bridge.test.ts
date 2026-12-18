@@ -10,7 +10,7 @@ import { resolveOodaConfig } from "../src/ooda-config.js";
 import {
   createExpectationSignals, expectationResolvedSignal, fallbackMatchSignal, SIGNALS_CONSUMER, triggerMatches, type SignalDecisionState,
 } from "../src/ooda-signals-bridge.js";
-import { resolveExpectationsFromCaptainsLog, type ExpectationDecide } from "../src/steward-expectations.js";
+import { resolveExpectationVerdicts, type ExpectationDecide } from "../src/steward-expectations.js";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
 
 const NOW = Date.now();
@@ -147,14 +147,16 @@ test("Steward resolutions emit calibrated surprise in the expectation's own audi
   const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, logger: warnings(t) })!;
   bridge.start();
   assert.equal(b.listeners.size, 0, "without d1.2 verification the bridge only emits");
-  const result = await resolveExpectationsFromCaptainsLog({ db: m.store.db, agentId: "bill", chatTypes: ["direct"], nowMs: NOW,
-    decisionModel: DECISION_MODEL,
-    newEntries: [{ id: "cl-1", topic: "Acme invoice", summary: "Rico refused to pay.", blocked: false, channels: [], audienceKey, capturedAtMs: NOW }],
+  const resolved = await resolveExpectationVerdicts({
+    db: m.store.db, agentId: "bill", candidates: [dm], nowMs: NOW, minConfidence: 0.85, timeoutMs: 15_000, batchSize: 24,
+    evidenceKey: "newSignals", state: openExpectations => ({ newSignals: [{ summary: "Rico refused to pay." }], openExpectations }),
+    label: "Signal Bus", evidence: { source: "signal_decision" },
     decide: async (_state, questions) => ({ answers: Object.fromEntries(Object.keys(questions).map(ref => [ref, { type: "choice" as const,
       choice: "broken" as const, confidence: 0.875, probabilities: { broken: 0.875, resolved: 0.0625, still_open: 0.0625 } }])) }),
-    onResolved: bridge.emitResolved });
+    onResolved: bridge.emitResolved,
+  });
   await bridge.stop();
-  assert.equal(result.resolved, 1);
+  assert.equal(resolved, 1);
   assert.equal(m.row(dm.id).surpriseScore, 0.9375);
   assert.deepEqual(b.log.map(record => [record.audience, record.payload.status, record.payload.surprise, record.gate]),
     [[{ scope: "owner" }, "broken", 0.9375, "auto"]]);

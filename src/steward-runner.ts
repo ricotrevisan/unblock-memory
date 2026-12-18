@@ -19,7 +19,7 @@ export type StewardToolDef<TParams = JsonObject> = { name: string; description: 
 type Prompt = { purpose: string; systemPrompt: string; userPrompt: string; model?: string;
   reasoning?: StewardConfig["reasoning"]; cachedPrefix?: string; promptCacheKey?: string; signal?: AbortSignal };
 export type StewardCompleteRequest<T> = Prompt & { schema: Schema; timeoutMs?: number; maxRetries?: number };
-type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" |
+export type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" |
   "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
 type Backend = "host_llm" | "responses_api";
 type Failure = { ok: false; code: StewardErrorCode; error: string; retryable: boolean; usage: StewardUsage; backend?: Backend };
@@ -303,6 +303,17 @@ export function providerExceptionDetail(error: unknown): string {
   return parts.length ? parts.join(", ") : "Steward request failed";
 }
 
+const PROVIDER_WIDE_CODES = new Set<StewardErrorCode>([
+  "transient_provider", "gateway_timeout", "missing_credentials", "auth_denied", "lifecycle_reload",
+]);
+
+/** True when a completion failure indicates a provider/account outage rather than a single audience or prompt fault. */
+export function isProviderWideFailure(code: StewardErrorCode, detail?: string): boolean {
+  if (PROVIDER_WIDE_CODES.has(code)) return true;
+  return code === "provider_error" && typeof detail === "string" &&
+    /(?:server_is_overloaded|rate_limit(?:_exceeded)?|too_many_requests|overloaded)/iu.test(detail);
+}
+
 function providerFault(response: Response, body?: JsonObject) {
   const err = record(body?.error) ?? body;
   // Inspect classification only; upstream bodies may contain prompts or credentials.
@@ -320,7 +331,7 @@ function providerFault(response: Response, body?: JsonObject) {
   // item-scoped callers (e.g. people-shadow) from mistaking a proxy outage for an item fault.
   if ([408, 504, 524].includes(response.status)) return new Fault("gateway_timeout", diagnostic);
   const inStreamTransient = typeof code === "string" &&
-    /^(?:server_error|rate_limit_exceeded|turn_rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|bad_gateway|upstream_error|upstream_unavailable|proxy_network_unavailable|preferred_account_unavailable|model_source_error|model_source_unreachable)$/iu.test(code);
+    /^(?:server_error|server_is_overloaded|rate_limit_exceeded|turn_rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|bad_gateway|upstream_error|upstream_unavailable|proxy_network_unavailable|preferred_account_unavailable|model_source_error|model_source_unreachable)$/iu.test(code);
   if (response.status !== 400 && ([429, 500, 502, 503, 520, 521, 522, 523].includes(response.status) ||
     inStreamTransient || /stream_incomplete|upstream.*clos(?:ed|ing)|stream.*closed/i.test(detail))) {
     return new Fault("transient_provider", diagnostic, retryAfter(response.headers.get("retry-after")));

@@ -6,6 +6,7 @@ import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { primePersonDossier } from "../src/people-primer.js";
 import { PeopleStore } from "../src/people-store.js";
+import { oodaSlackDirectory } from "../src/ooda-slack-directory.js";
 import { syncStaleSlackDirectories, type SlackAutoSyncAttempt } from "../src/people-directory.js";
 import { createOpenClawSlackDirectory, syncSlackDirectory } from "../src/slack-directory.js";
 import { tempDir } from "./helpers/temp-dir.js";
@@ -473,4 +474,42 @@ test("syncStaleSlackDirectories backfills NULL is_bot once, respects cooldown wi
   nowMs += 24 * 60 * 60_000;
   assert.equal((await run(1440)).accountsSynced, 1);
   assert.equal(calls.length, 3);
+});
+
+test("oodaSlackDirectory accepts 'default' for un-scoped single-workspace auto-sync and rejects mismatches", async t => {
+  const host = {
+    capability: (name: string) => name === "slack.directory" ? {
+      teamId: "T09FU0EKW01",
+      listUsers: async () => ({ users: [{ id: "U1", name: "alice", isBot: false }], teamId: "T09FU0EKW01" }),
+    } : undefined,
+  } as never;
+  const reader = oodaSlackDirectory(host)!;
+  const ok = await reader.listUsers({ accountId: "default", limit: 10 });
+  assert.equal(ok.entries.length, 1);
+  await assert.rejects(() => reader.listUsers({ accountId: "TOTHER", limit: 10 }), /accountId does not match/);
+  const scopedReader = oodaSlackDirectory(host, "T09FU0EKW01")!;
+  await assert.rejects(() => scopedReader.listUsers({ accountId: "default", limit: 10 }), /accountId does not match/);
+
+  // Permanent mismatch backs off for the full intervalMinutes instead of retrying hourly.
+  const root = await tempDir(t, "unblock-memory-slack-mismatch-");
+  const dbPath = join(root, "people.sqlite");
+  const store = new PeopleStore(dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  store.upsertIdentity({ provider: "slack", accountScope: "TOTHER", externalId: "U1" });
+  store.close();
+  using db = new DatabaseSync(dbPath);
+  const attemptedAt = new Map<string, SlackAutoSyncAttempt>();
+  let nowMs = 1_700_000_000_000;
+  let attempts = 0;
+  const run = () => syncStaleSlackDirectories({
+    db, dbPath, openPeopleStore: () => new PeopleStore(dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 }),
+    reader: { listUsers: async p => { attempts++; return reader.listUsers(p); } },
+    intervalMinutes: 1440, maxEntriesPerRun: 0, attemptedAt, now: () => nowMs,
+  });
+  assert.equal((await run()).failed, 1);
+  nowMs += 2 * 60 * 60_000;
+  assert.equal((await run()).failed, 0, "permanent mismatch does not retry after 2h");
+  assert.equal(attempts, 1);
+  nowMs += 23 * 60 * 60_000;
+  assert.equal((await run()).failed, 1, "retries once full intervalMinutes has elapsed");
+  assert.equal(attempts, 2);
 });

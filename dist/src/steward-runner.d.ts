@@ -33,7 +33,7 @@ export type StewardCompleteRequest<T> = Prompt & {
     timeoutMs?: number;
     maxRetries?: number;
 };
-type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" | "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
+export type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" | "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
 type Backend = "host_llm" | "responses_api";
 type Failure = {
     ok: false;
@@ -111,5 +111,7 @@ export declare function toStrictJsonSchema(schema: Schema): JsonObject;
 export declare function stripOptionalNulls(value: unknown, schema: Schema): unknown;
 /** Exceptions can carry an SDK status/code (fetch often puts the transport code on cause). Never persist raw response bodies. */
 export declare function providerExceptionDetail(error: unknown): string;
+/** True when a completion failure indicates a provider/account outage rather than a single audience or prompt fault. */
+export declare function isProviderWideFailure(code: StewardErrorCode, detail?: string): boolean;
 export declare function createStewardRunner(deps: Deps): StewardRunner;
 export {};

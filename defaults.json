@@ -249,6 +249,7 @@
   },
   "steward": {
     "maxActiveBackground": 1,
+    "maxPassMinutes": 0,
     "overnightDailyLogMaxSources": 3,
     "outcomePublicationChunkSize": 200,
     "leaseMs": 300000,
@@ -257,6 +258,7 @@
     "provider": {
       "stream": true,
       "maxTransientRetries": 2,
+      "maxConsecutiveFailures": 2,
       "retryBaseMs": 100,
       "maxSchemaRetries": 1,
       "maxResponseBytes": 16777216

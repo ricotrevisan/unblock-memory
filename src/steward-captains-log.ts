@@ -11,12 +11,12 @@ import type { ChatType } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
 import { purgedMessageReader } from "./emotion-baselines.js";
 import { readSessionMessageSalience, resolveEmotionalSalienceOptions, salienceKey, type EmotionalSalienceOptions, type EmotionalSalienceSignal } from "./emotional-salience.js";
-import { conversationAudienceKey, directAudienceKey, redactSecrets } from "./expectations-store.js";
+import { conversationAudienceKey, directAudienceKey, redactSecrets, type ExpectationChatType } from "./expectations-store.js";
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { waitForPublicationLock } from "./skill-proposals-store.js";
 import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { isProviderWideFailure, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import {
   budgetSequencePrefix, captureWindowStart, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA,
   parseTranscriptMessage, readActiveSessionWindows, readSessionCandidates, ROUTINE_PING, runStewardExcerptRead, UNSEEN_SEQUENCE,
@@ -195,46 +195,6 @@ export function listCaptainsLogEntries(db: DatabaseSync, options: {
   });
 }
 
-/** Outbox entries are committed with the log receipt, including when recovery publishes it. */
-export function pendingCaptainsLogFollowUp(db: DatabaseSync, agentId: string, enabled: boolean, expireMinutes: number) {
-  if (!ledgerColumns(db).has("follow_up_pending")) return [];
-  const rows = db.prepare(`SELECT id,audience_key,topic,summary,channels_json,blocked,captured_at_ms,mirror_pending,follow_up_pending
-    FROM captains_log_entries WHERE agent_id=? AND (follow_up_pending>0 OR mirror_pending>0)
-    ORDER BY captured_at_ms, section_hash, ordinal`).all(agentId);
-  if (!rows.length) return [];
-  const unproven = (key: unknown) => ["", "workspace"].includes(String(key).trim());
-  if (!enabled || rows.some(row => unproven(row.audience_key))) db.prepare(`UPDATE captains_log_entries
-    SET follow_up_pending=0, mirror_pending=0 WHERE agent_id=? AND (follow_up_pending>0 OR mirror_pending>0)
-    AND (? OR TRIM(audience_key) IN ('', 'workspace'))`).run(agentId, Number(!enabled));
-  if (!enabled) return [];
-  const cutoff = expireMinutes > 0 ? Date.now() - expireMinutes * 60_000 : -Infinity;
-  if (rows.some(row => Number(row.follow_up_pending) > 0 && Number(row.captured_at_ms) <= cutoff)) {
-    db.prepare(`UPDATE captains_log_entries SET follow_up_pending=0
-      WHERE agent_id=? AND follow_up_pending>0 AND captured_at_ms<=?`).run(agentId, cutoff);
-  }
-  return rows.filter(row => !unproven(row.audience_key) && (Number(row.mirror_pending) > 0 || Number(row.captured_at_ms) > cutoff)).map(row => ({
-      id: String(row.id), audienceKey: String(row.audience_key), topic: String(row.topic), summary: String(row.summary),
-      channels: JSON.parse(String(row.channels_json)) as string[], blocked: row.blocked === 1, capturedAtMs: Number(row.captured_at_ms),
-      mirrorPending: Number(row.mirror_pending) > 0,
-      decisionPending: Number(row.follow_up_pending) > 0 && Number(row.captured_at_ms) > cutoff,
-    }));
-}
-
-export function listOpenBlockers(db: DatabaseSync, agentId: string, limit?: number): CaptainsLogEntry[] {
-  return listCaptainsLogEntries(db, { agentId, blockedOnly: true, openOnly: true, limit });
-}
-
-/** Resolve an open blocker once, without modifying its original capture or reopening it on replay. */
-export function resolveCaptainsLogBlocker(db: DatabaseSync, options: {
-  id: string; agentId: string; resolvedAtMs?: number; note?: string;
-}): boolean {
-  if (!tableExists(db, LEDGER_TABLE)) return false;
-  const { id, agentId, resolvedAtMs = Date.now(), note } = options;
-  return Number(db.prepare(`UPDATE captains_log_entries SET resolved_at_ms=?, resolution_note=?
-    WHERE id=? AND agent_id=? AND blocked=1 AND resolved_at_ms IS NULL`)
-    .run(resolvedAtMs, note === undefined ? null : redactSecrets(note), id, agentId).changes) > 0;
-}
-
 export type CaptainsLogPassOptions = {
   agentId: string;
   /** The live OpenClaw agent database, not the plugin work database. */
@@ -255,6 +215,15 @@ export type CaptainsLogPassOptions = {
   maxExistingLogChars?: number;
   timeoutMs?: number;
   excludeChatTypes?: readonly ChatType[];
+  /**
+   * Audience chat types written to shared `memory/YYYY-MM-DD.md` (default `["workspace", "channel"]`; add `"group"` or
+   * `"direct"` to opt in). Entries outside this list still persist in `captains_log_entries` under their `audience_key`.
+   */
+  dailyLogChatTypes?: readonly ExpectationChatType[];
+  /** Consecutive provider-wide failures before stopping the audience loop early (default 2; `0` = never bail). */
+  maxConsecutiveFailures?: number;
+  /** Cooperative wall-clock budget in minutes checked between audience calls (`0` = unlimited). */
+  maxPassMinutes?: number;
   /**
    * Cue emotionally salient human messages (Inside Out grades in the work database) to Steward, persist grounded salience
    * privately in the ledger, and rank salient entries right behind blockers. Missing or late grades never block capture.
@@ -577,7 +546,7 @@ function persistEntries(db: DatabaseSync, agentId: string, receipt: PendingAppen
       Number(entry.blocked), JSON.stringify(entry.channels), JSON.stringify(entry.sessionRefs), JSON.stringify(entry.nativeChannels ?? []),
       entry.salienceScore ?? null, entry.emotionalIntensity ?? null, entry.relativeSalience ?? null,
       entry.salienceSignals ? JSON.stringify(entry.salienceSignals) : null, entry.audienceKey ?? "",
-      Number(!!entry.audienceKey), Number(!!entry.audienceKey && entry.blocked));
+      0, 0);
     return entry;
   });
 }
@@ -654,9 +623,12 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
   const db = workStore?.db ?? options.previewDb;
   const startedAt = now();
   const interval = options.intervalMinutes ?? 180, lookback = options.lookbackMinutes ?? 190;
+  const maxConsecutiveFailures = options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures;
+  const maxPassMinutes = options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes;
   for (const [name, value, min] of [["intervalMinutes", interval, 1], ["lookbackMinutes", lookback, 0],
     ["maxSessionsPerRun", options.maxSessionsPerRun ?? 0, 0], ["maxCharsPerSession", options.maxCharsPerSession ?? 0, 0],
-    ["maxExistingLogChars", options.maxExistingLogChars ?? 0, 0], ["timeoutMs", options.timeoutMs ?? 0, 0]] as const) {
+    ["maxExistingLogChars", options.maxExistingLogChars ?? 0, 0], ["timeoutMs", options.timeoutMs ?? 0, 0],
+    ["maxConsecutiveFailures", maxConsecutiveFailures, 0], ["maxPassMinutes", maxPassMinutes, 0]] as const) {
     if (!Number.isSafeInteger(value) || value < min) throw new RangeError(`${name} must be an integer >= ${min}`);
   }
   const includeSalience = options.includeEmotionalSalience ?? true;
@@ -769,8 +741,20 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
     }
     const entries: CapturedEntry[] = [];
     const completed: CaptainsLogExcerpt[] = [];
+    const allowedDaily = new Set<ExpectationChatType>(options.dailyLogChatTypes ?? ["workspace", "channel"]);
+    const dailyEligible = new WeakSet<CapturedEntry>();
     let skipReason: string | undefined;
+    let consecutiveProviderFailures = 0;
+    let attempted = 0;
+    let yielded = false;
+    const maxPassMs = maxPassMinutes * 60_000;
     for (const [audienceKey, bucket] of groups) {
+      if (attempted > 0 && maxPassMs > 0 && now() - startedAt >= maxPassMs) { yielded = true; break; }
+      attempted++;
+      const prefix = audienceKey?.split(":", 1)[0];
+      const bucketAllowsDaily = prefix === "channel" || prefix === "group" || prefix === "direct"
+        ? allowedDaily.has(prefix)
+        : allowedDaily.has("workspace") && bucket.every(excerpt => excerpt.chatType !== "internal" && allowedDaily.has(excerpt.chatType));
       // A scoped distillation never sees the shared file or another audience's excerpts. Legacy unscoped excerpts
       // can still enter the daily file, but cannot feed any expectation mirror or decision.
       let existing = redactSecrets(audienceKey ? (db ? listCaptainsLogEntries(db, { agentId, day: stamp.day, audienceKey }) : [])
@@ -788,26 +772,59 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
           userPrompt: prompt, timeoutMs: options.timeoutMs ?? 0, signal,
         }), signal);
         usage = mergeCompletionUsage(usage, completion.usage);
-        if (!completion.ok) { distillationError ??= completion.code; continue; }
+        if (!completion.ok) {
+          distillationError ??= completion.code;
+          if (isProviderWideFailure(completion.code, completion.error)) {
+            consecutiveProviderFailures++;
+            if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) break;
+          } else {
+            consecutiveProviderFailures = 0;
+          }
+          continue;
+        }
+        consecutiveProviderFailures = 0;
         skipReason ??= completion.data.skipReason;
-        if (completion.data.shouldAppend) entries.push(...captureEntries(completion.data.entries, bucket, audienceKey));
+        if (completion.data.shouldAppend) {
+          const captured = captureEntries(completion.data.entries, bucket, audienceKey);
+          if (bucketAllowsDaily) for (const entry of captured) dailyEligible.add(entry);
+          entries.push(...captured);
+        }
         completed.push(...bucket);
       } catch (error) {
         signal.throwIfAborted();
-        distillationError ??= redactSecrets(error instanceof Error ? error.message : String(error));
+        const message = redactSecrets(error instanceof Error ? error.message : String(error));
+        distillationError ??= message;
+        consecutiveProviderFailures++;
+        if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) break;
       }
     }
 
     if (distillationError && !completed.length) return release(distillationError === "aborted" ? "aborted" : "failed", distillationError);
-    const capture = captureOf(watermark, distillationError ? { excerpts: completed, resumeAtMs: windowStart } : read, startedAt);
-    const dueAt = distillationError ? retryDueAt() : targetDueAt;
+    if (yielded && !completed.length) {
+      finish(undefined, undefined, retryDueAt());
+      return result({ status: "no_append" });
+    }
+    const partialPass = Boolean(distillationError) || yielded;
+    const capture = captureOf(watermark, partialPass ? { excerpts: completed, resumeAtMs: windowStart } : read, startedAt);
+    const dueAt = partialPass ? retryDueAt() : targetDueAt;
     if (!entries.length) {
       finish(applyCapture(watermark, capture), undefined, dueAt);
       return result({ status: "no_append", ...(skipReason ? { skipReason: oneLine(skipReason) } : {}) });
     }
     entries.sort((a, b) => Number(b.blocked) - Number(a.blocked) || salienceRank(b) - salienceRank(a));
 
-    const bullets = entries.map(({ topic, summary, blocked }) => `- **${blocked ? "[BLOCKED] " : ""}${topic}:** ${summary}`);
+    const dailyEntries = entries.filter(entry => dailyEligible.has(entry));
+    if (!dailyEntries.length) {
+      if (!claim || !workStore) return result({ status: "preview", filePath, markdown: "" });
+      const digest = hash(JSON.stringify([agentId, stamp.day, startedAt, entries.map(e => [e.audienceKey ?? "", e.topic, e.summary])]));
+      const receipt: PendingAppend = { day: stamp.day, hash: digest, sectionChars: 1, priorMatches: 0, ...capture, entries };
+      let published: CapturedEntry[] = [];
+      finish(applyCapture(watermark, receipt, digest), db => { published = persistEntries(db, agentId, receipt); }, dueAt);
+      return result({ status: "appended", filePath, markdown: "", sectionHash: digest, capturedAtMs: startedAt,
+        entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });
+    }
+
+    const bullets = dailyEntries.map(({ topic, summary, blocked }) => `- **${blocked ? "[BLOCKED] " : ""}${topic}:** ${summary}`);
     const section = `${LOG_HEADING}${stamp.time})\n\n${bullets.join("\n")}\n`;
     const markdown = `\n\n${section}`;
     if (!claim || !workStore) return result({ status: "preview", filePath, markdown });

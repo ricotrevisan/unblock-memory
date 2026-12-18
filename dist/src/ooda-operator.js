@@ -7,7 +7,6 @@ import { DEFAULTS } from "./defaults.js";
 import { OODA_RPC_ENUMS, oodaCancellationId, validateOodaRpcArgs } from "./ooda-rpc-methods.js";
 import { skillSources } from "./steward-runtime.js";
 import { buildPeopleShadowReport } from "./steward-people-shadow.js";
-import { listOpenBlockers } from "./steward-captains-log.js";
 import { summarizeOutcomeMetrics } from "./outcome-ledger.js";
 import { EXPECTATION_STATUSES, ExpectationsStore } from "./expectations-store.js";
 import { CRYSTAL_TIERS, listCrystals, summarizeCrystals } from "./memory-crystals.js";
@@ -126,7 +125,7 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
             return read(db => summarizeOutcomeMetrics(db, { agentId, sinceMs: since ? Date.now() - since * 3_600_000 : undefined,
                 recipeHash: textParam(args, "recipeHash") }));
         },
-        "steward.blockers": args => read(db => ({ blockers: listOpenBlockers(db, agentId, numberParam(args, "limit", 0)) })),
+        "steward.blockers": args => read(db => ({ blockers: ExpectationsStore.list(db, { agentId, status: "open", kind: "blocker", limit: numberParam(args, "limit", 0) }) })),
         "steward.expectations": (args, abortSignal) => args.run === true ? runSteward(abortSignal, "expectations") : read(db => ({
             summary: ExpectationsStore.summarize(db, agentId),
             expectations: ExpectationsStore.list(db, { agentId, status: enumParam(args, "status", EXPECTATION_STATUSES), limit: numberParam(args, "limit", 0) }),

@@ -128,7 +128,6 @@ export async function syncStaleSlackDirectories(params) {
         return summary;
     const now = params.now ?? Date.now;
     const intervalMs = params.intervalMinutes * 60_000;
-    const retryMs = Math.min(intervalMs, SLACK_AUTO_SYNC_ERROR_RETRY_MS);
     const dueAccounts = [];
     const nowMs = now();
     for (const row of rows) {
@@ -144,6 +143,7 @@ export async function syncStaleSlackDirectories(params) {
             }
             else {
                 // A prior pass failed (possibly mid-page after writing last_synced_at): retry once the backoff expires.
+                const retryMs = lastAttempt.permanent ? intervalMs : Math.min(intervalMs, SLACK_AUTO_SYNC_ERROR_RETRY_MS);
                 if (nowMs - lastAttempt.at >= retryMs)
                     dueAccounts.push(accountScope);
                 continue;
@@ -182,9 +182,11 @@ export async function syncStaleSlackDirectories(params) {
             catch (error) {
                 if (params.signal?.aborted)
                     break;
-                params.attemptedAt.set(key, { at: attemptMs, ok: false });
+                const message = error instanceof Error ? error.message : String(error);
+                const permanent = /accountId does not match/iu.test(message);
+                params.attemptedAt.set(key, { at: attemptMs, ok: false, ...(permanent ? { permanent: true } : {}) });
                 summary.failed += 1;
-                params.warn?.(`unblock-memory slack directory auto-sync (${accountId}): ${error instanceof Error ? error.message : String(error)}`);
+                params.warn?.(`unblock-memory slack directory auto-sync (${accountId}): ${message}`);
             }
         }
     }

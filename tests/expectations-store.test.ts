@@ -6,10 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import {
   conversationAudienceKey, directAudienceKey, EXPECTATIONS_COMPONENT, ExpectationsStore, getExpectation, isAdministrativePeopleTodo,
-  listExpectations, normalizeBlockerTopic, redactSecrets, redactStructured, summarizeExpectations, syncDeterministicExpectations,
-  withReadOnlyExpectations, type ExpectationInput,
+  listExpectations, redactSecrets, redactStructured, summarizeExpectations, syncDeterministicExpectations,
+  touchExpectationEvidence, withReadOnlyExpectations, type ExpectationInput,
 } from "../src/expectations-store.js";
-import { listCaptainsLogEntries, resolveCaptainsLogBlocker } from "../src/steward-captains-log.js";
+import { listCaptainsLogEntries } from "../src/steward-captains-log.js";
 import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 
 const NOW = Date.parse("2026-11-27T12:00:00Z");
@@ -98,11 +98,11 @@ test("plain Node loads the store without OpenClaw and registers schema v1 with t
     const columns = db.prepare("PRAGMA table_info(expectations)").all().map(row => row.name);
     assert.deepEqual(columns, ["id", "agent_id", "dedup_key", "kind", "source_kind", "source_ref", "audience_key", "chat_type",
       "subject_person_id", "subject_label", "channel", "summary", "expected_state", "due_at_ms", "trigger_spec_json", "evidence_json",
-      "status", "surprise_score", "resolution_note", "resolution_evidence_json", "created_at_ms", "updated_at_ms", "resolved_at_ms", "revision"]);
+      "status", "surprise_score", "resolution_note", "resolution_evidence_json", "created_at_ms", "updated_at_ms", "last_evidence_at_ms", "resolved_at_ms", "revision"]);
     assert.throws(() => db.exec(`INSERT INTO expectations VALUES ('x','main','k','commitment','manual','r','workspace','workspace',
-      NULL,NULL,NULL,'s','e',NULL,'{}','{}','open',1.5,NULL,NULL,0,0,NULL,0)`), /CHECK constraint/);
+      NULL,NULL,NULL,'s','e',NULL,'{}','{}','open',1.5,NULL,NULL,0,0,NULL,NULL,0)`), /CHECK constraint/);
     assert.throws(() => db.exec(`INSERT INTO expectations VALUES ('x','main','k','wish','manual','r','workspace','workspace',
-      NULL,NULL,NULL,'s','e',NULL,'{}','{}','open',NULL,NULL,NULL,0,0,NULL,0)`), /CHECK constraint/);
+      NULL,NULL,NULL,'s','e',NULL,'{}','{}','open',NULL,NULL,NULL,0,0,NULL,NULL,0)`), /CHECK constraint/);
     db.exec("UPDATE memory_schema SET version=3 WHERE component='expectations'");
     assert.throws(() => new ExpectationsStore(db), /Unsupported expectations schema version/);
   } finally { db.close(); }
@@ -256,110 +256,76 @@ test("redactSecrets is linear on long hyphen-/dot-joined runs and still redacts 
   assert.equal(redactSecrets(`${"a-".repeat(40)}token=hunter2`), `${"a-".repeat(40)}token=[redacted]`, "any identifier prefix is kept");
 });
 
-test("deterministic ingestion collapses recurring Captain's Log blockers by topic through their lifecycle", t => {
-  const { db } = fixture(t);
+test("deterministic sync does not mirror Captain's Log blockers and applies source-agnostic TTL expiry (0 = never)", t => {
+  const { db, store } = fixture(t);
   assert.deepEqual(syncDeterministicExpectations(db, "main", NOW), {
-    captainsLog: { upserted: 0, resolved: 0, expired: 0, skipped: true },
+    expired: { blockers: 0, overdue: 0, undated: 0, legacyCaptainsLog: 0 },
     peopleTodos: { upserted: 0, resolved: 0, reopened: 0, suppressed: 0, skipped: true }, retired: 0,
   }, "missing optional tables are skipped");
-  db.exec(CAPTAINS_LOG_DDL); // The 0.19 ledger shape, without native_channels_json: sync must tolerate it.
-  addBlocker(db, "b1");
-  addBlocker(db, "b2", { channels: "not-an-array", topic: "Klaviyo access" });
-  addBlocker(db, "b3", { blocked: 0 });
-  addBlocker(db, "b4", { agentId: "other" });
-
-  let sync = syncDeterministicExpectations(db, "main", NOW);
-  assert.deepEqual(sync.captainsLog, { upserted: 2, resolved: 0, expired: 0, skipped: false });
-  const [first] = listExpectations(db, { agentId: "main", sourceKind: "captains_log", channel: "#acme-ops" });
-  assert.ok(first);
-  assert.equal(first.dedupKey, blockerKey("shopify api quota"));
-  assert.equal(first.kind, "blocker");
-  assert.equal(first.audienceKey, BLOCKER_AUDIENCE);
-  assert.equal(first.chatType, "channel");
-  assert.equal(first.summary, "Shopify API quota");
-  assert.equal(first.expectedState, "Acme sync is blocked on the Shopify rate limit");
-  assert.deepEqual(first.triggerSpec, { channels: ["#acme-ops", "#eng"] });
-  const second = listExpectations(db, { agentId: "main" }).find(e => e.dedupKey === blockerKey("klaviyo access"))!;
-  assert.equal(second.channel, null, "malformed channels JSON never crashes");
-  assert.deepEqual(second.triggerSpec, {});
-  assert.equal(syncDeterministicExpectations(db, "main", NOW + 1).captainsLog.upserted, 0, "replays are idempotent");
-
-  // A recurring 3-hourly capture of the same topic (different case/punctuation) collapses into the one row.
-  db.prepare(`INSERT INTO captains_log_entries VALUES (?,?,?,?,?,?,?,?,1,NULL,NULL,?,?,?)`)
-    .run("b5", "main", "2026-11-27", NOW + 180 * MINUTE, "hash2", 0, "[BLOCKED] shopify API quota!", "Still rate limited at 3pm",
-      JSON.stringify(["#acme-ops"]), JSON.stringify(["session-2"]), BLOCKER_AUDIENCE);
-  sync = syncDeterministicExpectations(db, "main", NOW + 181 * MINUTE);
-  assert.equal(sync.captainsLog.upserted, 1);
-  assert.equal(listExpectations(db, { agentId: "main", sourceKind: "captains_log" }).length, 2, "one row per topic");
-  const merged = getExpectation(db, first.id, "main")!;
-  assert.equal(merged.expectedState, "Still rate limited at 3pm", "the latest capture refreshes the row");
-  assert.equal(merged.sourceRef, "b5");
-  assert.equal(merged.updatedAtMs, NOW + 181 * MINUTE);
-  assert.deepEqual((merged.evidence as { entryIds: string[] }).entryIds, ["b1", "b5"]);
-  assert.deepEqual((merged.evidence as { sessionRefs: string[] }).sessionRefs, ["session-1", "session-2"]);
-
-  // Every linked entry must resolve before the topic row does.
-  assert.equal(resolveCaptainsLogBlocker(db, { id: "b1", agentId: "main", resolvedAtMs: NOW + 190 * MINUTE, note: "Quota raised" }), true);
-  assert.equal(syncDeterministicExpectations(db, "main", NOW + 191 * MINUTE).captainsLog.resolved, 0);
-  assert.equal(resolveCaptainsLogBlocker(db, { id: "b5", agentId: "main", resolvedAtMs: NOW + 200 * MINUTE, note: "Quota raised to 4k" }), true);
-  sync = syncDeterministicExpectations(db, "main", NOW + 201 * MINUTE);
-  assert.equal(sync.captainsLog.resolved, 1);
-  const resolved = getExpectation(db, first.id, "main")!;
-  assert.equal(resolved.status, "kept");
-  assert.equal(resolved.surpriseScore, 0);
-  assert.equal(resolved.resolutionNote, "Quota raised to 4k");
-  assert.equal(resolved.resolvedAtMs, NOW + 200 * MINUTE);
-
-  // The same topic captured again after its resolution is the blocker resurfacing: the row reopens.
-  db.prepare(`INSERT INTO captains_log_entries VALUES (?,?,?,?,?,?,?,?,1,NULL,NULL,'[]','[]',?)`)
-    .run("b6", "main", "2026-11-28", NOW + 300 * MINUTE, "hash3", 0, "Shopify API quota", "Rate limited again", BLOCKER_AUDIENCE);
-  syncDeterministicExpectations(db, "main", NOW + 301 * MINUTE);
-  assert.equal(getExpectation(db, first.id, "main")?.status, "open");
-  assert.equal(getExpectation(db, first.id, "main")?.createdAtMs, NOW + 301 * MINUTE);
-
-  resolveCaptainsLogBlocker(db, { id: "b2", agentId: "main", resolvedAtMs: NOW + 30 });
-  syncDeterministicExpectations(db, "main", NOW + 302 * MINUTE);
-  assert.equal(getExpectation(db, second.id, "main")?.resolutionNote, "Captain's Log blocker resolved");
-  assert.equal(listExpectations(db, { agentId: "other" }).length, 0, "another agent's blockers are not mirrored");
-});
-
-test("stale Captain's Log blockers auto-expire after blockerAutoExpireMinutes, closing their entries; 0 never expires", t => {
-  const { db } = fixture(t);
   db.exec(CAPTAINS_LOG_DDL);
   addBlocker(db, "b1");
   addBlocker(db, "unscoped", { audience: "" });
-  db.exec("ALTER TABLE captains_log_entries ADD COLUMN native_channels_json TEXT NOT NULL DEFAULT '[]'");
-  db.exec(`UPDATE captains_log_entries SET native_channels_json='["C0AHZFCAS1K"]'`);
-  syncDeterministicExpectations(db, "main", NOW);
-  const row = listExpectations(db, { agentId: "main", sourceKind: "captains_log" })[0]!;
-  assert.deepEqual(row.triggerSpec, { channels: ["#acme-ops", "#eng", "C0AHZFCAS1K"] }, "native ids join the human labels");
-  assert.equal(row.channel, "#acme-ops", "the display label stays human");
+  assert.deepEqual(syncDeterministicExpectations(db, "main", NOW).expired, { blockers: 0, overdue: 0, undated: 0, legacyCaptainsLog: 0 });
+  assert.equal(listExpectations(db, { agentId: "main" }).length, 0, "Captain's Log blockers are never mirrored into expectations");
 
+  const blocker = store.upsertExpectation(base({
+    dedupKey: "session_steward:b1", kind: "blocker", sourceKind: "session_steward",
+    audienceKey: BLOCKER_AUDIENCE, chatType: "channel", dueAtMs: null, nowMs: NOW,
+  })).expectation;
+  const undated = store.upsertExpectation(base({
+    dedupKey: "session_steward:u1", kind: "commitment", sourceKind: "session_steward",
+    audienceKey: BLOCKER_AUDIENCE, chatType: "channel", dueAtMs: null, nowMs: NOW,
+  })).expectation;
   const day = 24 * 60 * MINUTE;
-  assert.equal(syncDeterministicExpectations(db, "main", NOW + 10 * day, { blockerAutoExpireMinutes: 0 }).captainsLog.expired, 0);
-  assert.equal(syncDeterministicExpectations(db, "main", NOW + 2 * day).captainsLog.expired, 0, "72h default not reached");
-  const sync = syncDeterministicExpectations(db, "main", NOW + 3 * day);
-  assert.equal(sync.captainsLog.expired, 2);
-  const expired = getExpectation(db, row.id, "main")!;
-  assert.equal(expired.status, "expired");
-  assert.match(expired.resolutionNote ?? "", /4320 minutes/u);
-  assert.equal(listCaptainsLogEntries(db, { agentId: "main", openOnly: true, blockedOnly: true }).length, 0, "linked entries closed too");
-  assert.equal(syncDeterministicExpectations(db, "main", NOW + 4 * day).captainsLog.upserted, 0, "never re-mirrored");
+  const overdue = store.upsertExpectation(base({
+    dedupKey: "session_steward:o1", kind: "commitment", sourceKind: "session_steward",
+    audienceKey: BLOCKER_AUDIENCE, chatType: "channel", dueAtMs: NOW + day, nowMs: NOW,
+  })).expectation;
+  const manual = store.upsertExpectation(base({
+    dedupKey: "manual:m1", kind: "blocker", sourceKind: "manual",
+    audienceKey: BLOCKER_AUDIENCE, chatType: "channel", dueAtMs: null, nowMs: NOW,
+  })).expectation;
+
+  // 0 disables every TTL rule.
+  assert.deepEqual(syncDeterministicExpectations(db, "main", NOW + 30 * day, {
+    blockerAutoExpireMinutes: 0, undatedExpireMinutes: 0, overdueGraceMinutes: 0,
+  }).expired, { blockers: 0, overdue: 0, undated: 0, legacyCaptainsLog: 0 });
+
+  // Refreshing evidence delays expiry and never regresses.
+  assert.equal(touchExpectationEvidence(db, { id: blocker.id, agentId: "main", evidenceAtMs: NOW + day, nowMs: NOW + day }), true);
+  assert.equal(touchExpectationEvidence(db, { id: blocker.id, agentId: "main", evidenceAtMs: NOW + 1000, nowMs: NOW + day }), false);
+
+  // At +3d: legacy Captain's Log rows expire (both scoped and unscoped!), blocker stays alive because evidence refreshed at +1d.
+  let sync = syncDeterministicExpectations(db, "main", NOW + 3 * day);
+  assert.deepEqual(sync.expired, { blockers: 0, overdue: 0, undated: 0, legacyCaptainsLog: 2 });
+  assert.equal(listCaptainsLogEntries(db, { agentId: "main", openOnly: true, blockedOnly: true }).length, 0);
+
+  // At +4d: blocker hits 72h since its +1d evidence refresh.
+  sync = syncDeterministicExpectations(db, "main", NOW + 4 * day);
+  assert.equal(sync.expired.blockers, 1);
+  assert.equal(getExpectation(db, blocker.id, "main")?.surpriseScore, null, "auto-expiry never fabricates a surprise score");
+
+  // At +8d: overdue item (due +1d) hits 7d grace; undated (14d) stays open.
+  sync = syncDeterministicExpectations(db, "main", NOW + 8 * day);
+  assert.equal(sync.expired.overdue, 1);
+  assert.equal(getExpectation(db, overdue.id, "main")?.status, "expired");
+  assert.equal(getExpectation(db, undated.id, "main")?.status, "open");
+
+  // At +14d: undated expires; manual never auto-expires.
+  sync = syncDeterministicExpectations(db, "main", NOW + 14 * day);
+  assert.equal(sync.expired.undated, 1);
+  assert.equal(getExpectation(db, manual.id, "main")?.status, "open");
+
   assert.throws(() => syncDeterministicExpectations(db, "main", NOW, { blockerAutoExpireMinutes: -1 }), /blockerAutoExpireMinutes/);
+  assert.throws(() => syncDeterministicExpectations(db, "main", NOW, { undatedExpireMinutes: -1 }), /undatedExpireMinutes/);
+  assert.throws(() => syncDeterministicExpectations(db, "main", NOW, { overdueGraceMinutes: -1 }), /overdueGraceMinutes/);
 });
 
-test("scoped per-entry blockers migrate onto the topic key; unproven blockers and Steward rows are retired", t => {
+test("unproven pre-0.20 blockers and Steward rows are retired; valid rows stay open", t => {
   const { db, store } = fixture(t);
-  db.exec(CAPTAINS_LOG_DDL);
-  addBlocker(db, "b1");
-  addBlocker(db, "b2");
-  addBlocker(db, "legacy", { audience: "workspace" });
-  const legacy = (id: string, audienceKey = BLOCKER_AUDIENCE) => store.upsertExpectation(base({ dedupKey: `captains_log:${id}`,
-    kind: "blocker", sourceKind: "captains_log", audienceKey, chatType: audienceKey === "workspace" ? "workspace" : "channel",
-    sourceRef: id, summary: "Shopify API quota", expectedState: "x", dueAtMs: null, evidence: { source: "captains_log", entryId: id } })).expectation;
-  const kept = legacy("b1"), duplicate = legacy("b2");
-  const unproven = legacy("legacy", "workspace");
-  // 0.19 wrote group/channel sessions into `workspace` and DMs as direct:<account>:<sender>.
+  const unproven = store.upsertExpectation(base({ dedupKey: "captains_log:legacy",
+    kind: "blocker", sourceKind: "captains_log", audienceKey: "workspace", chatType: "workspace",
+    sourceRef: "legacy", summary: "Shopify API quota", expectedState: "x", dueAtMs: null })).expectation;
   db.prepare(`INSERT INTO expectations (id, agent_id, dedup_key, kind, source_kind, source_ref, audience_key, chat_type, summary,
       expected_state, trigger_spec_json, evidence_json, status, created_at_ms, updated_at_ms)
     VALUES (?, 'main', ?, 'commitment', 'session_steward', 's', ?, ?, 'x', 'x', '{}', '{}', 'open', ?, ?)`).run("pooled-group", "pooled-group",
@@ -374,14 +340,9 @@ test("scoped per-entry blockers migrate onto the topic key; unproven blockers an
   const sync = syncDeterministicExpectations(db, "main", NOW);
   assert.equal(sync.retired, 3);
   assert.equal(getExpectation(db, unproven.id, "main")?.status, "dismissed");
-  assert.equal(db.prepare("SELECT resolved_at_ms FROM captains_log_entries WHERE id='legacy'").get()?.resolved_at_ms, NOW);
   assert.equal(getExpectation(db, "pooled-group", "main")?.status, "dismissed");
   assert.equal(getExpectation(db, "old-dm", "main")?.status, "dismissed");
   assert.equal(listExpectations(db, { agentId: "main", status: "open", sourceKind: "session_steward" }).length, 1, "new-shape DM kept");
-  const topic = listExpectations(db, { agentId: "main", status: "open", sourceKind: "captains_log" });
-  assert.deepEqual(topic.map(row => [row.id, row.dedupKey]), [[kept.id, blockerKey("shopify api quota")]], "same id, new key");
-  assert.deepEqual((topic[0]!.evidence as { entryIds: string[] }).entryIds, ["b1", "b2"]);
-  assert.equal(getExpectation(db, duplicate.id, "main")?.status, "dismissed");
 });
 
 test("admin People todos and todos about soft-deleted or injection-disabled people are never mirrored", t => {
@@ -411,11 +372,6 @@ test("admin People todos and todos about soft-deleted or injection-disabled peop
   assert.equal(syncDeterministicExpectations(db, "main", NOW + 2 * MINUTE).peopleTodos.reopened, 1);
 });
 
-test("blocker topics normalize case, punctuation and [BLOCKED] prefixes", () => {
-  assert.equal(normalizeBlockerTopic("[BLOCKED] Shopify  API-quota!"), "shopify api quota");
-  assert.equal(normalizeBlockerTopic("   "), "");
-});
-
 test("deterministic ingestion mirrors people todos, parses arbitrary context safely and follows resolve/reopen", t => {
   const { db } = fixture(t);
   db.exec(PEOPLE_TODOS_DDL);
@@ -428,7 +384,6 @@ test("deterministic ingestion mirrors people todos, parses arbitrary context saf
 
   let sync = syncDeterministicExpectations(db, "main", NOW);
   assert.deepEqual(sync.peopleTodos, { upserted: 4, resolved: 0, reopened: 0, suppressed: 0, skipped: false });
-  assert.equal(sync.captainsLog.skipped, true);
   const todo = listExpectations(db, { agentId: "main", personId: "person-1" })[0]!;
   assert.equal(todo.dedupKey, "people_todo:t1");
   assert.equal(todo.kind, "todo");
@@ -491,18 +446,4 @@ test("redactStructured masks nested arrays/objects under credential-named keys a
   const out = redactSecrets(pathological);
   assert.equal(out, "token=[redacted]");
   assert.ok(performance.now() - start < 200, "redactSecrets stays linear on repeated unterminated brackets");
-});
-
-test("mirrorCaptainsLog=false (OODA mirrorSelfWork) mirrors no new [BLOCKED] rows but still reconciles mirrored ones", t => {
-  const { db } = fixture(t);
-  db.exec(CAPTAINS_LOG_DDL);
-  addBlocker(db, "b1");
-  assert.equal(syncDeterministicExpectations(db, "main", NOW, { mirrorCaptainsLog: false }).captainsLog.upserted, 0);
-  assert.deepEqual(listExpectations(db, { agentId: "main" }), []);
-  assert.equal(syncDeterministicExpectations(db, "main", NOW).captainsLog.upserted, 1, "OpenClaw's default mirrors it");
-  addBlocker(db, "b2", { topic: "Stripe payout hold" });
-  resolveCaptainsLogBlocker(db, { id: "b1", agentId: "main", resolvedAtMs: NOW + MINUTE, note: "Quota raised" });
-  const result = syncDeterministicExpectations(db, "main", NOW + 2 * MINUTE, { mirrorCaptainsLog: false });
-  assert.deepEqual([result.captainsLog.upserted, result.captainsLog.resolved], [0, 1]);
-  assert.deepEqual(listExpectations(db, { agentId: "main" }).map(item => [item.summary, item.status]), [["Shopify API quota", "kept"]]);
 });

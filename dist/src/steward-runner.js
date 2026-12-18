@@ -308,6 +308,16 @@ export function providerExceptionDetail(error) {
     ].filter(Boolean);
     return parts.length ? parts.join(", ") : "Steward request failed";
 }
+const PROVIDER_WIDE_CODES = new Set([
+    "transient_provider", "gateway_timeout", "missing_credentials", "auth_denied", "lifecycle_reload",
+]);
+/** True when a completion failure indicates a provider/account outage rather than a single audience or prompt fault. */
+export function isProviderWideFailure(code, detail) {
+    if (PROVIDER_WIDE_CODES.has(code))
+        return true;
+    return code === "provider_error" && typeof detail === "string" &&
+        /(?:server_is_overloaded|rate_limit(?:_exceeded)?|too_many_requests|overloaded)/iu.test(detail);
+}
 function providerFault(response, body) {
     const err = record(body?.error) ?? body;
     // Inspect classification only; upstream bodies may contain prompts or credentials.
@@ -327,7 +337,7 @@ function providerFault(response, body) {
     if ([408, 504, 524].includes(response.status))
         return new Fault("gateway_timeout", diagnostic);
     const inStreamTransient = typeof code === "string" &&
-        /^(?:server_error|rate_limit_exceeded|turn_rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|bad_gateway|upstream_error|upstream_unavailable|proxy_network_unavailable|preferred_account_unavailable|model_source_error|model_source_unreachable)$/iu.test(code);
+        /^(?:server_error|server_is_overloaded|rate_limit_exceeded|turn_rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|bad_gateway|upstream_error|upstream_unavailable|proxy_network_unavailable|preferred_account_unavailable|model_source_error|model_source_unreachable)$/iu.test(code);
     if (response.status !== 400 && ([429, 500, 502, 503, 520, 521, 522, 523].includes(response.status) ||
         inStreamTransient || /stream_incomplete|upstream.*clos(?:ed|ing)|stream.*closed/i.test(detail))) {
         return new Fault("transient_provider", diagnostic, retryAfter(response.headers.get("retry-after")));

@@ -2,7 +2,8 @@ import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import type { ChatType } from "./config.js";
 import { type EmotionalSalienceOptions, type EmotionalSalienceSignal } from "./emotional-salience.js";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { type ExpectationChatType } from "./expectations-store.js";
+import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
 import type { WorkStore } from "./work-store.js";
 import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
@@ -134,26 +135,6 @@ export declare function listCaptainsLogEntries(db: DatabaseSync, options: {
     limit?: number;
     audienceKey?: string;
 }): CaptainsLogEntry[];
-/** Outbox entries are committed with the log receipt, including when recovery publishes it. */
-export declare function pendingCaptainsLogFollowUp(db: DatabaseSync, agentId: string, enabled: boolean, expireMinutes: number): {
-    id: string;
-    audienceKey: string;
-    topic: string;
-    summary: string;
-    channels: string[];
-    blocked: boolean;
-    capturedAtMs: number;
-    mirrorPending: boolean;
-    decisionPending: boolean;
-}[];
-export declare function listOpenBlockers(db: DatabaseSync, agentId: string, limit?: number): CaptainsLogEntry[];
-/** Resolve an open blocker once, without modifying its original capture or reopening it on replay. */
-export declare function resolveCaptainsLogBlocker(db: DatabaseSync, options: {
-    id: string;
-    agentId: string;
-    resolvedAtMs?: number;
-    note?: string;
-}): boolean;
 export type CaptainsLogPassOptions = {
     agentId: string;
     /** The live OpenClaw agent database, not the plugin work database. */
@@ -174,6 +155,15 @@ export type CaptainsLogPassOptions = {
     maxExistingLogChars?: number;
     timeoutMs?: number;
     excludeChatTypes?: readonly ChatType[];
+    /**
+     * Audience chat types written to shared `memory/YYYY-MM-DD.md` (default `["workspace", "channel"]`; add `"group"` or
+     * `"direct"` to opt in). Entries outside this list still persist in `captains_log_entries` under their `audience_key`.
+     */
+    dailyLogChatTypes?: readonly ExpectationChatType[];
+    /** Consecutive provider-wide failures before stopping the audience loop early (default 2; `0` = never bail). */
+    maxConsecutiveFailures?: number;
+    /** Cooperative wall-clock budget in minutes checked between audience calls (`0` = unlimited). */
+    maxPassMinutes?: number;
     /**
      * Cue emotionally salient human messages (Inside Out grades in the work database) to Steward, persist grounded salience
      * privately in the ledger, and rank salient entries right behind blockers. Missing or late grades never block capture.

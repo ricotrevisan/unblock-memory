@@ -106,6 +106,15 @@ function richDb(t: TestContext) {
         expectations.resolveExpectation({ id: row.id, agentId: "main", status: dedupKey, resolvedAtMs: NOW });
       }
     }
+    expectations.upsertExpectation({
+      agentId: "main", kind: "blocker", sourceKind: "session_steward", sourceRef: PATH, audienceKey: "workspace",
+      chatType: "workspace", summary: `${CLIENT} approval`, expectedState: MESSAGE, nowMs: NOW - 1, dedupKey: "blocker:open",
+    });
+    const closedBlocker = expectations.upsertExpectation({
+      agentId: "main", kind: "blocker", sourceKind: "session_steward", sourceRef: PATH, audienceKey: "workspace",
+      chatType: "workspace", summary: "Already fixed blocker", expectedState: MESSAGE, nowMs: NOW - 2, dedupKey: "blocker:closed",
+    }).expectation;
+    expectations.resolveExpectation({ id: closedBlocker.id, agentId: "main", status: "kept", resolvedAtMs: NOW });
     const grade = db.prepare(`INSERT INTO inside_out
       (interaction_id,rubric,session_id,message_id,assistant_id,human_key,sender_id,channel,source,
        target_at,reviewed_at,model,context_trimmed,joy,sadness,fear,anger,disgust,surprise,person_id)
@@ -169,7 +178,7 @@ test("telemetry exports only anonymous aggregates from a rich read-only DB", t =
   t.after(() => db.close());
   const telemetry = buildNodeTelemetrySnapshot(db, { ...IDS, sinceHours: 1 });
   assert.deepEqual(telemetry.crystals, { stm: 1, ltm: 1, coreMemories: 1 });
-  assert.deepEqual(telemetry.expectations, { open: 4, kept: 1, broken: 1, overdue: 1 });
+  assert.deepEqual(telemetry.expectations, { open: 5, kept: 2, broken: 1, overdue: 1 });
   assert.deepEqual(telemetry.derivedObservations, { fresh: 1, stale: 1, totalHits: 8 });
   // Pending only, this agent only, labelled by the store's own kinds.
   assert.deepEqual(telemetry.skillProposals, { pending: 2, byKind: { description_update: 1, new_skill: 1 } });

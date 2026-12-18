@@ -9,7 +9,6 @@ export declare function registerStewardRuntime(api: OpenClawPluginApi, options: 
     lastCaptainsLogResults: () => Map<string, import("./steward-captains-log.js").CaptainsLogPassResult>;
     lastOutcomeLedgerResults: () => Map<string, import("./outcome-ledger.js").OutcomeLedgerPassResult>;
     lastExpectationsResults: () => Map<string, import("./steward-expectations.js").ExpectationsPassResult>;
-    lastCaptainsLogResolutions: () => Map<string, import("./steward-expectations.js").ResolveFromCaptainsLogResult>;
     lastCrystalsResults: () => Map<string, import("./steward-crystals.js").CrystalsPassResult>;
     lastOvernightResults: () => Map<string, import("./steward-overnight.js").OvernightThinkingPassResult>;
     lastSkillsResults: () => Map<string, import("./steward-skills.js").StewardSkillsPassResult>;

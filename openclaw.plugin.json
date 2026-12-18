@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.19",
+  "version": "0.31.20",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -2016,6 +2016,13 @@
             "default": 1,
             "description": "Maximum concurrent background Steward passes across agents. 0 is unlimited."
           },
+          "maxPassMinutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "default": 0,
+            "description": "Cooperative wall-clock budget per background pass in minutes, checked between audience calls. 0 is unlimited."
+          },
           "shutdownGraceMs": {
             "type": "integer",
             "minimum": 0,
@@ -2045,6 +2052,12 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Retries per transient provider request failure; 0 disables retries."
+              },
+              "maxConsecutiveFailures": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 2,
+                "description": "Consecutive provider-wide failures (overload, rate limit, gateway timeout, auth) before stopping the outer audience loop early; 0 disables the circuit breaker."
               },
               "retryBaseMs": {
                 "type": "integer",
@@ -2253,6 +2266,20 @@
                   ]
                 }
               },
+              "dailyLogChatTypes": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "workspace",
+                    "channel",
+                    "group",
+                    "direct"
+                  ]
+                },
+                "uniqueItems": true,
+                "description": "Audience chat types appended to shared memory/YYYY-MM-DD.md. Default [\"workspace\", \"channel\"]; add \"group\" or \"direct\" to opt in. Other entries remain private in the captains_log_entries ledger."
+              },
               "includeEmotionalSalience": {
                 "type": "boolean"
               },
@@ -2316,7 +2343,7 @@
           "expectations": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Expectations pass (6th primitive). Captain's Log [BLOCKED] entries and open people todos are mirrored deterministically with no model call, even without a Steward runner; session extraction and the due/resolution sweep use the Steward model. Enabled by default.",
+            "description": "Expectations pass (6th primitive). Open people todos sync and source-agnostic TTL expiry run deterministically with no model; unified per-audience session extraction and judgment uses the Steward model. Enabled by default.",
             "properties": {
               "enabled": {
                 "type": "boolean"
@@ -2333,12 +2360,12 @@
               "dueLeadMinutes": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Sweep open expectations due within this many minutes; overdue ones always qualify."
+                "description": "Lead window stored in triggerSpec.dueLeadMs for due-soon expectation whispers."
               },
               "sweepAfterMinutes": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Sweep open expectations older than this, due date or not."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "maxSessionsPerRun": {
                 "type": "integer",
@@ -2353,17 +2380,17 @@
               "maxSweepItems": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "0 = unlimited."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "sweepBatchSize": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Open expectations judged per sweep model call; 0 = unlimited."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "maxSweepEvidenceChars": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Character budget of session evidence per sweep model call; 0 = unlimited."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "timeoutMs": {
                 "type": "integer",
@@ -2392,22 +2419,33 @@
                   ]
                 },
                 "uniqueItems": true,
-                "description": "Session chat types whose conversations are evidence for sweeping workspace-audience expectations. Default [\"channel\"]; a 1:1 assistant can add \"group\" or \"direct\" (sessions must not be in excludeChatTypes); [] = none."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "extract": {
                 "type": "boolean"
               },
               "sweep": {
-                "type": "boolean"
+                "type": "boolean",
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "blockerAutoExpireMinutes": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Auto-expire a mirrored Captain's Log blocker (and close its ledger entries) when its topic has not been re-captured within this many minutes. Default 4320 (72h); 0 = never auto-expire."
+                "description": "Auto-expire open non-manual blockers without fresh evidence within this many minutes (and close legacy open Captain's Log blocker rows). Default 4320 (72h); 0 = never auto-expire."
+              },
+              "undatedExpireMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Auto-expire open undated non-blocker expectations without fresh evidence within this many minutes. Default 20160 (14d); 0 = never auto-expire."
+              },
+              "overdueGraceMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Auto-expire open overdue expectations once both dueAt and last evidence are older than this many minutes. Default 10080 (7d); 0 = never auto-expire."
               },
               "captainsLogDecisionResolve": {
                 "type": "boolean",
-                "description": "After each Captain's Log append, check open expectations in the entries' exact audience (filtered by captainsLogResolveChatTypes) with batched d1.2 choice calls. Requires decisionModel.enabled. Default true."
+                "description": "Deprecated compatibility no-op (Captain's Log cross-feed has been removed)."
               },
               "captainsLogResolveChatTypes": {
                 "type": "array",
@@ -2421,32 +2459,57 @@
                   ]
                 },
                 "uniqueItems": true,
-                "description": "Expectation chat types eligible for the audience-scoped post-Captain's-Log d1.2 check. Default [\"workspace\", \"channel\"]; add \"group\" or \"direct\" to opt in."
+                "description": "Deprecated alias for decisionResolveChatTypes."
               },
               "captainsLogResolveMinConfidence": {
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1,
-                "description": "Minimum probability of the chosen resolved/broken option before the post-Captain's-Log check applies it. Default 0.85."
+                "description": "Deprecated alias for decisionResolveMinConfidence."
               },
               "captainsLogResolveTimeoutMs": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Post-Captain's-Log d1.2 request timeout in ms. Default 15000; 0 = no plugin-side limit (the decisions SDK still caps one request at 60 s)."
+                "description": "Deprecated alias for decisionResolveTimeoutMs."
+              },
+              "decisionResolveChatTypes": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "workspace",
+                    "channel",
+                    "group",
+                    "direct"
+                  ]
+                },
+                "uniqueItems": true,
+                "description": "Expectation chat types eligible for OODA Signal Bus d1.2 verification. Default [\"workspace\", \"channel\"]; add \"group\" or \"direct\" to opt in."
+              },
+              "decisionResolveMinConfidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Minimum probability of the chosen resolved/broken option before OODA Signal Bus d1.2 verification applies it. Default 0.85."
+              },
+              "decisionResolveTimeoutMs": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "OODA Signal Bus d1.2 request timeout in ms. Default 15000; 0 = no plugin-side limit (the decisions SDK still caps one request at 60 s)."
               },
               "decisionBatchSize": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Open expectations per d1.2 verdict call (post-Captain's-Log and OODA Signal Bus checks). Default 24; 0 = all candidates in one call."
+                "description": "Open expectations per d1.2 verdict call (OODA Signal Bus checks). Default 24; 0 = all candidates in one call."
               },
               "maxVerifyAttempts": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Sweep evidence re-verification rounds before audiences whose transcripts changed are held for the next pass. Default 3; 0 = repeat until stable."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "mirrorSelfWork": {
                 "type": "boolean",
-                "description": "Mirror the agent's own Captain's Log [BLOCKED] rows and self-commitments into expectations. Default true on OpenClaw; false on OODA, where objectives own the agent's own work."
+                "description": "Track the agent's own blockers and self-commitments in expectations. Default true on OpenClaw; false on OODA, where objectives own the agent's own work."
               },
               "signalBridge": {
                 "type": "boolean",

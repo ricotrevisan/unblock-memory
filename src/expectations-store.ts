@@ -88,6 +88,7 @@ export const EXPECTATIONS_SCHEMA = `CREATE TABLE IF NOT EXISTS expectations (
   resolution_evidence_json TEXT CHECK(resolution_evidence_json IS NULL OR json_valid(resolution_evidence_json)),
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL,
+  last_evidence_at_ms INTEGER,
   resolved_at_ms INTEGER,
   revision INTEGER NOT NULL DEFAULT 0,
   UNIQUE(agent_id, dedup_key)
@@ -108,7 +109,7 @@ export type Expectation = {
   audienceKey: string; chatType: ExpectationChatType; subjectPersonId: string | null; subjectLabel: string | null;
   channel: string | null; summary: string; expectedState: string; dueAtMs: number | null; triggerSpec: ExpectationTriggerSpec;
   evidence: unknown; status: ExpectationStatus; surpriseScore: number | null; resolutionNote: string | null;
-  resolutionEvidence: unknown; createdAtMs: number; updatedAtMs: number; resolvedAtMs: number | null;
+  resolutionEvidence: unknown; createdAtMs: number; updatedAtMs: number; lastEvidenceAtMs: number | null; resolvedAtMs: number | null;
   revision: number;
 };
 
@@ -351,7 +352,8 @@ function expectation(row: Record<string, unknown>): Expectation {
     triggerSpec: normalizeTriggerSpec(parseJson(row.trigger_spec_json, {})), evidence: parseJson(row.evidence_json, {}),
     status: row.status as ExpectationStatus, surpriseScore: nullableNumber(row.surprise_score),
     resolutionNote: nullableText(row.resolution_note), resolutionEvidence: parseJson(row.resolution_evidence_json, null),
-    createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms), resolvedAtMs: nullableNumber(row.resolved_at_ms),
+    createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
+    lastEvidenceAtMs: nullableNumber(row.last_evidence_at_ms), resolvedAtMs: nullableNumber(row.resolved_at_ms),
     revision: Number(row.revision ?? 0),
   };
 }
@@ -363,11 +365,13 @@ export function ensureExpectationsSchema(db: DatabaseSync): void {
     const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(EXPECTATIONS_COMPONENT)?.version;
     if (version !== undefined && version !== EXPECTATIONS_SCHEMA_VERSION) throw new Error("Unsupported expectations schema version");
     return version === EXPECTATIONS_SCHEMA_VERSION && columnExists(db, TABLE, "revision") &&
+      columnExists(db, TABLE, "last_evidence_at_ms") &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(RESOLVED_SOURCE_INDEX) !== undefined;
   };
   ensureSchemaUnderWriteLock(db, ready, () => {
     db.exec(EXPECTATIONS_SCHEMA);
     if (!columnExists(db, TABLE, "revision")) db.exec("ALTER TABLE expectations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    if (!columnExists(db, TABLE, "last_evidence_at_ms")) db.exec("ALTER TABLE expectations ADD COLUMN last_evidence_at_ms INTEGER");
     db.prepare("INSERT INTO memory_schema VALUES (?,?) ON CONFLICT(component) DO UPDATE SET version=excluded.version")
       .run(EXPECTATIONS_COMPONENT, EXPECTATIONS_SCHEMA_VERSION);
   });
@@ -407,9 +411,9 @@ export function upsertExpectation(db: DatabaseSync, input: ExpectationInput): Ex
       const id = randomUUID();
       db.prepare(`INSERT INTO expectations (id, agent_id, dedup_key, kind, source_kind, source_ref, audience_key, chat_type,
           subject_person_id, subject_label, channel, summary, expected_state, due_at_ms, trigger_spec_json, evidence_json, status,
-          created_at_ms, updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?)`)
+          created_at_ms, updated_at_ms, last_evidence_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?)`)
         .run(id, agentId, dedupKey, kind, sourceKind, sourceRef, audienceKey, chatType, personId, label, channel, summary, expectedState,
-          dueAtMs, triggerJson, evidenceJson, now, now);
+          dueAtMs, triggerJson, evidenceJson, now, now, occurrence ?? now);
       return { action: "inserted", expectation: expectation(db.prepare("SELECT * FROM expectations WHERE id=?").get(id)!) };
     }
     const recurring = occurrence !== null && sourceKind === "session_steward" && existing.source_kind === sourceKind &&
@@ -428,22 +432,42 @@ export function upsertExpectation(db: DatabaseSync, input: ExpectationInput): Ex
     }
     const openedAt = !reopen ? null : input.reopen === true
       ? Math.max(now, Number(existing.created_at_ms) + 1, Number(existing.resolved_at_ms ?? 0)) : occurrence;
+    const priorEvidenceAt = Number(existing.last_evidence_at_ms ?? existing.created_at_ms);
+    const nextEvidenceAt = reopen ? (occurrence ?? openedAt ?? now)
+      : occurrence !== null && occurrence > priorEvidenceAt ? occurrence
+      : evidence !== existing.evidence_json && now > priorEvidenceAt ? now : null;
     const params: SQLInputValue[] = [sourceRef, personId, label, channel, summary, expectedState, dueAtMs, triggerJson, evidence];
     const changed = Number(db.prepare(`UPDATE expectations SET source_ref=?, subject_person_id=?, subject_label=?, channel=?, summary=?,
         expected_state=?, due_at_ms=?, trigger_spec_json=?, evidence_json=?, updated_at_ms=?, revision=revision+1,
         created_at_ms=COALESCE(?, created_at_ms),
+        last_evidence_at_ms=COALESCE(?, last_evidence_at_ms),
         status=CASE WHEN ? THEN 'open' ELSE status END,
         surprise_score=CASE WHEN ? THEN NULL ELSE surprise_score END,
         resolution_note=CASE WHEN ? THEN NULL ELSE resolution_note END,
         resolution_evidence_json=CASE WHEN ? THEN NULL ELSE resolution_evidence_json END,
         resolved_at_ms=CASE WHEN ? THEN NULL ELSE resolved_at_ms END
-      WHERE id=? AND (? OR source_ref IS NOT ? OR subject_person_id IS NOT ? OR subject_label IS NOT ? OR channel IS NOT ? OR summary IS NOT ?
-        OR expected_state IS NOT ? OR due_at_ms IS NOT ? OR trigger_spec_json IS NOT ? OR evidence_json IS NOT ?)`)
-      .run(...params, now, openedAt,
-        ...Array<number>(5).fill(Number(reopen)), String(existing.id), Number(reopen), ...params).changes) > 0;
+      WHERE id=? AND (? OR (? IS NOT NULL AND last_evidence_at_ms IS NOT ?) OR source_ref IS NOT ? OR subject_person_id IS NOT ?
+        OR subject_label IS NOT ? OR channel IS NOT ? OR summary IS NOT ? OR expected_state IS NOT ? OR due_at_ms IS NOT ?
+        OR trigger_spec_json IS NOT ? OR evidence_json IS NOT ?)`)
+      .run(...params, now, openedAt, nextEvidenceAt,
+        ...Array<number>(5).fill(Number(reopen)), String(existing.id), Number(reopen), nextEvidenceAt, nextEvidenceAt, ...params).changes) > 0;
     const row = expectation(db.prepare("SELECT * FROM expectations WHERE id=?").get(String(existing.id))!);
     return { action: reopen ? "reopened" : changed ? "updated" : "unchanged", expectation: row };
   });
+}
+
+/** Refresh `last_evidence_at_ms` when fresh transcript evidence confirms an open item is still active (never regresses). */
+export function touchExpectationEvidence(db: DatabaseSync, input: {
+  id: string; agentId: string; evidenceAtMs?: number; nowMs?: number; expectedRevision?: number;
+}): boolean {
+  if (!hasTable(db)) return false;
+  ensureExpectationsSchema(db);
+  const now = optionalTime(input.nowMs, "nowMs") ?? Date.now();
+  const evidenceAt = optionalTime(input.evidenceAtMs, "evidenceAtMs") ?? now;
+  return Number(db.prepare(`UPDATE expectations SET last_evidence_at_ms=MAX(COALESCE(last_evidence_at_ms, created_at_ms), ?),
+      updated_at_ms=?, revision=revision+1 WHERE id=? AND agent_id=? AND status='open'
+      AND (? IS NULL OR revision=?) AND (last_evidence_at_ms IS NULL OR last_evidence_at_ms < ?)`)
+    .run(evidenceAt, now, input.id, input.agentId, input.expectedRevision ?? null, input.expectedRevision ?? null, evidenceAt).changes) > 0;
 }
 
 /** Resolve an `open` expectation once. Returns false when it is missing, belongs to another agent, or is already resolved. */
@@ -565,39 +589,31 @@ export class ExpectationsStore {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Deterministic, zero-model-cost ingestion from Captain's Log blockers and people todos.
+// Deterministic, zero-model-cost ingestion from people todos and source-agnostic TTL expiry.
 // ---------------------------------------------------------------------------------------------------------------
 
 export type DeterministicSyncOptions = {
-  /**
-   * Auto-expire a mirrored Captain's Log blocker whose topic has not been re-captured within this many minutes, also
-   * resolving its linked ledger entries (default `4320` = 72h; `0` = never auto-expire).
-   */
+  /** Auto-expire open non-manual blockers without fresh evidence within this many minutes (default `4320` = 72h; `0` = never). */
   blockerAutoExpireMinutes?: number;
-  /** Mirror new open `[BLOCKED]` entries (default `true`). Off, already-mirrored rows still reconcile and expire. */
-  mirrorCaptainsLog?: boolean;
+  /** Auto-expire open undated non-blocker expectations without fresh evidence within this many minutes (default `20160` = 14d; `0` = never). */
+  undatedExpireMinutes?: number;
+  /** Auto-expire open overdue expectations once dueAt and last evidence are both older than this many minutes (default `10080` = 7d; `0` = never). */
+  overdueGraceMinutes?: number;
 };
 
 export const DEFAULT_BLOCKER_AUTO_EXPIRE_MINUTES = 4320;
+export const DEFAULT_UNDATED_EXPIRE_MINUTES = 20160;
+export const DEFAULT_OVERDUE_GRACE_MINUTES = 10080;
 
 export type DeterministicSyncResult = {
-  captainsLog: { upserted: number; resolved: number; expired: number; skipped: boolean };
+  expired: { blockers: number; overdue: number; undated: number; legacyCaptainsLog: number };
   peopleTodos: { upserted: number; resolved: number; reopened: number; suppressed: number; skipped: boolean };
-  /** Open pre-0.20 Steward rows retired because their audience cannot be proven (pooled group/channel, provider-less DM). */
+  /** Open pre-0.20 rows retired because their audience cannot be proven (pooled group/channel, provider-less DM). */
   retired: number;
 };
 
-const CAPTAINS_LOG_TOPIC_PREFIX = "captains_log_topic:";
-const LEGACY_CAPTAINS_LOG_PREFIX = "captains_log:";
-const CAPTAINS_LOG_RESOLVED = "captains_log_resolved";
-const CAPTAINS_LOG_EXPIRED = "captains_log_auto_expired";
-/** `resolutionEvidence.source` of a post-Captain's-Log d1.2 resolution. */
-export const CAPTAINS_LOG_DECISION_SOURCE = "captains_log_decision";
 /** `resolutionEvidence.source` of an OODA Signal Bus d1.2 resolution. */
 export const SIGNAL_DECISION_SOURCE = "signal_decision";
-/** Resolutions that a fresh capture of the same topic may reopen (never an operator's dismissal). */
-const CAPTAINS_LOG_REOPENABLE = new Set([CAPTAINS_LOG_RESOLVED, CAPTAINS_LOG_EXPIRED, "steward_sweep", CAPTAINS_LOG_DECISION_SOURCE,
-  SIGNAL_DECISION_SOURCE]);
 const PEOPLE_TODO_PREFIX = "people_todo:";
 const PEOPLE_TODO_RESOLVED = "people_todo_resolved";
 const PEOPLE_TODO_SUPPRESSED = "people_todo_suppressed";
@@ -611,16 +627,6 @@ export function isAdministrativePeopleTodo(kind: string): boolean {
   return ADMIN_TODO_KIND.test(kind);
 }
 
-/** Recurring captures of one blocker collapse onto this key (case, punctuation and `[BLOCKED]` prefixes ignored). */
-export function normalizeBlockerTopic(topic: string): string {
-  return topic.normalize("NFKC").toLowerCase().replace(/^(?:\s*\[blocked\]\s*:?\s*)+/u, "")
-    .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-}
-
-function parseStringArray(text: unknown): string[] {
-  return uniqueStrings(parseJson(text, []));
-}
-
 function columnExists(db: DatabaseSync, table: string, column: string): boolean {
   return db.prepare(`SELECT 1 FROM pragma_table_info(?) WHERE name=?`).get(table, column) !== undefined;
 }
@@ -628,13 +634,6 @@ function columnExists(db: DatabaseSync, table: string, column: string): boolean 
 function evidenceSource(text: unknown): unknown {
   const evidence = parseJson(text, null);
   return isRecord(evidence) ? evidence.source : undefined;
-}
-
-/** Every Captain's Log entry an expectation mirrors (topic rows track `entryIds`; pre-0.20 rows one `entryId`). */
-function linkedEntryIds(row: Record<string, unknown>): string[] {
-  const evidence = parseJson(row.evidence_json, {});
-  const ids = isRecord(evidence) ? [...uniqueStrings(evidence.entryIds), ...uniqueStrings([evidence.entryId])] : [];
-  return [...new Set(ids.length ? ids : [String(row.source_ref)])];
 }
 
 function personInjectable(db: DatabaseSync, hasPeople: boolean, personId: string): boolean {
@@ -657,165 +656,49 @@ function todoFields(kind: string, contextJson: unknown) {
   return { personId, label, summary, expectedState, senderIds };
 }
 
-type BlockerEntry = {
-  id: string; topic: string; summary: string; labels: string[]; natives: string[]; sessionRefs: string[]; day: string; capturedAtMs: number;
-};
-
-/** Legacy ledger rows have no trustworthy conversation identity (`audience_key`): never turn them into expectations. */
-const captainsLogScoped = (db: DatabaseSync) => columnExists(db, "captains_log_entries", "audience_key");
-
 /**
- * Mirror open, audience-scoped `[BLOCKED]` Captain's Log entries (all of them, or just `changedIds` after an append) into
- * one blocker expectation per normalized topic. Returns how many expectation rows changed.
+ * Source-agnostic deterministic TTL expiry for open non-manual, non-`people_todo` expectations, plus cleanup of legacy
+ * open `captains_log_entries` blockers. Auto-expiry leaves `surprise_score = NULL` (never fabricates a broken score).
  */
-function mirrorOpenCaptainsLogBlockers(db: DatabaseSync, agentId: string, nowMs: number, changedIds?: readonly string[]): number {
-  const native = columnExists(db, "captains_log_entries", "native_channels_json") ? "native_channels_json" : "'[]'";
-  const groups = new Map<string, { audienceKey: string; chatType: ExpectationChatType; topicKey: string; entries: BlockerEntry[] }>();
-  for (const row of db.prepare(`SELECT id, topic, summary, channels_json, ${native} AS native_channels_json, session_refs_json,
-      audience_key,
-      captured_at_ms, day FROM captains_log_entries WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL
-      AND TRIM(audience_key) NOT IN ('', 'workspace')
-      ${changedIds ? "AND id IN (SELECT value FROM json_each(?))" : ""}
-      ORDER BY captured_at_ms, id`).all(agentId, ...changedIds ? [JSON.stringify(changedIds)] : [])) {
-    const entry: BlockerEntry = {
-      id: String(row.id), topic: oneLine(String(row.topic)), summary: oneLine(String(row.summary)),
-      labels: parseStringArray(row.channels_json), natives: parseStringArray(row.native_channels_json),
-      sessionRefs: parseStringArray(row.session_refs_json), day: String(row.day), capturedAtMs: Number(row.captured_at_ms),
-    };
-    const audienceKey = String(row.audience_key);
-    const chatType = audienceKey.split(":", 1)[0];
-    if (chatType !== "direct" && chatType !== "group" && chatType !== "channel") continue;
-    const topicKey = normalizeBlockerTopic(entry.topic) || normalizeBlockerTopic(entry.summary) || `entry ${entry.id}`;
-    const dedupKey = CAPTAINS_LOG_TOPIC_PREFIX + JSON.stringify([audienceKey, topicKey]);
-    if (!groups.has(dedupKey)) groups.set(dedupKey, { audienceKey, chatType, topicKey, entries: [] });
-    groups.get(dedupKey)!.entries.push(entry);
+function expireStaleExpectations(db: DatabaseSync, agentId: string, nowMs: number,
+  ttl: { blockerMinutes: number; undatedMinutes: number; overdueMinutes: number }, result: DeterministicSyncResult): void {
+  const ref = "COALESCE(last_evidence_at_ms, updated_at_ms, created_at_ms)";
+  if (ttl.blockerMinutes > 0) {
+    const cutoff = nowMs - ttl.blockerMinutes * 60_000;
+    result.expired.blockers = Number(db.prepare(`UPDATE expectations SET status='expired', surprise_score=NULL,
+        resolution_note=?, resolution_evidence_json=?, resolved_at_ms=?, updated_at_ms=?, revision=revision+1
+      WHERE agent_id=? AND status='open' AND kind='blocker' AND source_kind NOT IN ('manual', 'people_todo')
+        AND (due_at_ms IS NULL OR due_at_ms <= ?) AND ${ref} <= ?`)
+      .run(`Auto-expired: blocker without fresh evidence for ${ttl.blockerMinutes} minutes`,
+        JSON.stringify({ source: "ttl_auto_expired", rule: "blocker", ttlMinutes: ttl.blockerMinutes }),
+        nowMs, nowMs, agentId, nowMs, cutoff).changes);
   }
-
-  const byKey = db.prepare("SELECT * FROM expectations WHERE agent_id=? AND dedup_key=?");
-  let upserted = 0;
-  for (const [dedupKey, { audienceKey, chatType, topicKey, entries }] of groups) {
-    // Pre-0.20 rows were keyed per entry: adopt the first as the topic row, retire the rest as merged duplicates.
-    const legacy = entries.flatMap(entry => {
-      const row = byKey.get(agentId, LEGACY_CAPTAINS_LOG_PREFIX + entry.id);
-      return row && row.status === "open" && row.audience_key === audienceKey ? [row] : [];
-    });
-    let existing = byKey.get(agentId, dedupKey);
-    if (!existing && legacy.length) {
-      db.prepare("UPDATE expectations SET dedup_key=?, revision=revision+1 WHERE id=?").run(dedupKey, String(legacy[0]!.id));
-      existing = byKey.get(agentId, dedupKey);
-    }
-    for (const duplicate of legacy) {
-      if (String(duplicate.id) === String(existing?.id)) continue;
-      resolveExpectation(db, { id: String(duplicate.id), agentId, status: "dismissed", resolutionNote: "Merged into the recurring topic blocker",
-        resolutionEvidence: { source: "captains_log_merged", into: dedupKey }, resolvedAtMs: nowMs });
-    }
-    const latest = entries.at(-1)!;
-    const previous = existing ? linkedEntryIds(existing) : [];
-    const entryIds = [...new Set([...previous, ...entries.map(entry => entry.id)])];
-    const labels = [...new Set([...latest.labels, ...entries.flatMap(entry => entry.labels)])];
-    const natives = [...new Set(entries.flatMap(entry => entry.natives))];
-    const previousEvidence = changedIds ? parseJson(existing?.evidence_json, {}) : undefined;
-    const priorEvidence = isRecord(previousEvidence) ? previousEvidence : undefined;
-    const priorTriggers = changedIds ? parseJson(existing?.trigger_spec_json, {}) : undefined;
-    const channels = [...new Set([...labels, ...natives, ...(isRecord(priorTriggers) ? uniqueStrings(priorTriggers.channels) : [])])];
-    const priorAt = Number(priorEvidence?.lastCapturedAtMs ?? priorEvidence?.capturedAtMs ?? -1);
-    const prior = changedIds && existing && (priorAt > latest.capturedAtMs ||
-      (priorAt === latest.capturedAtMs && String(existing.source_ref) > latest.id)) ? existing : undefined;
-    const lastCapturedAtMs = prior ? priorAt : latest.capturedAtMs;
-    const lastId = prior ? String(prior.source_ref) : latest.id;
-    // A fresh capture after a deterministic or Steward resolution is the blocker resurfacing; an operator dismissal stands.
-    const reopen = !!existing && existing.status !== "open" && CAPTAINS_LOG_REOPENABLE.has(String(evidenceSource(existing.resolution_evidence_json))) &&
-      entries.some(entry => entry.capturedAtMs > Number(existing.resolved_at_ms ?? Infinity));
-    const upsert = upsertExpectation(db, {
-      agentId, dedupKey, kind: "blocker", sourceKind: "captains_log", sourceRef: lastId,
-      audienceKey, chatType, channel: prior ? nullableText(prior.channel) : labels[0] ?? null,
-      summary: prior ? String(prior.summary) : latest.topic || latest.summary || "Captain's Log blocker",
-      expectedState: prior ? String(prior.expected_state) : latest.summary || latest.topic || "Blocker resolved",
-      // Native ids make `channel_match` fire on real hook contexts (which carry ids, not `#labels`).
-      triggerSpec: { channels },
-      evidence: { source: "captains_log", topicKey, entryIds, entryId: lastId, day: prior ? priorEvidence?.day : latest.day,
-        capturedAtMs: lastCapturedAtMs, lastCapturedAtMs,
-        sessionRefs: [...new Set([...uniqueStrings(priorEvidence?.sessionRefs), ...entries.flatMap(entry => entry.sessionRefs)])] },
-      reopen, nowMs,
-    });
-    if (upsert.action !== "unchanged") upserted++;
+  if (ttl.overdueMinutes > 0) {
+    const cutoff = nowMs - ttl.overdueMinutes * 60_000;
+    result.expired.overdue = Number(db.prepare(`UPDATE expectations SET status='expired', surprise_score=NULL,
+        resolution_note=?, resolution_evidence_json=?, resolved_at_ms=?, updated_at_ms=?, revision=revision+1
+      WHERE agent_id=? AND status='open' AND source_kind NOT IN ('manual', 'people_todo')
+        AND due_at_ms IS NOT NULL AND due_at_ms <= ? AND ${ref} <= ?`)
+      .run(`Auto-expired: overdue with no fresh evidence for ${ttl.overdueMinutes} minutes`,
+        JSON.stringify({ source: "ttl_auto_expired", rule: "overdue", ttlMinutes: ttl.overdueMinutes }),
+        nowMs, nowMs, agentId, cutoff, cutoff).changes);
   }
-  return upserted;
-}
-
-/**
- * Scheduled reconciliation of mirrored blockers: close expectations whose entries all resolved, auto-expire stale ones
- * (and their entries), retire rows whose audience cannot be proven, and expire stale unscoped ledger blockers.
- */
-function reconcileAndExpireCaptainsLogBlockers(db: DatabaseSync, agentId: string, nowMs: number, expireMinutes: number,
-  scoped: boolean, result: DeterministicSyncResult): void {
-  const linked = db.prepare(`SELECT id, captured_at_ms, resolved_at_ms, resolution_note,
-      ${scoped ? "audience_key" : "''"} AS audience_key FROM captains_log_entries
-    WHERE agent_id=? AND id IN (SELECT value FROM json_each(?)) ORDER BY captured_at_ms, id`);
-  const closeEntry = db.prepare(`UPDATE captains_log_entries SET resolved_at_ms=?, resolution_note=?
-    WHERE id=? AND agent_id=? AND blocked=1 AND resolved_at_ms IS NULL`);
-  const expireMs = expireMinutes * 60_000;
-  for (const row of db.prepare("SELECT * FROM expectations WHERE agent_id=? AND status='open' AND source_kind='captains_log'").all(agentId)) {
-    const entries = linked.all(agentId, JSON.stringify(linkedEntryIds(row)));
-    const audience = String(row.audience_key).trim();
-    if (!audience || audience === WORKSPACE_AUDIENCE || !entries.length ||
-        entries.some(entry => entry.audience_key !== row.audience_key)) {
-      const note = "Captain's Log audience could not be proven";
-      if (resolveExpectation(db, { id: String(row.id), agentId, status: "dismissed", resolvedAtMs: nowMs,
-        resolutionNote: note, resolutionEvidence: { source: "audience_retired" } })) {
-        for (const entry of entries) {
-          // A bad legacy link must not close a blocker proven to belong to a different conversation.
-          const linkedAudience = String(entry.audience_key).trim();
-          if (!linkedAudience || linkedAudience === WORKSPACE_AUDIENCE || entry.audience_key === row.audience_key) {
-            closeEntry.run(nowMs, note, String(entry.id), agentId);
-          }
-        }
-        result.retired++;
-      }
-      continue;
-    }
-    const open = entries.filter(entry => entry.resolved_at_ms === null);
-    const resolved = entries.filter(entry => entry.resolved_at_ms !== null)
-      .sort((a, b) => Number(a.resolved_at_ms) - Number(b.resolved_at_ms));
-    if (!open.length && resolved.length) {
-      const last = resolved.at(-1)!;
-      if (resolveExpectation(db, {
-        id: String(row.id), agentId, status: "kept", surpriseScore: 0,
-        resolutionNote: nullableText(last.resolution_note) ?? "Captain's Log blocker resolved",
-        resolutionEvidence: { source: CAPTAINS_LOG_RESOLVED, entryId: String(last.id), entryIds: resolved.map(entry => String(entry.id)) },
-        resolvedAtMs: Number(last.resolved_at_ms),
-      })) result.captainsLog.resolved++;
-      continue;
-    }
-    if (expireMs <= 0 || !open.length) continue;
-    const lastCapturedAtMs = Math.max(...entries.map(entry => Number(entry.captured_at_ms)));
-    if (lastCapturedAtMs > nowMs - expireMs) continue;
-    const note = `Auto-expired: not re-captured by Captain's Log within ${expireMinutes} minutes`;
-    if (resolveExpectation(db, {
-      id: String(row.id), agentId, status: "expired",
-      resolutionNote: note,
-      resolutionEvidence: { source: CAPTAINS_LOG_EXPIRED, entryIds: open.map(entry => String(entry.id)), lastCapturedAtMs },
-      resolvedAtMs: nowMs,
-    })) {
-      for (const entry of open) closeEntry.run(nowMs, note, String(entry.id), agentId);
-      result.captainsLog.expired++;
-    }
+  if (ttl.undatedMinutes > 0) {
+    const cutoff = nowMs - ttl.undatedMinutes * 60_000;
+    result.expired.undated = Number(db.prepare(`UPDATE expectations SET status='expired', surprise_score=NULL,
+        resolution_note=?, resolution_evidence_json=?, resolved_at_ms=?, updated_at_ms=?, revision=revision+1
+      WHERE agent_id=? AND status='open' AND kind!='blocker' AND source_kind NOT IN ('manual', 'people_todo')
+        AND due_at_ms IS NULL AND ${ref} <= ?`)
+      .run(`Auto-expired: undated expectation without fresh evidence for ${ttl.undatedMinutes} minutes`,
+        JSON.stringify({ source: "ttl_auto_expired", rule: "undated", ttlMinutes: ttl.undatedMinutes }),
+        nowMs, nowMs, agentId, cutoff).changes);
   }
-  if (expireMs > 0) {
-    const note = `Auto-expired: unscoped Captain's Log blocker older than ${expireMinutes} minutes`;
-    result.captainsLog.expired += Number(db.prepare(`UPDATE captains_log_entries SET resolved_at_ms=?, resolution_note=?
-      WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL AND captured_at_ms<=?
-      ${scoped ? "AND TRIM(audience_key) IN ('', 'workspace')" : ""}`)
-      .run(nowMs, note, agentId, nowMs - expireMs).changes);
+  if (ttl.blockerMinutes > 0 && tableExists(db, "captains_log_entries")) {
+    const cutoff = nowMs - ttl.blockerMinutes * 60_000;
+    result.expired.legacyCaptainsLog = Number(db.prepare(`UPDATE captains_log_entries SET resolved_at_ms=?, resolution_note=?
+      WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL AND captured_at_ms <= ?`)
+      .run(nowMs, `Auto-expired: Captain's Log blocker older than ${ttl.blockerMinutes} minutes`, agentId, cutoff).changes);
   }
-}
-
-/** Mirror just the appended entries. Existing topic receipts supply the previous references without a source rescan. */
-export function mirrorCaptainsLogAppend(db: DatabaseSync, agentId: string, ids: readonly string[], nowMs = Date.now()) {
-  if (!ids.length) return;
-  ensureExpectationsSchema(db);
-  // An append notification, not a scheduled reconciliation of resolved/expired blockers and People todos.
-  inTransaction(db, () => { if (captainsLogScoped(db)) mirrorOpenCaptainsLogBlockers(db, agentId, nowMs, ids); });
 }
 
 function syncPeopleTodos(db: DatabaseSync, agentId: string, nowMs: number, result: DeterministicSyncResult): void {
@@ -867,14 +750,13 @@ function syncPeopleTodos(db: DatabaseSync, agentId: string, nowMs: number, resul
 }
 
 /**
- * Mirror open `[BLOCKED]` Captain's Log entries (one row per normalized topic) and open, user-facing people todos into
- * `expectations`; auto-resolve mirrored rows once their source resolves, auto-expire stale blockers, and retire pre-0.20
- * Steward rows whose audience cannot be proven. Missing source tables are skipped. Runs in one transaction (or the
- * caller's, e.g. a `WorkStore` fence).
+ * Mirror open, user-facing people todos into `expectations`, retire pre-0.20 rows whose audience cannot be proven, and
+ * auto-expire stale expectations across all non-manual sources (plus legacy open Captain's Log blockers). Runs in one
+ * transaction (or the caller's, e.g. a `WorkStore` fence).
  */
 function emptyDeterministicResult(): DeterministicSyncResult {
   return {
-    captainsLog: { upserted: 0, resolved: 0, expired: 0, skipped: true },
+    expired: { blockers: 0, overdue: 0, undated: 0, legacyCaptainsLog: 0 },
     peopleTodos: { upserted: 0, resolved: 0, reopened: 0, suppressed: 0, skipped: true },
     retired: 0,
   };
@@ -883,25 +765,26 @@ function emptyDeterministicResult(): DeterministicSyncResult {
 export function syncDeterministicExpectations(db: DatabaseSync, agentId: string, nowMs = Date.now(),
   options: DeterministicSyncOptions = {}): DeterministicSyncResult {
   requireText(agentId, "agentId");
-  const expireMinutes = options.blockerAutoExpireMinutes ?? DEFAULT_BLOCKER_AUTO_EXPIRE_MINUTES;
-  if (!Number.isSafeInteger(expireMinutes) || expireMinutes < 0) throw new RangeError("blockerAutoExpireMinutes must be a non-negative integer");
+  const blockerMinutes = options.blockerAutoExpireMinutes ?? DEFAULT_BLOCKER_AUTO_EXPIRE_MINUTES;
+  const undatedMinutes = options.undatedExpireMinutes ?? DEFAULT_UNDATED_EXPIRE_MINUTES;
+  const overdueMinutes = options.overdueGraceMinutes ?? DEFAULT_OVERDUE_GRACE_MINUTES;
+  for (const [name, value] of [["blockerAutoExpireMinutes", blockerMinutes], ["undatedExpireMinutes", undatedMinutes],
+    ["overdueGraceMinutes", overdueMinutes]] as const) {
+    if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${name} must be a non-negative integer`);
+  }
   const result = emptyDeterministicResult();
   ensureExpectationsSchema(db);
   return inTransaction(db, () => {
     // 0.19 pooled channel/group sessions into `workspace` and keyed DMs without a provider: fail closed.
     result.retired = Number(db.prepare(`UPDATE expectations SET status='dismissed', resolution_note=?, resolution_evidence_json=?,
         resolved_at_ms=?, updated_at_ms=?, revision=revision+1
-      WHERE agent_id=? AND status='open' AND source_kind='session_steward' AND (
-        (audience_key='workspace' AND chat_type!='workspace')
+      WHERE agent_id=? AND status='open' AND source_kind IN ('session_steward', 'captains_log') AND (
+        (audience_key='workspace' AND (chat_type!='workspace' OR source_kind='captains_log'))
+        OR TRIM(audience_key) = ''
         OR (chat_type IN ('channel', 'group', 'direct') AND audience_key NOT GLOB chat_type || ':?*:?*:?*'))`)
       .run("Retired: audience could not be proven for this conversation", JSON.stringify({ source: "audience_retired" }),
         nowMs, nowMs, agentId).changes);
-    if (tableExists(db, "captains_log_entries")) {
-      const scoped = captainsLogScoped(db);
-      result.captainsLog.skipped = !scoped;
-      if (scoped && options.mirrorCaptainsLog !== false) result.captainsLog.upserted += mirrorOpenCaptainsLogBlockers(db, agentId, nowMs);
-      reconcileAndExpireCaptainsLogBlockers(db, agentId, nowMs, expireMinutes, scoped, result);
-    }
+    expireStaleExpectations(db, agentId, nowMs, { blockerMinutes, undatedMinutes, overdueMinutes }, result);
     if (tableExists(db, "people_todos")) syncPeopleTodos(db, agentId, nowMs, result);
     return result;
   });

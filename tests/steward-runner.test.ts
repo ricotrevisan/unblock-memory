@@ -46,8 +46,9 @@ test("config defaults, nested overrides and strict boundaries", () => {
   assert.deepEqual(config, {
     enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
     maxActiveBackground: 1,
+    maxPassMinutes: 0,
     shutdownGraceMs: 5000, work: { maxStrikes: 3 },
-    provider: { stream: true, maxTransientRetries: 2, retryBaseMs: 100, maxSchemaRetries: 1, maxResponseBytes: 16 * 1024 * 1024 },
+    provider: { stream: true, maxTransientRetries: 2, maxConsecutiveFailures: 2, retryBaseMs: 100, maxSchemaRetries: 1, maxResponseBytes: 16 * 1024 * 1024 },
     deepThought: {
       enabled: true, maxTurns: 0, maxToolCalls: 0, maxConcurrent: 0, timeoutMs: 0, syncWaitMs: 65_000, jobRetentionMs: 1_800_000,
       wrapUpReserveMs: 20_000, maxToolResultChars: 0, maxInputTokens: 0, searchRanking: "retrieval", searchMinUsefulness: 0,
@@ -61,18 +62,18 @@ test("config defaults, nested overrides and strict boundaries", () => {
     captainsLog: {
       enabled: true, intervalMinutes: 180, lookbackMinutes: 190, maxSessionsPerRun: 0,
       maxCharsPerSession: 0, maxExistingLogChars: 0, timeoutMs: 0, excludeChatTypes: ["direct"],
+      dailyLogChatTypes: ["workspace", "channel"],
       includeEmotionalSalience: true, minSalienceScore: 0.7, minAbsoluteIntensity: 2.2, minRelativeIntensity: 1.5,
     },
     outcomeLedger: {
       enabled: true, intervalMinutes: 60, lookbackMs: 604_800_000, maxRowsPerPass: 0, publicationChunkSize: 200, matchWindowMs: 1_800_000, retentionDays: 0,
     },
     expectations: {
-      enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, sweepAfterMinutes: 1440, maxSessionsPerRun: 0,
-      maxCharsPerSession: 0, maxSweepItems: 0, sweepBatchSize: 25, maxSweepEvidenceChars: 100_000, timeoutMs: 0, excludeChatTypes: ["direct"], workspaceSweepChatTypes: ["channel"],
-      extract: true, sweep: true, blockerAutoExpireMinutes: 4320,
-      captainsLogDecisionResolve: true, captainsLogResolveChatTypes: ["workspace", "channel"],
-      captainsLogResolveMinConfidence: 0.85, captainsLogResolveTimeoutMs: 15_000,
-      decisionBatchSize: 24, maxVerifyAttempts: 3, mirrorSelfWork: true, signalBridge: true,
+      enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, maxSessionsPerRun: 0,
+      maxCharsPerSession: 0, timeoutMs: 0, excludeChatTypes: ["direct"],
+      extract: true, blockerAutoExpireMinutes: 4320, undatedExpireMinutes: 20160, overdueGraceMinutes: 10080,
+      decisionResolveChatTypes: ["workspace", "channel"], decisionResolveMinConfidence: 0.85,
+      decisionResolveTimeoutMs: 15_000, decisionBatchSize: 24, mirrorSelfWork: true, signalBridge: true,
     },
     crystals: {
       enabled: true, intervalMinutes: 360, reclusterMinIntervalMinutes: 720, autoRecluster: true, minClusterSize: 3,

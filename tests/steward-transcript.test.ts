@@ -363,7 +363,6 @@ test("cold-archived sessions with zero hot rows stay owed while their archive ma
   assert.equal(readCaptainsLogExcerpts(input(databasePath, { cursor: { seen: 5 } })).resumeAtMs, NOW - 60 * MINUTE);
   const expectations = readExpectationExcerpts(input(databasePath, { cursor: { seen: 5 } }));
   assert.equal(expectations.resumeAtMs, NOW - 60 * MINUTE);
-  assert.deepEqual(expectations.unread?.map(session => session.audienceKey), ["channel:slack:workspace:native-owed"]);
 });
 
 /** The host's `session_windows` activity columns, plus its batch archiver's marker table. */
@@ -405,7 +404,6 @@ test("a months-old session batch-archived today owes nothing: it never holds res
   assert.deepEqual(captains.excerpts.map(excerpt => excerpt.messages.map(m => m.text)), [["Approved the Friday release."]]);
   const expectations = readExpectationExcerpts(input(databasePath));
   assert.equal(expectations.resumeAtMs, undefined, "Expectations capture time advances past the archived sessions");
-  assert.deepEqual(expectations.unread ?? [], []);
   // The publication-boundary verifier agrees: no archived session blocks a terminal verdict.
   const changed = await verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: { live: 1 },
     automation: /^$/u });
@@ -428,8 +426,6 @@ test("a genuinely recent session archived today still holds resumeAtMs and block
   assert.equal(readCaptainsLogExcerpts(input(databasePath, { cursor })).resumeAtMs, from);
   const expectations = readExpectationExcerpts(input(databasePath, { cursor }));
   assert.equal(expectations.resumeAtMs, from);
-  assert.deepEqual(expectations.unread?.map(session => session.audienceKey).sort(),
-    ["channel:slack:workspace:native-recent", "channel:slack:workspace:native-unknown"]);
   const changed = await verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: cursor,
     automation: /^$/u });
   try { assert.deepEqual([...changed?.changed ?? []].sort(), ["recent", "unknown"]); }

@@ -208,15 +208,8 @@ export function buildNodeTelemetrySnapshot(source: Source, options: SnapshotOpti
 }
 
 function openBlockers(db: DatabaseSync, agentId: string, limit: number): NodeBriefSnapshot["blockers"] {
-  const columns = readTableColumns(db, "captains_log_entries");
-  if (!columns.size) return [];
-  // Same open-blocker selection/order as listOpenBlockers, without loading its TypeBox-backed steward pass.
-  const salience = hasColumns(columns, ["salience_signals_json", "salience_score"])
-    ? "CASE WHEN json_extract(salience_signals_json,'$.highSalience')=1 THEN salience_score END DESC NULLS LAST," : "";
-  return db.prepare(`SELECT topic,summary,captured_at_ms FROM captains_log_entries
-    WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL
-    ORDER BY ${salience} captured_at_ms DESC,section_hash,ordinal LIMIT ?`).all(agentId, limit)
-    .map(row => ({ topic: String(row.topic), summary: String(row.summary), capturedAtMs: Number(row.captured_at_ms) }));
+  return ExpectationsStore.list(db, { agentId, status: "open", kind: "blocker", limit })
+    .map(item => ({ topic: item.summary, summary: item.expectedState, capturedAtMs: item.lastEvidenceAtMs ?? item.createdAtMs }));
 }
 
 /** Private operator channel. Never use these rows as metrics labels or telemetry fields. */
@@ -237,7 +230,7 @@ export function buildNodeBriefSnapshot(source: Source, options: SnapshotOptions 
       sentimentDrift: [], skillProposals: [], quarantinedWorkItems: [],
     };
     if (!db) return brief;
-    brief.blockers = openBlockers(db, agentId, sqlLimit);
+    brief.blockers = openBlockers(db, agentId, limit);
     if (tableExists(db, "expectations")) {
       const due = db.prepare(`SELECT kind,summary,due_at_ms FROM expectations
         WHERE agent_id=? AND status='open' AND due_at_ms>=? AND due_at_ms<=?

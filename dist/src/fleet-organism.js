@@ -5,7 +5,7 @@ import { detectSentimentDrift } from "./emotion-baselines.js";
 import { ExpectationsStore } from "./expectations-store.js";
 import { isHttpsOrLoopbackUrl } from "./guards.js";
 import { summarizeCrystals } from "./memory-crystals.js";
-import { readTableColumns, tableExists } from "./memory-database.js";
+import { tableExists } from "./memory-database.js";
 import { summarizeOutcomeMetrics } from "./outcome-ledger.js";
 import { FALLBACK_TOOLS, summarizeFallbackSearchMetrics, TURN_SOURCES, WHISPERER_STATES, } from "./recall-ledger.js";
 import { listSkillProposals, SKILL_PROPOSAL_KINDS } from "./skill-proposals-store.js";
@@ -137,16 +137,8 @@ export function buildNodeTelemetrySnapshot(source, options) {
     });
 }
 function openBlockers(db, agentId, limit) {
-    const columns = readTableColumns(db, "captains_log_entries");
-    if (!columns.size)
-        return [];
-    // Same open-blocker selection/order as listOpenBlockers, without loading its TypeBox-backed steward pass.
-    const salience = hasColumns(columns, ["salience_signals_json", "salience_score"])
-        ? "CASE WHEN json_extract(salience_signals_json,'$.highSalience')=1 THEN salience_score END DESC NULLS LAST," : "";
-    return db.prepare(`SELECT topic,summary,captured_at_ms FROM captains_log_entries
-    WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL
-    ORDER BY ${salience} captured_at_ms DESC,section_hash,ordinal LIMIT ?`).all(agentId, limit)
-        .map(row => ({ topic: String(row.topic), summary: String(row.summary), capturedAtMs: Number(row.captured_at_ms) }));
+    return ExpectationsStore.list(db, { agentId, status: "open", kind: "blocker", limit })
+        .map(item => ({ topic: item.summary, summary: item.expectedState, capturedAtMs: item.lastEvidenceAtMs ?? item.createdAtMs }));
 }
 /** Private operator channel. Never use these rows as metrics labels or telemetry fields. */
 export function buildNodeBriefSnapshot(source, options) {
@@ -163,7 +155,7 @@ export function buildNodeBriefSnapshot(source, options) {
         };
         if (!db)
             return brief;
-        brief.blockers = openBlockers(db, agentId, sqlLimit);
+        brief.blockers = openBlockers(db, agentId, limit);
         if (tableExists(db, "expectations")) {
             const due = db.prepare(`SELECT kind,summary,due_at_ms FROM expectations
         WHERE agent_id=? AND status='open' AND due_at_ms>=? AND due_at_ms<=?

@@ -3,7 +3,7 @@ import { Type, type Static } from "typebox";
 import { type ChoiceAnswer, type ChoiceQuestion } from "@unblocklabs/decisions";
 import type { ChatType, UnblockMemoryConfig } from "./config.js";
 import { type HostDecisionCredential } from "./decision-client.js";
-import { type DeterministicSyncResult, type Expectation, type ExpectationChatType, type ExpectationKind, type ResolvedExpectationStatus } from "./expectations-store.js";
+import { type DeterministicSyncResult, type Expectation, type ExpectationKind, type ResolvedExpectationStatus } from "./expectations-store.js";
 import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
 import type { WorkStore } from "./work-store.js";
@@ -11,21 +11,15 @@ import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 /**
  * Steward Expectations pass: a fenced `WorkStore` run (`kind='expectations'`, `scope=agentId`).
  *
- * 1. Always mirrors Captain's Log blockers and people todos into `expectations` (zero model cost), committed under the
- *    fence before any model call so a provider outage never delays them.
- * 2. With a `runner` + `databasePath`: extracts explicit commitments, predictions, blockers and decision-outcome
- *    hypotheses from unseen eligible sessions, one model call per audience — each channel/group conversation
- *    (`channel|group:<provider>:<accountId>:<nativeChannelId>`) and each DM (`direct:<provider>:<accountId>:<senderId>`)
- *    is its own audience; nothing is pooled into `workspace`. Only items grounded in opaque `s1..sN` refs are kept.
- * 3. With a `runner`: sweeps open overdue / due-soon / aging expectations — and any open item whose own conversation
- *    audience has new activity in this pass — against evidence from THEIR OWN audience
- *    (workspace items: channel conversations only) recorded since the item opened or was last swept, judging
- *    `still_open | kept | broken | right | wrong | expired` with a surprise score.
- * 4. Each successful extraction commits with its audience's cursors; a failed audience cannot replay other audiences.
- *    Sweep verdicts and their checkpoints publish together after the evidence boundary is verified.
- *
- * Separately, `resolveExpectationsFromCaptainsLog` closes workspace/channel expectations right after a Captain's Log
- * append, with one batched d1.2 `choice` call over the freshly distilled entries.
+ * 1. Always runs deterministic maintenance under the fence before any model call: syncs open user-facing people todos,
+ *    retires pre-0.20 rows whose audience cannot be proven, and applies source-agnostic TTL expiry (blockers, overdue,
+ *    and undated expectations without fresh evidence, plus legacy open Captain's Log blockers).
+ * 2. With a `runner` + `databasePath`: reads unseen eligible sessions grouped by strict audience
+ *    (`channel|group:<provider>:<accountId>:<nativeChannelId>` or `direct:<provider>:<accountId>:<senderId>`).
+ *    One model call per active audience BOTH extracts new expectations AND judges that audience's existing open
+ *    expectations against the fresh transcripts (`still_open` refreshes `last_evidence_at_ms`; terminal verdicts resolve).
+ * 3. Each successful audience commits its extracted items, grounded judgments, and session cursors atomically.
+ *    Consecutive provider-wide failures trip the circuit breaker; `maxPassMinutes` yields cooperatively between calls.
  */
 export declare const EXPECTATIONS_KIND = "expectations";
 declare const EXPECTATION_EXTRACTION_SCHEMA: Type.TObject<{
@@ -33,6 +27,7 @@ declare const EXPECTATION_EXTRACTION_SCHEMA: Type.TObject<{
         kind: Type.TUnion<[Type.TLiteral<"commitment">, Type.TLiteral<"prediction">, Type.TLiteral<"blocker">, Type.TLiteral<"decision_outcome">]>;
         summary: Type.TString;
         expectedState: Type.TString;
+        owner: Type.TOptional<Type.TUnion<[Type.TLiteral<"self">, Type.TLiteral<"other">, Type.TLiteral<"world">]>>;
         dueAt: Type.TOptional<Type.TString>;
         subjectLabel: Type.TOptional<Type.TString>;
         keywords: Type.TOptional<Type.TArray<Type.TString>>;
@@ -40,29 +35,26 @@ declare const EXPECTATION_EXTRACTION_SCHEMA: Type.TObject<{
         /** Exact "at" of a cited message stating this occurrence, required to reopen a resolved item. */
         evidenceTimestamp: Type.TOptional<Type.TString>;
     }>>;
+    judgments: Type.TOptional<Type.TArray<Type.TObject<{
+        ref: Type.TString;
+        verdict: Type.TUnion<[Type.TLiteral<"still_open">, Type.TLiteral<"kept">, Type.TLiteral<"broken">, Type.TLiteral<"right">, Type.TLiteral<"wrong">, Type.TLiteral<"expired">, Type.TLiteral<"dismissed">]>;
+        surpriseScore: Type.TOptional<Type.TNumber>;
+        resolutionNote: Type.TString;
+        sessionRefs: Type.TArray<Type.TString>;
+        /** Exact ISO "at" of the latest message supporting the verdict. Required for `still_open`. */
+        evidenceTimestamp: Type.TOptional<Type.TString>;
+    }>>>;
     skipReason: Type.TOptional<Type.TString>;
 }>;
 export type ExpectationExtraction = Static<typeof EXPECTATION_EXTRACTION_SCHEMA>;
-declare const EXPECTATION_SWEEP_SCHEMA: Type.TObject<{
-    judgments: Type.TArray<Type.TObject<{
-        ref: Type.TString;
-        verdict: Type.TUnion<[Type.TLiteral<"no_evidence">, Type.TLiteral<"still_open">, Type.TLiteral<"kept">, Type.TLiteral<"broken">, Type.TLiteral<"right">, Type.TLiteral<"wrong">, Type.TLiteral<"expired">]>;
-        surpriseScore: Type.TNumber;
-        resolutionNote: Type.TString;
-        sessionRefs: Type.TArray<Type.TString>;
-        /** The ISO "at" of the latest message supporting the verdict. */
-        evidenceTimestamp: Type.TOptional<Type.TString>;
-    }>>;
-}>;
-export type ExpectationSweep = Static<typeof EXPECTATION_SWEEP_SCHEMA>;
 export type ExpectationsPassOptions = {
     agentId: string;
-    /** WorkStore on the plugin memory database (`unblock-memory.sqlite`) that also holds Captain's Log and people tables. */
+    /** WorkStore on the plugin memory database (`unblock-memory.sqlite`). */
     workStore: WorkStore;
     owner: string;
     /** Optional: without it the pass is deterministic-only (no model cost). */
     runner?: Pick<StewardRunner, "complete">;
-    /** The live OpenClaw agent database (`openclaw-agent.sqlite`). Required for session extraction and sweeps. */
+    /** The live OpenClaw agent database (`openclaw-agent.sqlite`). Required for session extraction/judgment. */
     databasePath?: string;
     transcriptSource?: StewardExcerptInput["transcriptSource"];
     ignoreDueAt?: boolean;
@@ -70,43 +62,34 @@ export type ExpectationsPassOptions = {
     intervalMinutes?: number;
     /** Session window per pass; `0` = all history. */
     lookbackMinutes?: number;
-    /** Sweep open expectations due within this many minutes (overdue ones always qualify). */
+    /** Lead window stored in `triggerSpec.dueLeadMs` for due-soon expectation whispers. */
     dueLeadMinutes?: number;
-    /** Sweep open expectations older than this, due date or not. */
-    sweepAfterMinutes?: number;
     /** Extraction sessions read per pass (`0` = unlimited). A capped pass resumes the unread rest next time. */
     maxSessionsPerRun?: number;
-    /** Auto-expire mirrored Captain's Log blockers not re-captured within this many minutes (default 4320; `0` = never). */
+    /** Auto-expire open non-manual blockers without fresh evidence within this many minutes (default 4320; `0` = never). */
     blockerAutoExpireMinutes?: number;
+    /** Auto-expire open undated non-blocker expectations without fresh evidence within this many minutes (default 20160; `0` = never). */
+    undatedExpireMinutes?: number;
+    /** Auto-expire open overdue expectations after dueAt and last evidence are both older than this many minutes (default 10080; `0` = never). */
+    overdueGraceMinutes?: number;
     /** Text character budget per session; `0` = unlimited. */
     maxCharsPerSession?: number;
-    /** Open expectations judged per pass; `0` = unlimited. */
-    maxSweepItems?: number;
-    /** Open expectations judged per sweep model call (default 25; `0` = unlimited). */
-    sweepBatchSize?: number;
-    /** Character budget of session evidence per sweep model call (default 100000; `0` = unlimited). */
-    maxSweepEvidenceChars?: number;
     /** Per model call; `0` = unlimited. */
     timeoutMs?: number;
+    /** Consecutive provider-wide failures before stopping the audience loop early (default 2; `0` = never bail). */
+    maxConsecutiveFailures?: number;
+    /** Cooperative wall-clock budget in minutes checked between audience calls (`0` = unlimited). */
+    maxPassMinutes?: number;
     /** Defaults to `["direct"]`. Opting DMs in keeps each DM in its own strict `direct:<provider>:<accountId>:<senderId>` audience. */
     excludeChatTypes?: readonly ChatType[];
-    /**
-     * Session chat types whose conversations count as evidence when sweeping `workspace`-audience expectations (default
-     * `["channel"]`, the safe multi-user choice; a 1:1 assistant can add `"group"` / `"direct"`; `[]` = none). Sessions
-     * must also be read at all, i.e. not listed in `excludeChatTypes`.
-     */
-    workspaceSweepChatTypes?: readonly ChatType[];
-    /** Disable either model stage (both default on when a runner is present). */
+    /** Disable the model-backed extract+judge stage (default on when a runner is present). */
     extract?: boolean;
-    sweep?: boolean;
     signal?: AbortSignal;
     leaseMs?: number;
     heartbeatMs?: number;
     syntheticInput?: SyntheticInputFilterConfig;
-    /** Sweep evidence re-verification rounds before holding changed audiences (default 3; `0` = until stable). */
-    maxVerifyAttempts?: number;
     /**
-     * Mirror the agent's own work (Captain's Log `[BLOCKED]` rows, its own commitments) into expectations (default `true`).
+     * Track the agent's own commitments and blockers in expectations (default `true`).
      * Off under OODA, where `objectives` own it; world predictions and other people's commitments stay.
      */
     mirrorSelfWork?: boolean;
@@ -151,91 +134,46 @@ export type ExpectationExcerptRead = {
     excerpts: SessionExcerpt[];
     /** Messages still owed by a character or session budget: the earliest one's time, which capture must not pass. */
     resumeAtMs?: number;
-    /** Sessions of a known audience that could not be read (stale, cold, unreadable): their earliest in-window time. */
-    unread?: {
-        audienceKey: string;
-        chatType: ChatType;
-        atMs: number;
-    }[];
-    /** A character budget left messages unread: re-reading from `consumed` (and each excerpt's `partial`) continues it. */
-    more?: true;
-    /**
-     * A conversation with owed in-window activity had no resolvable audience (e.g. its native channel id is not assigned
-     * yet): left unconsumed, and its evidence may belong to any audience, so a sweep holds every due verdict and mark.
-     */
+    /** A conversation with owed in-window activity had no resolvable audience: left unconsumed until it resolves. */
     unattributedUnread?: true;
-    /** Per session read, the sequence it is consumed through (its whole window unless the budget stopped it). */
-    consumed?: Record<string, number>;
-    /** The configured transcript database does not exist: nothing was read, so nothing may be certified as checked. */
+    /** The configured transcript database does not exist: nothing was read. */
     sourceUnavailable?: true;
-    /**
-     * With `watchGenerations`: the rewrite generation of each watched or consumed session that still exists, plus its
-     * audience when this read computed one. A paged sweep compares them across pages to detect mid-sweep rewrites.
-     */
-    generations?: Record<string, {
-        generation: string;
-        audienceKey?: string;
-        chatType?: ChatType;
-    }>;
 };
 /**
  * Eligible messages, redacted, per session, each in its own strict audience. A session whose audience identity is
  * incomplete (no provider, account, or native channel / sender id) is skipped, never pooled, and left unconsumed
- * (`unattributedUnread`). `resumeAtMs` is set when `maxSessions` stopped the read before every session in the window
- * was considered, or a character budget left messages unread. Pure and structured-cloneable: runs on the steward
- * transcript worker (see `runStewardExcerptRead`).
+ * (`unattributedUnread`). Pure and structured-cloneable: runs on the steward transcript worker.
  */
 export declare function readExpectationExcerpts(input: StewardExcerptInput, ooda?: import("./ooda-transcript-reader.js").OodaTranscriptSource): ExpectationExcerptRead;
 /** Scheduled Expectations pass. Only a live WorkStore attempt may write expectations or move the watermark. */
 export declare function runExpectationsPass(options: ExpectationsPassOptions): Promise<ExpectationsPassResult>;
-/** A just-appended Captain's Log entry (`id` is its `captains_log_entries` row). */
-export type CaptainsLogResolveEntry = {
-    id: string;
-    topic: string;
-    summary: string;
-    blocked: boolean;
-    channels: readonly string[];
-    nativeChannels?: readonly string[];
-    audienceKey: string;
-    /** When the entry was captured; defaults to `nowMs`. Expectations opened after the newest capture are never judged. */
-    capturedAtMs?: number;
-};
-declare const CAPTAINS_LOG_VERDICTS: {
+declare const VERDICT_CHOICES: {
     readonly still_open: {
-        readonly definition: "The entries do not mention this expectation, leave it unverified, describe it only as discussed, planned, in progress or pending, or say it remains open or blocked.";
+        readonly definition: "The evidence does not mention this expectation, leaves it unverified, describes it only as discussed, planned, in progress or pending, or says it remains open or blocked.";
     };
     readonly resolved: {
-        readonly definition: "The entries explicitly state that this obligation, blocker or action was completed, approved, fixed or satisfied (for a prediction or decision outcome: that it came true).";
+        readonly definition: "The evidence explicitly states that this obligation, blocker or action was completed, approved, fixed or satisfied (for a prediction or decision outcome: that it came true).";
     };
     readonly broken: {
-        readonly definition: "The entries explicitly show that this commitment or prediction failed, was cancelled or rejected, or proved false.";
+        readonly definition: "The evidence explicitly shows that this commitment or prediction failed, was cancelled or rejected, or proved false.";
     };
 };
-type CaptainsLogVerdict = Extract<keyof typeof CAPTAINS_LOG_VERDICTS, string>;
-type CaptainsLogQuestions = Record<string, ChoiceQuestion<CaptainsLogVerdict>>;
-export type CaptainsLogDecisionState = {
-    newCaptainsLogEntries: {
-        topic: string;
-        summary: string;
-        blocked: boolean;
-        channels: string[];
-    }[];
-    openExpectations: OpenExpectations;
-};
+type DecisionVerdict = Extract<keyof typeof VERDICT_CHOICES, string>;
+type DecisionQuestions = Record<string, ChoiceQuestion<DecisionVerdict>>;
 type OpenExpectations = Record<string, {
     kind: ExpectationKind;
     channel?: string;
     summary: string;
     expectedState: string;
 }>;
+export type ExpectationDecisionModel = Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "model" | "apiKey" | "apiKeyFile">;
 /** Seam for a batched d1.2 verdict call (defaults to `@unblocklabs/decisions` via `decideWithModel`). */
-export type ExpectationDecide<S> = (state: S, questions: CaptainsLogQuestions, options: {
+export type ExpectationDecide<S> = (state: S, questions: DecisionQuestions, options: {
     timeoutMs: number;
     signal?: AbortSignal;
 }) => Promise<{
-    answers: Record<string, ChoiceAnswer<CaptainsLogVerdict> | undefined>;
+    answers: Record<string, ChoiceAnswer<DecisionVerdict> | undefined>;
 }>;
-export type CaptainsLogDecide = ExpectationDecide<CaptainsLogDecisionState>;
 /** A committed model resolution (reported after its write), e.g. for the OODA Signal Bus. */
 export type ResolvedExpectation = {
     item: Expectation;
@@ -243,40 +181,8 @@ export type ResolvedExpectation = {
     surprise: number;
 };
 export type OnExpectationsResolved = (resolved: readonly ResolvedExpectation[]) => void;
-export type ResolveFromCaptainsLogOptions = {
-    /** The plugin memory database holding `expectations` and `captains_log_entries`. */
-    db: DatabaseSync;
-    agentId: string;
-    newEntries: readonly CaptainsLogResolveEntry[];
-    decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "model" | "apiKey" | "apiKeyFile">;
-    /** Minimum probability of the chosen `resolved` / `broken` option before it is applied (default 0.85). */
-    minConfidence?: number;
-    /** d1.2 request deadline in ms (default 15000). `0` = no plugin-side limit; the decisions SDK still caps one request at 60 s. */
-    timeoutMs?: number;
-    /** Expectation chat types eligible for post-Captain's-Log d1.2 resolution (default `["workspace", "channel"]`). */
-    chatTypes?: readonly ExpectationChatType[];
-    /** Capture chat types allowed to supply evidence for workspace expectations (default channels only). */
-    workspaceSweepChatTypes?: readonly ChatType[];
-    /** Maximum open expectations judged per pass (default `0` = unlimited). */
-    maxCandidates?: number;
-    /** Open expectations per d1.2 call (default 24; `0` = all in one call). */
-    batchSize?: number;
-    signal?: AbortSignal;
-    nowMs?: number;
-    decide?: CaptainsLogDecide;
-    /** OODA host provider key lookup for the default `decide` (after explicit config and the ambient Codex key). */
-    hostCredential?: HostDecisionCredential;
-    /** Fence paid dispatch and publication when processing a claimed outbox. */
-    withFence?: (write: () => void) => void;
-    onResolved?: OnExpectationsResolved;
-};
-export type ResolveFromCaptainsLogResult = {
-    checked: number;
-    resolved: number;
-    skipped?: "disabled" | "no_credential";
-};
 /** `hostCredential` (OODA) is consulted only after explicit config and the ambient Codex key; never for a set `apiKeyFile`. */
-export declare function defaultExpectationDecide<S>(model: ResolveFromCaptainsLogOptions["decisionModel"], hostCredential?: HostDecisionCredential): Promise<ExpectationDecide<S> | undefined>;
+export declare function defaultExpectationDecide<S>(model: ExpectationDecisionModel, hostCredential?: HostDecisionCredential): Promise<ExpectationDecide<S> | undefined>;
 export type ExpectationVerdictOptions<S> = {
     db: DatabaseSync;
     agentId: string;
@@ -301,10 +207,4 @@ export type ExpectationVerdictOptions<S> = {
  * `>= minConfidence` with calibrated surprise. Returns the number of rows committed.
  */
 export declare function resolveExpectationVerdicts<S>(options: ExpectationVerdictOptions<S>): Promise<number>;
-/**
- * Right after a Captain's Log append: one batched d1.2 `choice` per open expectation in the entries' audience,
- * closing only explicit `resolved` / `broken` outcomes at `>= minConfidence`. A mirrored blocker whose topic was re-captured as
- * still `blocked`, or that the new entries themselves created, is never judged. No entries or no candidates → no call.
- */
-export declare function resolveExpectationsFromCaptainsLog(options: ResolveFromCaptainsLogOptions): Promise<ResolveFromCaptainsLogResult>;
 export {};

@@ -1,7 +1,7 @@
 import type { MatchableSignal, OodaHostContext, OodaSignals, SignalInput, SignalMatch } from "@unblocklabs/ooda-sdk";
 import { type Expectation, type ExpectationChatType } from "./expectations-store.js";
 import type { HostDecisionCredential } from "./decision-client.js";
-import { type ExpectationDecide, type ResolvedExpectation, type ResolveFromCaptainsLogOptions } from "./steward-expectations.js";
+import { type ExpectationDecide, type ExpectationDecisionModel, type ResolvedExpectation } from "./steward-expectations.js";
 /**
  * OODA Signal Bus bridge (consumer + surprise producer). Tails `host.signals` from a durable cursor, matches open
  * expectations' trigger specs with the SDK's zero-token `matchSignal()`, d1.2-verifies the matches, and emits every
@@ -25,7 +25,7 @@ export type ExpectationSignalsOptions = {
     logger: Pick<OodaHostContext["logger"], "warn">;
     /** d1.2 verification of matched signals; without it the bridge only emits resolutions and never tails the bus. */
     verify?: {
-        decisionModel: ResolveFromCaptainsLogOptions["decisionModel"];
+        decisionModel: ExpectationDecisionModel;
         minConfidence: number;
         timeoutMs: number;
         batchSize: number;

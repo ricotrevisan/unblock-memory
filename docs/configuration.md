@@ -30,7 +30,6 @@ settings; a rotated credential file is reread without a restart.
 | `deep_thought` | `steward.enabled` + `steward.deepThought.enabled`; a Steward credential | Tool returns `unavailable`; inner searches use local retrieval ranking | `failed`/`timed_out` with partial usage; no answer is invented |
 | People shadow | `steward.enabled` + `steward.peopleShadow.enabled`; People Learning manifests | Pass stops early; no strikes, nothing published | Item retried next pass without a strike; rejected proposals strike toward quarantine |
 | Expectations pass | `steward.enabled` + `steward.expectations.enabled` | Captain's Log blockers and people todos are still mirrored (no model); session extraction and sweeps are skipped | Deterministic rows stay committed; the model stage retries within 15 minutes |
-| Post-Captain's-Log expectations check | Expectations pass + `captainsLogDecisionResolve` + `decisionModel.enabled`; a decision-model credential | Skipped; new blockers are still mirrored right after the append | Warning only; Captain's Log stays appended and items stay open for the regular sweep |
 | Memory Crystals pass | `steward.enabled` + `steward.crystals.enabled`; a QMD index. Synthesis needs a Steward credential and analysis clusters; reclustering needs `analysis.executable` | STM decay and LTM promotion still run (no model); no new crystals | The pass releases its lease and retries next interval; existing crystals are untouched |
 | Overnight Thinking pass | `steward.enabled` + `steward.overnight.enabled`; a Steward credential. Voltaire Drift and pre-answering also need `steward.deepThought.enabled` and a QMD index | Skipped | Per-item failures are listed in `errors`; a failed pass publishes nothing and retries within 15 minutes |
 | Self-writing skills pass | `steward.enabled` + `steward.skills.enabled`; a Steward credential and a `skills` corpus. Description updates also need `decisionModel` for replay | Pitfall patches and new-skill drafts still run; description updates are skipped (`description_update:*:replay_unavailable`) | Isolated failures are listed in `errors`; nothing is proposed for a failed subject, and a live `SKILL.md` is never written |
@@ -1342,41 +1341,26 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   breakdowns.
 - **Expectations** (the 6th primitive, memory of the future): an hourly pass that
   keeps one `expectations` row per open commitment, prediction, blocker,
-  decision-outcome hypothesis or todo. It always mirrors open Captain's Log
-  `[BLOCKED]` entries in their own audience (recurring captures of one normalized topic collapse into one
-  row that tracks every linked entry, and auto-expire after
-  `blockerAutoExpireMinutes` without a fresh capture) and open, user-facing people
-  todos (administrative todos such as `soft_delete_review` / `needs_enrichment`, and
-  todos about a soft-deleted or injection-disabled person, are skipped), and resolves
-  them as `kept` when their source resolves. This step needs no model and runs even
-  without a Steward credential. With a credential it also extracts explicit
-  commitments, predictions, blockers and decision outcomes from new sessions
-  (excluding `excludeChatTypes`). Every conversation is its own audience — a channel
-  or group as `channel|group:<provider>:<account>:<nativeChannelId>`, an opted-in DM
-  as `direct:<provider>:<account>:<sender>` — and a session missing any of those
-  parts is skipped, never pooled into `workspace`. Message timestamps go to the model
-  so relative deadlines anchor to when they were said. A pass capped by
-  `maxSessionsPerRun` resumes the unread sessions next time. It then sweeps open
-  items that are overdue, due soon, older than `sweepAfterMinutes`, or whose own
-  channel/group/DM conversation has new messages in this pass (activity-triggered:
-  a reply in that conversation sweeps its items immediately; quiet conversations
-  add no model call) against
-  evidence from their own audience (workspace items: conversations whose chat type is
-  in `workspaceSweepChatTypes`, default channels only)
-  recorded since the item opened or was last swept, recording
-  `kept`/`broken`/`right`/`wrong`/`expired` with a surprise score (a clock-only
-  `expired` requires a due date that has passed). A swept Captain's Log blocker
-  resolved `kept` or `expired` also closes its ledger entries. Right after each
-  Captain's Log append (background or `memory-steward captains-log`, never a dry
-  run), with `captainsLogDecisionResolve` and `decisionModel.enabled`, one batched
-  d1.2 `choice` call checks open expectations of eligible chat types against the
-  new entries from the same audience (`still_open`/`resolved`/`broken`) and applies only explicit
-  `resolved` (→ `kept`/`right`) or `broken` (→ `broken`/`wrong`) answers at
-  `>= captainsLogResolveMinConfidence` with surprise `1 - p(resolved)`, closing a mirrored
-  blocker's ledger entries too. Group and DM expectations require an explicit
-  `captainsLogResolveChatTypes` opt-in. A blocker still captured as `[BLOCKED]`
-  is not judged. Follow-up is saved with the capture and retried after a failure
-  or restart; a failed decision does not block mirroring. Open pre-0.20
+  decision-outcome hypothesis or todo. It is the sole owner of open loops (Captain's
+  Log is narrative-only and never mirrors `[BLOCKED]` rows into or resolves
+  `expectations`). Before any model call it runs deterministic maintenance: syncing
+  open, user-facing people todos (administrative todos such as `soft_delete_review` /
+  `needs_enrichment`, and todos about a soft-deleted or injection-disabled person, are
+  skipped), retiring pre-0.20 rows whose audience cannot be proven, and applying
+  source-agnostic TTL auto-expiry across all non-manual rows without fresh evidence
+  (`blockerAutoExpireMinutes`, `overdueGraceMinutes`, `undatedExpireMinutes`; `0` =
+  never; auto-expiry leaves `surprise_score = NULL`, and also closes legacy open
+  Captain's Log blocker entries). With a Steward credential it reads unseen sessions
+  (excluding `excludeChatTypes`) grouped by strict audience — a channel or group as
+  `channel|group:<provider>:<account>:<nativeChannelId>`, an opted-in DM as
+  `direct:<provider>:<account>:<sender>` — and makes **one unified call per active
+  audience** that both extracts new expectations (tagging `owner: self|other|world`;
+  `mirrorSelfWork: false` drops `self`) and judges that audience's existing open
+  expectations (`still_open` with a grounded `evidenceTimestamp` refreshes
+  `last_evidence_at_ms`; `kept`/`broken`/`right`/`wrong`/`expired`/`dismissed` resolve
+  with a surprise score). Consecutive provider-wide failures trip
+  `steward.provider.maxConsecutiveFailures`, and `steward.maxPassMinutes` yields
+  cooperatively between audience calls, committing finished audiences atomically. Open pre-0.20
   Steward rows whose audience cannot be proven (group/channel sessions pooled into
   `workspace`, DMs keyed without a provider) are retired as `dismissed`. `openclaw memory-steward expectations --agent main [--status <status>] [--limit <n>]`
   prints `{ agentId, summary, expectations }` read-only (an absent database is never
@@ -1484,10 +1468,12 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.endpoint` | `https://codex.unblocklabs.ai/v1/responses` | HTTPS (or loopback HTTP) Responses endpoint without credentials, query or fragment |
 | `steward.apiKey` / `steward.apiKeyFile` | Unset | Explicit Steward credential (`apiKeyFile` must be an absolute path). When unset, the `decisionModel` credential is reused **only** when both endpoints share an origin |
 | `steward.maxActiveBackground` | `1` | Concurrent background Steward passes per Gateway process, with independent due times per agent and pass; `0` = unlimited |
+| `steward.maxPassMinutes` | `0` | Cooperative wall-clock budget per background pass in minutes, checked between audience calls (`expectations`, `captains_log`); `0` = unlimited |
 | `steward.shutdownGraceMs` | `5000` | Background drain grace in ms; `0` skips the wait. |
 | `steward.work.maxStrikes` | `3` | Deterministic failures before quarantine; `0` disables auto-quarantine. |
 | `steward.provider.stream` | `true` | Send `stream: true` and read SSE incrementally so long Responses calls avoid proxy idle timeouts (e.g., Cloudflare HTTP 524) |
 | `steward.provider.maxTransientRetries` / `retryBaseMs` | `2` / `100` | HTTP retry count and base backoff. Zero retries disables retries; zero backoff still honors Retry-After. |
+| `steward.provider.maxConsecutiveFailures` | `2` | Consecutive provider-wide failures (overload, rate limit, gateway timeout, auth) before stopping the outer audience loop early; `0` disables the circuit breaker |
 | `steward.provider.maxSchemaRetries` / `maxResponseBytes` | `1` / `16777216` | Structured-completion retries and HTTP response size limit. `0` disables schema retries or removes the byte limit, respectively. |
 | `steward.deepThought.enabled` | `true` | Registers `deep_thought` |
 | `steward.deepThought.maxTurns` | `0` | `>= 0` model turns (`0` = unlimited); when `> 0`, a call's `maxHops` can only narrow it |
@@ -1526,7 +1512,8 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.captainsLog.maxCharsPerSession` | `0` | `>= 0` transcript characters per session (`0` = unlimited) |
 | `steward.captainsLog.maxExistingLogChars` | `0` | Dedup context character budget (`0` = unlimited). Uses prior entries from the same audience, or the daily Markdown for unscoped captures that never feed Expectations. |
 | `steward.captainsLog.timeoutMs` | `0` | `>= 0` ms model timeout (`0` = unlimited) |
-| `steward.captainsLog.excludeChatTypes` | `["direct"]` | Chat types (`"channel"`, `"group"`, `"direct"`) excluded from workspace `memory/YYYY-MM-DD.md` |
+| `steward.captainsLog.excludeChatTypes` | `["direct"]` | Chat types (`"channel"`, `"group"`, `"direct"`) excluded from Captain's Log distillation |
+| `steward.captainsLog.dailyLogChatTypes` | `["workspace", "channel"]` | Audience chat types (`"workspace"`, `"channel"`, `"group"`, `"direct"`) appended to shared `memory/YYYY-MM-DD.md`; add `"group"` or `"direct"` on a 1:1 personal assistant to opt in. Other entries remain private in `captains_log_entries` |
 | `steward.captainsLog.includeEmotionalSalience` | `true` | Cue emotionally salient human messages (from Inside Out grades in the same database) to Steward, store the grounded salience privately in `captains_log_entries`, and rank high-salience entries right behind blockers. Missing or late grades never block a capture; `false` skips the lookup |
 | `steward.captainsLog.minSalienceScore` | `0.7` | `0`–`1` salience score at which a graded message is cued as high-salience |
 | `steward.captainsLog.minAbsoluteIntensity` | `2.2` | `0`–`3` Inside Out intensity at which a message is high-salience regardless of the person's history |
@@ -1539,27 +1526,23 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.outcomeLedger.matchWindowMs` | `1800000` | `>= 1` ms after an exposure during which use and outcome evidence may arrive |
 | `steward.outcomeLedger.retentionDays` | `0` | `>= 0` days `memory_outcomes` rows are kept (`0` = unlimited) |
 | `steward.outcomeLedger.lateEvidenceRescanMs` | Unset | `>= 0` ms re-scored behind the watermark each sweep for late Response Audit / Inside Out evidence (`0` = the full `lookbackMs`; unset = `min(lookbackMs, 2 days)`) |
-| `steward.expectations.enabled` | `true` | Starts the Expectations loop on Gateway start; deterministic ingestion needs no Steward credential |
+| `steward.expectations.enabled` | `true` | Starts the Expectations loop on Gateway start; deterministic sync & TTL expiry need no Steward credential |
 | `steward.expectations.intervalMinutes` | `60` | `>= 1` minutes between passes (a transient model failure retries after at most 15 minutes) |
-| `steward.expectations.lookbackMinutes` | `70` | `>= 1` minutes of session activity read per pass, extended back to the last capture after downtime (deduplicated via watermark) |
-| `steward.expectations.dueLeadMinutes` | `60` | `>= 0` minutes ahead of its due time an open expectation is swept (overdue ones always are) |
-| `steward.expectations.sweepAfterMinutes` | `1440` | `>= 0` minutes after which an open expectation is swept even without a due date |
-| `steward.expectations.maxSessionsPerRun` | `0` | `>= 0` eligible sessions read for extraction per pass (`0` = unlimited); unread sessions are picked up by the next pass |
+| `steward.expectations.lookbackMinutes` | `70` | `>= 0` minutes of session activity read per pass (`0` = all history), extended back to the last capture after downtime |
+| `steward.expectations.dueLeadMinutes` | `60` | `>= 0` minutes stored in `triggerSpec.dueLeadMs` for due-soon expectation whispers |
+| `steward.expectations.maxSessionsPerRun` | `0` | `>= 0` eligible sessions read per pass (`0` = unlimited); unread sessions are picked up by the next pass |
 | `steward.expectations.maxCharsPerSession` | `0` | `>= 0` transcript characters per session (`0` = unlimited) |
-| `steward.expectations.maxSweepItems` | `0` | `>= 0` open expectations judged per pass (`0` = unlimited) |
 | `steward.expectations.timeoutMs` | `0` | `>= 0` ms per model call (`0` = unlimited) |
-| `steward.expectations.excludeChatTypes` | `["direct"]` | Chat types (`"channel"`, `"group"`, `"direct"`) excluded from session extraction |
-| `steward.expectations.workspaceSweepChatTypes` | `["channel"]` | Session chat types (`"channel"`, `"group"`, `"direct"`) whose conversations are evidence when sweeping `workspace`-audience expectations; the default is the safe multi-user choice, a 1:1 assistant can add `"group"` and `"direct"` (those sessions must also not be in `excludeChatTypes`); `[]` = workspace items are never swept from sessions |
-| `steward.expectations.extract` | `true` | Model-backed extraction from sessions; `false` keeps deterministic ingestion and sweeps only |
-| `steward.expectations.sweep` | `true` | Model-backed due/resolution sweep; `false` never resolves rows by model |
-| `steward.expectations.blockerAutoExpireMinutes` | `4320` | `>= 0` minutes a mirrored Captain's Log blocker stays open without a fresh capture of its topic before it auto-expires (closing its ledger entries); `0` = never auto-expire |
-| `steward.expectations.captainsLogDecisionResolve` | `true` | Check new Captain's Log entries against open expectations in the same audience, filtered by `captainsLogResolveChatTypes`. Retries interrupted work. Requires `decisionModel.enabled`. |
-| `steward.expectations.captainsLogResolveChatTypes` | `["workspace", "channel"]` | Expectation chat types (`"workspace"`, `"channel"`, `"group"`, `"direct"`) evaluated by the post-Captain's-Log d1.2 check; add `"group"` or `"direct"` to opt in |
-| `steward.expectations.captainsLogResolveMinConfidence` | `0.85` | `0`–`1` minimum probability of the chosen `resolved`/`broken` option before the post-Captain's-Log check applies it |
-| `steward.expectations.captainsLogResolveTimeoutMs` | `15000` | `>= 0` ms for the post-Captain's-Log d1.2 request (`0` = no plugin-side limit; the decisions SDK still caps one request at 60 s, and larger values are clamped to it) |
-| `steward.expectations.decisionBatchSize` | `24` | `>= 0` open expectations per d1.2 verdict call (post-Captain's-Log and OODA Signal Bus checks); `0` = all candidates in one call |
-| `steward.expectations.maxVerifyAttempts` | `3` | `>= 0` sweep evidence re-verification rounds before audiences whose transcripts changed are held for the next pass; `0` = repeat until stable |
-| `steward.expectations.mirrorSelfWork` | `true` (OODA: `false`) | Mirror the agent's own Captain's Log `[BLOCKED]` rows and self-commitments into expectations. Off, already-mirrored rows still reconcile and expire; world predictions and other people's commitments are unaffected |
+| `steward.expectations.excludeChatTypes` | `["direct"]` | Chat types (`"channel"`, `"group"`, `"direct"`) excluded from session extraction and judgment |
+| `steward.expectations.extract` | `true` | Model-backed unified extraction and judgment from sessions; `false` keeps deterministic sync & TTL expiry only |
+| `steward.expectations.blockerAutoExpireMinutes` | `4320` | `>= 0` minutes an open non-manual blocker stays open without fresh evidence before auto-expiring (also closes legacy open Captain's Log blocker entries); `0` = never |
+| `steward.expectations.undatedExpireMinutes` | `20160` | `>= 0` minutes an open undated non-blocker expectation stays open without fresh evidence before auto-expiring; `0` = never |
+| `steward.expectations.overdueGraceMinutes` | `10080` | `>= 0` minutes past both `dueAt` and `last_evidence_at_ms` before an open overdue expectation auto-expires; `0` = never |
+| `steward.expectations.decisionResolveChatTypes` | `["workspace", "channel"]` | Expectation chat types evaluated by OODA Signal Bus d1.2 verification (legacy alias `captainsLogResolveChatTypes` still accepted) |
+| `steward.expectations.decisionResolveMinConfidence` | `0.85` | `0`–`1` minimum probability before OODA Signal Bus d1.2 verification applies `resolved`/`broken` (legacy alias `captainsLogResolveMinConfidence` still accepted) |
+| `steward.expectations.decisionResolveTimeoutMs` | `15000` | `>= 0` ms for OODA Signal Bus d1.2 requests (`0` = SDK max 60 s; legacy alias `captainsLogResolveTimeoutMs` still accepted) |
+| `steward.expectations.decisionBatchSize` | `24` | `>= 0` open expectations per d1.2 verdict call (OODA Signal Bus checks); `0` = all candidates in one call |
+| `steward.expectations.mirrorSelfWork` | `true` (OODA: `false`) | Track the agent's own blockers and self-commitments (`owner: "self"`) in expectations. Off, world predictions and other people's commitments stay |
 | `steward.expectations.signalBridge` | `true` | OODA hosts with `host.signals` only: tail the Signal Bus (consumer `unblock-memory:expectations`), d1.2-verify open expectations whose triggers match a signal the expectation's audience may see, and emit `expectation.resolved` (`surprise = 1 - p(held)`) back onto the bus |
 | `steward.crystals.enabled` | `true` | Starts the Memory Crystals loop on Gateway start; decay and promotion need no Steward credential |
 | `steward.crystals.intervalMinutes` | `360` | `>= 1` minutes between passes |
@@ -1628,12 +1611,8 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 **Enabling `deep_thought` approves sending the question plus the memory excerpts it
 opens to the Steward endpoint. Enabling the People shadow approves sending one
 dossier assertion and up to 16 approved, account-fenced excerpts per item. Enabling
-Expectations extraction or sweeps approves sending eligible session excerpts (one
-audience per request) and the open expectations of that audience. Leaving
-`captainsLogDecisionResolve` on approves sending new Captain's Log entries plus
-open expectations of the same audience and an opted-in chat type to the
-`decisionModel` endpoint. Unscoped captures cannot resolve or create expectations.
-Enabling Memory Crystals approves sending up to
+Expectations approves sending eligible session excerpts (one audience per request)
+and the open expectations of that audience. Enabling Memory Crystals approves sending up to
 `maxMembersPerCluster` workspace memory excerpts per cluster; enabling Overnight
 Thinking approves `deep_thought` investigations of recurring questions in their own
 audience, sending both conclusions to compare, and sending each `hurt` outcome's

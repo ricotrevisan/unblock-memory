@@ -58,7 +58,7 @@ import { noul } from "@unblocklabs/decisions";
 import { decideWithModel, resolveDecisionCredential } from "./decision-client.js";
 import { runDeepThoughtInvestigation } from "./deep-thought.js";
 import { DEFAULTS } from "./defaults.js";
-import { EXPECTATION_STATUSES, ExpectationsStore, mirrorCaptainsLogAppend } from "./expectations-store.js";
+import { EXPECTATION_STATUSES, ExpectationsStore } from "./expectations-store.js";
 import { readFleetCommonsEntries, summarizeFleetCommons } from "./fleet-commons.js";
 import { buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMetrics, pushNodeSnapshot, renderFleetMorningBrief, } from "./fleet-organism.js";
 import { CRYSTAL_TIERS, listCrystals, MemoryCrystalsStore, summarizeCrystals } from "./memory-crystals.js";
@@ -71,16 +71,14 @@ import { responseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
 import { applyApprovedProposal, listSkillProposals, revertAppliedProposal, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, SkillProposalError, summarizeSkillProposals, } from "./skill-proposals-store.js";
 import { resolveSources } from "./sources.js";
-import { CAPTAINS_LOG_KIND, listOpenBlockers, pendingCaptainsLogFollowUp, runCaptainsLogPass } from "./steward-captains-log.js";
+import { CAPTAINS_LOG_KIND, runCaptainsLogPass } from "./steward-captains-log.js";
 import { CRYSTAL_WORTHINESS_QUESTION, CRYSTALS_KIND, runCrystalsPass } from "./steward-crystals.js";
-import { EXPECTATIONS_KIND, resolveExpectationsFromCaptainsLog, runExpectationsPass, } from "./steward-expectations.js";
+import { EXPECTATIONS_KIND, runExpectationsPass, } from "./steward-expectations.js";
 import { buildPeopleShadowReport, runPeopleShadowPass, PEOPLE_SHADOW_KIND, } from "./steward-people-shadow.js";
 import { listShortfallPostmortems, listVoltaireShifts, OVERNIGHT_KIND, overnightLocalParts, runOvernightThinkingPass, summarizeOvernightThinking, withinQuietHours, } from "./steward-overnight.js";
-import { createStewardFence } from "./steward-pass.js";
 import { drainTranscriptWorkers } from "./steward-transcript.js";
 import { MAINTENANCE_KIND, runStewardMaintenancePass, } from "./steward-maintenance.js";
 import { autoApplySkillProposals, runStewardSkillsPass, SKILLS_WORK_KIND, } from "./steward-skills.js";
-import { WorkFenceLostError } from "./work-store.js";
 import { afterStartupJitter } from "./startup-jitter.js";
 /* ═════════════════════════ Background semaphore ═════════════════════════ */
 const BACKGROUND_SLOTS = Symbol.for("unblock-memory.steward.backgroundSlots");
@@ -110,136 +108,27 @@ export function tryAcquireBackgroundSlot(maxActive) {
 export function activeBackgroundStewards() {
     return slots().active;
 }
-const MAX_FOLLOW_UP_ATTEMPTS = 3;
-/**
- * Drain capture receipts even when the capture isn't due. Model and mirror processing are independent: a model
- * outage never blocks deterministic mirroring, and an unacknowledged operation survives restart.
- */
-async function drainCaptainsLogFollowUp(options, params) {
-    const { store, agentId, owner, warn } = params;
-    if (params.signal?.aborted || !tableExists(store.db, "captains_log_entries"))
-        return;
-    // One drainer per agent across processes, independent of the capture lease.
-    const key = { kind: "captains_log_follow_up", scope: agentId, mode: "run" };
-    const leaseMs = DEFAULTS.steward.leaseMs;
-    store.enqueue(key);
-    const claim = store.claim({ ...key, leaseMs, owner });
-    if (!claim)
-        return;
-    const fence = createStewardFence(store, { signal: params.signal, leaseMs, now: Date.now });
-    const { signal } = fence;
-    const withFence = (write) => store.withFence(claim, () => {
-        signal.throwIfAborted();
-        return write();
-    });
-    fence.startHeartbeat(claim);
-    try {
-        return await processCaptainsLogFollowUp();
-    }
-    catch (error) {
-        if (!signal.aborted && !fence.lost(error))
-            throw error;
-    }
-    finally {
-        fence.stopHeartbeat();
-        try {
-            store.commitWithDomain(claim, { nextDueAt: 0 }, () => { });
-        }
-        catch (error) {
-            if (!(error instanceof WorkFenceLostError))
-                throw error;
-        }
-    }
-    async function processCaptainsLogFollowUp() {
-        const expectations = options.config.expectations;
-        const pending = withFence(() => pendingCaptainsLogFollowUp(store.db, agentId, expectations.enabled, expectations.blockerAutoExpireMinutes));
-        if (!pending.length)
-            return;
-        const decisionModel = options.pluginConfig?.decisionModel;
-        // Positive pending values are the current attempt number (legacy pending=1 is the first attempt).
-        const settle = (phase, ids, retry = false) => {
-            store.db.prepare(`UPDATE captains_log_entries SET ${phase}=CASE WHEN ? AND ${phase}<? THEN ${phase}+1 ELSE 0 END
-        WHERE agent_id=? AND ${phase}>0 AND id IN (SELECT value FROM json_each(?))`)
-                .run(Number(retry), MAX_FOLLOW_UP_ATTEMPTS, agentId, JSON.stringify(ids));
-        };
-        let total;
-        // Never judge a newer expectation with an older capture just because both were waiting at startup.
-        const byCapture = new Map();
-        for (const entry of pending) {
-            const key = JSON.stringify([entry.audienceKey, entry.capturedAtMs]);
-            const entries = byCapture.get(key);
-            if (entries)
-                entries.push(entry);
-            else
-                byCapture.set(key, [entry]);
-        }
-        for (const entries of byCapture.values()) {
-            if (signal?.aborted)
-                break;
-            const decisions = entries.filter(entry => entry.decisionPending);
-            if (decisions.length) {
-                const ids = decisions.map(entry => entry.id);
-                try {
-                    const result = expectations.captainsLogDecisionResolve && decisionModel?.enabled
-                        ? await resolveExpectationsFromCaptainsLog({
-                            db: store.db, agentId, decisionModel, newEntries: decisions,
-                            chatTypes: expectations.captainsLogResolveChatTypes,
-                            workspaceSweepChatTypes: expectations.workspaceSweepChatTypes,
-                            minConfidence: expectations.captainsLogResolveMinConfidence, timeoutMs: expectations.captainsLogResolveTimeoutMs,
-                            batchSize: expectations.decisionBatchSize, signal, decide: options.captainsLogDecide, withFence,
-                            onResolved: options.onExpectationsResolved, hostCredential: options.hostCredential,
-                        }) : undefined;
-                    signal?.throwIfAborted();
-                    if (result)
-                        total = total ? { checked: total.checked + result.checked, resolved: total.resolved + result.resolved } : result;
-                    withFence(() => settle("follow_up_pending", ids, result?.skipped === "no_credential"));
-                }
-                catch (error) {
-                    if (!signal.aborted && !fence.lost(error)) {
-                        warn(`unblock-memory steward captains-log expectations check (${agentId}): ${String(error)}`);
-                        withFence(() => settle("follow_up_pending", ids, true));
-                    }
-                }
-            }
-            if (signal?.aborted)
-                break;
-            const ids = entries.filter(entry => entry.mirrorPending).map(entry => entry.id);
-            if (!ids.length)
-                continue;
-            try {
-                withFence(() => {
-                    if (expectations.mirrorSelfWork)
-                        mirrorCaptainsLogAppend(store.db, agentId, ids);
-                    settle("mirror_pending", ids);
-                });
-            }
-            catch (error) {
-                if (signal.aborted || fence.lost(error))
-                    break;
-                warn(`unblock-memory steward captains-log expectations sync (${agentId}): ${String(error)}`);
-                withFence(() => settle("mirror_pending", ids, true));
-            }
-        }
-        return total;
-    }
-}
 /** One Expectations pass, shared by the background tick and `memory-steward expectations --run`. */
-function expectationsPassOptions(config, base, runner, databasePath) {
-    // The post-Captain's-Log resolver and Signal Bus settings belong to other consumers, not this pass.
-    const { enabled: _enabled, captainsLogDecisionResolve: _resolve, captainsLogResolveChatTypes: _resolveChatTypes, captainsLogResolveMinConfidence: _resolveMinConfidence, captainsLogResolveTimeoutMs: _resolveTimeoutMs, decisionBatchSize: _decisionBatchSize, signalBridge: _signalBridge, ...tuning } = config;
+function expectationsPassOptions(stewardConfig, base, runner, databasePath) {
+    // Signal Bus verification settings belong to `ooda-signals-bridge`, not this pass.
+    const { enabled: _enabled, decisionResolveChatTypes: _resolveChatTypes, decisionResolveMinConfidence: _resolveMinConfidence, decisionResolveTimeoutMs: _resolveTimeoutMs, decisionBatchSize: _decisionBatchSize, signalBridge: _signalBridge, ...tuning } = stewardConfig.expectations;
     return {
         ...base,
         ...tuning,
+        maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
+        maxPassMinutes: stewardConfig.maxPassMinutes,
         // Without a runner the pass is deterministic-only and never reads transcripts.
         ...(runner ? { runner, databasePath: databasePath() } : {}),
     };
 }
 /** One Captain's Log pass, shared by the background tick and the `captains-log` CLI. */
-function captainsLogPassOptions(config, base, pluginConfig) {
-    const { enabled: _enabled, ...tuning } = config;
+function captainsLogPassOptions(stewardConfig, base, pluginConfig) {
+    const { enabled: _enabled, ...tuning } = stewardConfig.captainsLog;
     return {
         ...base,
         ...tuning,
+        maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
+        maxPassMinutes: stewardConfig.maxPassMinutes,
         ...(pluginConfig ? { baselineMinInteractions: pluginConfig.insideOut.baselineMinInteractions } : {}),
     };
 }
@@ -406,7 +295,6 @@ export function createStewardRuntime(api, options) {
     const lastCaptainsLogResults = new Map();
     const lastOutcomeLedgerResults = new Map();
     const lastExpectationsResults = new Map();
-    const lastCaptainsLogResolutions = new Map();
     const lastCrystalsResults = new Map();
     const lastOvernightResults = new Map();
     const lastSkillsResults = new Map();
@@ -428,16 +316,14 @@ export function createStewardRuntime(api, options) {
         { name: OUTCOME_LEDGER_KIND, enabled: outcomeLedger.enabled, interval: outcomeLedger.intervalMinutes, durable: true },
         { name: EXPECTATIONS_KIND, enabled: expectations.enabled, interval: expectations.intervalMinutes, durable: true },
         { name: PEOPLE_SHADOW_KIND, enabled: options.config.peopleShadow.enabled, interval: options.config.peopleShadow.intervalMinutes, durable: false },
-        // Even with capture and expectations disabled, a running Steward clears any old follow-ups.
-        { name: CAPTAINS_LOG_KIND, enabled: options.config.enabled,
-            interval: options.config.captainsLog.enabled ? options.config.captainsLog.intervalMinutes : expectations.intervalMinutes, durable: true },
+        { name: CAPTAINS_LOG_KIND, enabled: options.config.captainsLog.enabled, interval: options.config.captainsLog.intervalMinutes, durable: true },
         { name: CRYSTALS_KIND, enabled: crystals.enabled, interval: crystals.intervalMinutes, durable: true },
         { name: OVERNIGHT_KIND, enabled: overnight.enabled, interval: overnight.intervalMinutes, durable: true },
         { name: SKILLS_WORK_KIND, enabled: skills.enabled && skillsCorpusReady, interval: skills.intervalMinutes, durable: true },
         { name: MAINTENANCE_KIND, enabled: maintenance.enabled, interval: maintenance.intervalMinutes, durable: true },
     ];
     const captureLog = async (agentId, runner, signal, manual, store) => {
-        const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, {
+        const result = await runCaptainsLogPass(captainsLogPassOptions(options.config, {
             ...store, agentId, owner, signal, ignoreDueAt: manual, syntheticInput: options.pluginConfig?.syntheticInput,
             databasePath: transcriptDbForAgent(api.config, agentId), transcriptSource: options.transcriptSource,
             workspaceDir: workspaceDirForAgent(api.config, agentId), runner,
@@ -464,7 +350,7 @@ export function createStewardRuntime(api, options) {
                     ...(outcomeCohort ? { responseCohort: outcomeCohort } : {}),
                 }));
             case EXPECTATIONS_KIND:
-                return save(lastExpectationsResults, await runExpectationsPass(expectationsPassOptions(expectations, { ...common, timezone, syntheticInput, transcriptSource, onResolved: options.onExpectationsResolved }, runner, () => transcriptDbForAgent(api.config, agentId))));
+                return save(lastExpectationsResults, await runExpectationsPass(expectationsPassOptions(options.config, { ...common, timezone, syntheticInput, transcriptSource, onResolved: options.onExpectationsResolved }, runner, () => transcriptDbForAgent(api.config, agentId))));
             case PEOPLE_SHADOW_KIND: {
                 const peopleCfg = options.pluginConfig?.people;
                 if (peopleCfg?.enabled && options.slackDirectory) {
@@ -523,20 +409,11 @@ export function createStewardRuntime(api, options) {
                     timeoutMs: options.config.peopleShadow.timeoutMs, maxStrikes: options.config.work.maxStrikes,
                 }));
             }
-            case CAPTAINS_LOG_KIND: {
-                try {
-                    if ((manual || options.config.captainsLog.enabled) && runner) {
-                        return await captureLog(agentId, runner, signal, manual, { workStore: store });
-                    }
-                }
-                finally {
-                    const resolution = await drainCaptainsLogFollowUp(options, { store, agentId, owner, signal,
-                        warn: message => api.logger.warn(message) });
-                    if (resolution)
-                        lastCaptainsLogResolutions.set(agentId, resolution);
+            case CAPTAINS_LOG_KIND:
+                if ((manual || options.config.captainsLog.enabled) && runner) {
+                    return await captureLog(agentId, runner, signal, manual, { workStore: store });
                 }
                 break;
-            }
             case CRYSTALS_KIND: {
                 const memory = options.memory?.();
                 if (!memory)
@@ -926,7 +803,6 @@ export function createStewardRuntime(api, options) {
         lastCaptainsLogResults: () => new Map(lastCaptainsLogResults),
         lastOutcomeLedgerResults: () => new Map(lastOutcomeLedgerResults),
         lastExpectationsResults: () => new Map(lastExpectationsResults),
-        lastCaptainsLogResolutions: () => new Map(lastCaptainsLogResolutions),
         lastCrystalsResults: () => new Map(lastCrystalsResults),
         lastOvernightResults: () => new Map(lastOvernightResults),
         lastSkillsResults: () => new Map(lastSkillsResults),
@@ -1053,7 +929,7 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                 const env_3 = { stack: [], error: void 0, hasError: false };
                 try {
                     const previewDb = __addDisposableResource(env_3, openMemoryPreview(dbPath), false);
-                    const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, { ...base, dryRun: true, previewDb }, options.pluginConfig));
+                    const result = await runCaptainsLogPass(captainsLogPassOptions(options.config, { ...base, dryRun: true, previewDb }, options.pluginConfig));
                     console.log(JSON.stringify(result, null, 2));
                     return;
                 }
@@ -1066,10 +942,8 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                 }
             }
             await withStoreAsync(dbPath, async (store) => {
-                const result = await runCaptainsLogPass(captainsLogPassOptions(options.config.captainsLog, { ...base, workStore: store }, options.pluginConfig));
-                const resolution = await drainCaptainsLogFollowUp(options, { store, agentId: opts.agent, owner,
-                    warn: message => console.warn(message) });
-                console.log(JSON.stringify(resolution ? { ...result, expectationsResolution: resolution } : result, null, 2));
+                const result = await runCaptainsLogPass(captainsLogPassOptions(options.config, { ...base, workStore: store }, options.pluginConfig));
+                console.log(JSON.stringify(result, null, 2));
             });
         });
         root.command("outcomes").description("Outcome Ledger KPIs: whisper use, skill opens, shortfalls, by recipe (read-only)")
@@ -1097,13 +971,13 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                 }, null, 2));
             });
         });
-        root.command("blockers").description("Open [BLOCKED] Captain's Log entries, newest first (read-only)")
+        root.command("blockers").description("Open blocker expectations, due-first then oldest (read-only)")
             .option("--agent <id>", "Agent id", "main").option("--limit <n>", "Maximum entries (0 = unlimited)", "0")
             .action((opts) => {
             const limit = nonNegativeIntOption(opts.limit, "--limit");
             const dbPath = knownAgent(cfg, opts.agent);
             withReadOnlyDb(dbPath, db => {
-                const blockers = listOpenBlockers(db, opts.agent, limit);
+                const blockers = ExpectationsStore.list(db, { agentId: opts.agent, status: "open", kind: "blocker", limit });
                 console.log(JSON.stringify({ agentId: opts.agent, count: blockers.length, blockers }, null, 2));
             });
         });
@@ -1125,7 +999,7 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                     console.warn(`unblock-memory steward runner unavailable; running deterministic ingestion only: ${String(error)}`);
                 }
                 await withStoreAsync(dbPath, async (store) => {
-                    const result = await runExpectationsPass(expectationsPassOptions(options.config.expectations, {
+                    const result = await runExpectationsPass(expectationsPassOptions(options.config, {
                         agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`,
                         syntheticInput: options.pluginConfig?.syntheticInput,
                         timezone: resolveTimezone(cfg.agents?.defaults?.userTimezone?.trim()),

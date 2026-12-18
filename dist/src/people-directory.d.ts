@@ -49,6 +49,7 @@ export declare function syncSlackDirectory(params: {
 export type SlackAutoSyncAttempt = {
     at: number;
     ok: boolean;
+    permanent?: boolean;
 };
 export type StaleSlackSyncResult = {
     accountsSynced: number;

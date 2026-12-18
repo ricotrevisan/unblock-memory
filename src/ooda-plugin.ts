@@ -401,9 +401,9 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
   const expectations = config.steward.expectations;
   const signalsBridge = expectations.enabled && expectations.signalBridge ? createExpectationSignals({
     signals: host.signals, agentId: env.agentId, dbPath: env.dbPath, logger: host.logger,
-    verify: config.decisionModel.enabled ? { decisionModel: config.decisionModel, minConfidence: expectations.captainsLogResolveMinConfidence,
-      timeoutMs: expectations.captainsLogResolveTimeoutMs, batchSize: expectations.decisionBatchSize,
-      allowedChatTypes: expectations.captainsLogResolveChatTypes, hostCredential } : undefined,
+    verify: config.decisionModel.enabled ? { decisionModel: config.decisionModel, minConfidence: expectations.decisionResolveMinConfidence,
+      timeoutMs: expectations.decisionResolveTimeoutMs, batchSize: expectations.decisionBatchSize,
+      allowedChatTypes: expectations.decisionResolveChatTypes, hostCredential } : undefined,
   }) : undefined;
   const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, hostCredential,
     timezone: env.timezone,

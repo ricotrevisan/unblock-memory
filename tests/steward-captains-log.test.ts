@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import type { Static } from "typebox";
-import { CAPTAINS_LOG_KIND, CAPTAINS_LOG_SCHEMA, appendDailyLogFile, listCaptainsLogEntries, listOpenBlockers, resolveCaptainsLogBlocker, runCaptainsLogPass,
+import { CAPTAINS_LOG_KIND, CAPTAINS_LOG_SCHEMA, appendDailyLogFile, listCaptainsLogEntries, runCaptainsLogPass,
   type CaptainsLogPassOptions, type CaptainsLogWatermark } from "../src/steward-captains-log.js";
 import { purgeEmotionProfile } from "../src/emotion-baselines.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
@@ -644,17 +644,10 @@ test("appends ordered, queryable entries with sanitized channel context and reso
   assert.deepEqual(listCaptainsLogEntries(db, { agentId: "main", sinceMs: START + 1 }), []);
   assert.deepEqual(listCaptainsLogEntries(db, { agentId: "main", day: "2026-11-27" }), []);
 
-  assert.deepEqual(listOpenBlockers(db, "main"), [quota, signIn]);
-  assert.deepEqual(listOpenBlockers(db, "main", 1), [quota]);
-  assert.deepEqual(listOpenBlockers(db, "other"), []);
-  assert.equal(resolveCaptainsLogBlocker(db, { agentId: "other", id: quota.id }), false);
-  assert.equal(resolveCaptainsLogBlocker(db, { agentId: "main", id: upgrade.id }), false);
-  const resolvedAtMs = START + MINUTE;
-  assert.equal(resolveCaptainsLogBlocker(db, { agentId: "main", id: quota.id, resolvedAtMs, note: "Raised the quota." }), true);
-  assert.equal(resolveCaptainsLogBlocker(db, { agentId: "main", id: quota.id, note: "Overwrite attempt." }), false);
-  assert.deepEqual(listOpenBlockers(db, "main"), [signIn]);
-  assert.deepEqual(listCaptainsLogEntries(db, { agentId: "main", blockedOnly: true }),
-    [{ ...quota, resolvedAtMs, resolutionNote: "Raised the quota." }, signIn]);
+  assert.deepEqual(listCaptainsLogEntries(db, { agentId: "main", blockedOnly: true, openOnly: true }), [quota, signIn]);
+  assert.deepEqual(listCaptainsLogEntries(db, { agentId: "main", blockedOnly: true, openOnly: true, limit: 1 }), [quota]);
+  assert.deepEqual(listCaptainsLogEntries(db, { agentId: "other", blockedOnly: true, openOnly: true }), []);
+  assert.equal(upgrade.blocked, false);
 });
 
 test("0.19 ledgers gain native_channels_json in place; native ids are recorded but never rendered or prompted", async t => {
@@ -827,7 +820,7 @@ test("with excludeChatTypes: [] high-emotion personal milestones from DMs and gr
   assert.deepEqual(defaults.prompts[0]!.sessions.map(s => s.chatType), ["group"], "the safe default still excludes DMs");
 
   const { runner, prompts } = provider(respond);
-  const result = await f.run({ runner, excludeChatTypes: [] });
+  const result = await f.run({ runner, excludeChatTypes: [], dailyLogChatTypes: ["workspace", "channel", "group", "direct"] });
   assert.equal(result.status, "appended");
   assert.deepEqual(prompts.flatMap(prompt => asSalient(prompt).sessions.map(s => [s.chatType, s.messages[0]?.salience])),
     [["direct", "high — joy/milestone"], ["group", "high — sadness/setback"]]);
@@ -1024,4 +1017,53 @@ test("a cold-archived session with zero hot rows holds Captain's Log capture tim
   assert.equal(result.status, "appended");
   assert.equal(f.artifact()!.lastCapturedAtMs, START - 190 * MINUTE, "the unread archive holds capture time at the window start");
   assert.equal(Object.hasOwn(f.artifact()!.sessionMaxSeq, "frozen"), false, "the archived session is not marked consumed");
+});
+
+test("dailyLogChatTypes keeps opted-in DMs out of shared memory/YYYY-MM-DD.md by default while persisting them to the private ledger", async t => {
+  const f = fixture(t);
+  const runner = {
+    complete: async () => ({
+      ok: true as const, backend: "responses_api" as const, model: "test", usage: { requests: 1 },
+      data: { shouldAppend: true, entries: [{ topic: "Private note", summary: "DM_SECRET_NOTE", sessionRefs: ["s1"] }] },
+    }),
+  };
+  f.seed("dm-1", "DM_SECRET_NOTE", "direct");
+  const res = await f.run({ runner: runner as never, excludeChatTypes: [] });
+  assert.equal(res.status, "appended");
+  assert.equal(res.markdown, "", "DM entries are excluded from shared Markdown by default");
+  assert.equal(existsSync(f.file), false, "shared daily file is untouched");
+  const ledger = listCaptainsLogEntries(f.store.db, { agentId: "main" });
+  assert.equal(ledger.length, 1);
+  assert.equal(ledger[0]?.audienceKey, "direct:slack:workspace:peer-dm-1");
+
+  // Explicit opt-in allows DMs into the daily file.
+  f.seed("dm-2", "DM_OPTED_IN", "direct", START + INTERVAL - MINUTE);
+  f.advance(INTERVAL);
+  const opted = await f.run({ runner: runner as never, excludeChatTypes: [], dailyLogChatTypes: ["workspace", "channel", "direct"] });
+  assert.equal(opted.status, "appended");
+  assert.match(opted.markdown, /DM_SECRET_NOTE/u);
+
+  // An unscoped group (missing account/native id → undefined audienceKey) must NOT leak into shared Markdown under default dailyLogChatTypes.
+  const f2 = fixture(t);
+  f2.seed("grp-unscoped", "GROUP_UNSCOPED_SECRET", "group");
+  f2.database().exec("UPDATE session_windows SET account_id=NULL WHERE session_id='grp-unscoped'; UPDATE conversations SET native_channel_id=NULL WHERE conversation_id='conversation-grp-unscoped';");
+  const res2 = await f2.run({ runner: runner as never });
+  assert.equal(res2.status, "appended");
+  assert.equal(res2.markdown, "", "unscoped group must not be treated as workspace and leak into shared daily file");
+  assert.equal(existsSync(f2.file), false);
+});
+
+test("Captain's Log stops its audience loop after maxConsecutiveFailures provider-wide errors", async t => {
+  let calls = 0;
+  const f = fixture(t);
+  const runner = {
+    complete: async () => {
+      calls++;
+      return { ok: false as const, code: "transient_provider" as const, error: "server_is_overloaded", retryable: true, usage: { requests: 1 } };
+    },
+  };
+  for (const id of ["a", "b", "c", "d"]) f.seed(id, `Msg ${id}`);
+  const res = await f.run({ runner: runner as never, maxConsecutiveFailures: 2 });
+  assert.equal(res.status, "failed");
+  assert.equal(calls, 2, "circuit breaker stops after 2 consecutive provider-wide failures");
 });

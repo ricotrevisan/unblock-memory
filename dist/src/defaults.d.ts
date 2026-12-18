@@ -256,6 +256,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     };
     steward: {
         maxActiveBackground: number;
+        maxPassMinutes: number;
         overnightDailyLogMaxSources: number;
         outcomePublicationChunkSize: number;
         leaseMs: number;
@@ -266,6 +267,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         provider: {
             stream: boolean;
             maxTransientRetries: number;
+            maxConsecutiveFailures: number;
             retryBaseMs: number;
             maxSchemaRetries: number;
             maxResponseBytes: number;
