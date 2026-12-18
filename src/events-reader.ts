@@ -75,9 +75,10 @@ function beginSnapshot(input: Access, db: DatabaseSync): Unavailable | undefined
   if (typeof version !== "number" || version < 17) return { status: "unavailable", reason: "schema_unsupported" };
   assertAgentTranscriptIdentity(db, input.databaseAgentId ?? input.agentId, version);
   db.function("event_chat_type", { deterministic: true }, effectiveType);
-  db.function("event_interactive", { deterministic: true }, (key, hook, createdVia, heartbeatBase, spawnedBy) => {
+  // Intentionally omit `spawnedBy`: host visibility (`event_visible`) governs tree-spawned sessions in memory_events_*.
+  db.function("event_interactive", { deterministic: true }, (key, hook, createdVia, heartbeatBase) => {
     const sessionKey = typeof key === "string" ? key : "";
-    return Number(hook === null && !isStandaloneAutomationSession(sessionKey, createdVia, heartbeatBase, spawnedBy)
+    return Number(hook === null && !isStandaloneAutomationSession(sessionKey, createdVia, heartbeatBase)
       && !/^agent:[^:]+:(?:(?:hooks?|acp|acp-bridge|node):|node-)/iu.test(sessionKey));
   });
   db.function("event_incognito", { deterministic: true }, key => Number(isIncognitoSessionKey(typeof key === "string" ? key : undefined)));
@@ -144,10 +145,9 @@ function authorizedWindows(input: Access & WindowFilters, columns: ReturnType<ty
       + " THEN " + exactCaller + " ELSE event_visible(w.session_key,caller.key) END)"];
   if (!input.includeAutomation) {
     const entry = node("entry_json");
-    const spawnedBy = "COALESCE(NULLIF(TRIM(" + col("spawned_by") + "),''),NULLIF(TRIM(" + node("spawned_by") + "),''))";
     where.push("(" + exactCaller + " OR event_interactive(w.session_key," + col("hook_external_content_source")
       + "," + node("created_via") + ",CASE WHEN json_valid(" + entry + ") THEN "
-      + "json_extract(" + entry + ",'$.heartbeatIsolatedBaseSessionKey') END," + spawnedBy + "))");
+      + "json_extract(" + entry + ",'$.heartbeatIsolatedBaseSessionKey') END))");
   }
   for (const [expression, value] of [["w.session_id", input.sessionId], [type, input.chatType], [channel, input.channel]] as const) {
     if (value !== undefined) { where.push(expression + "=?"); params.push(value); }
