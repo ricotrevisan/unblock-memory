@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
-import { createRequire } from "node:module";
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
+import { DEFAULTS } from "./defaults.js";
+import { openQmdReadOnly } from "./qmd-sqlite.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 import { withVectorReadFence } from "./vector-read-worker.js";
 const MODE_RANK = { appended: 0, superseded: 1, removed: 2, vacuum: 3 };
@@ -139,8 +140,8 @@ export function readFtsFingerprint(dbPath) {
     if (!dbPath || dbPath === ":memory:" || dbPath.startsWith("file::memory:") || !existsSync(dbPath))
         return undefined;
     try {
-        const Database = createRequire(import.meta.resolve("@unblocklabs/qmd"))("better-sqlite3");
-        const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+        // Use the 5s main timeout (matching better-sqlite3's default) so a brief lock does not trigger a fallback VACUUM.
+        const db = openQmdReadOnly(dbPath, DEFAULTS.sqlite.mainBusyTimeoutMs);
         try {
             return ftsFingerprintOf(db);
         }

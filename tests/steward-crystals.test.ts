@@ -554,6 +554,21 @@ test("pages past the first 50 clusters and 0 members per cluster means every mem
   assert.equal(f.prompts.find(prompt => prompt.members.length > 3)?.members.length, 60, "0 = unlimited, not 50");
 });
 
+test("readWorkspaceEvidence advances past pages where session policy drops members", async t => {
+  const f = fixture(t);
+  const mixed = { id: "mixed", members: Array.from({ length: 6 }, (_, index) => member(`m-${index}`)) };
+  f.load([mixed]);
+  const fetchCluster: CrystalsAnalysis["fetchCluster"] = async request => {
+    const detail = await f.analysis.fetchCluster(request);
+    if (!detail.members || !detail.page) return detail;
+    const kept = detail.members.filter(item => !item.hash.includes("m-0") && !item.hash.includes("m-4"));
+    return { ...detail, members: kept, page: { ...detail.page, returned: kept.length } };
+  };
+  const result = await f.run({ analysis: { ...f.analysis, fetchCluster }, readPageSize: 2, minClusterSize: 3 });
+  assert.equal(result.status, "ok");
+  assert.equal(result.created, 1, "policy-filtered members must not abort pagination");
+});
+
 test("a finite member cap above one 50-row page gathers its representative sample across pages", async t => {
   const f = fixture(t);
   const big = { id: "big", members: Array.from({ length: 80 }, (_, index) => member(`big-${String(index).padStart(2, "0")}`)) };

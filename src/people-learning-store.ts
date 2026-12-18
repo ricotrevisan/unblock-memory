@@ -249,29 +249,37 @@ export class PeopleLearningStore {
   readonly #db;
   constructor(path: string, readonly agentId: string) {
     this.#db = openMemoryDatabase(path);
-    this.#db.exec(`CREATE TABLE IF NOT EXISTS people_learning_owner (
-        singleton INTEGER PRIMARY KEY CHECK(singleton=1), agent_id TEXT NOT NULL
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS people_learning_runs (
-        id TEXT PRIMARY KEY, manifest TEXT NOT NULL, receipt TEXT, status TEXT NOT NULL, coverage TEXT NOT NULL,
-        reopened_revision TEXT
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS people_learning_receipts (
-        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, receipt TEXT NOT NULL, coverage TEXT NOT NULL, created_at TEXT NOT NULL
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS people_learning_inventories (
-        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, manifest TEXT NOT NULL, captured_at TEXT NOT NULL
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS people_learning_analysis (
-        run_id TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT NOT NULL, checked_at TEXT NOT NULL
-      ) STRICT;`);
-    const columns = this.#db.prepare("PRAGMA table_info(people_learning_runs)").all();
-    if (!columns.some(col => col.name === "reopened_revision")) {
-      this.#db.exec("ALTER TABLE people_learning_runs ADD COLUMN reopened_revision TEXT");
+    try {
+      this.#db.exec(`CREATE TABLE IF NOT EXISTS people_learning_owner (
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1), agent_id TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS people_learning_runs (
+          id TEXT PRIMARY KEY, manifest TEXT NOT NULL, receipt TEXT, status TEXT NOT NULL, coverage TEXT NOT NULL,
+          reopened_revision TEXT
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS people_learning_receipts (
+          id TEXT PRIMARY KEY, run_id TEXT NOT NULL, receipt TEXT NOT NULL, coverage TEXT NOT NULL, created_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS people_learning_inventories (
+          id TEXT PRIMARY KEY, run_id TEXT NOT NULL, manifest TEXT NOT NULL, captured_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS people_learning_analysis (
+          run_id TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT NOT NULL, checked_at TEXT NOT NULL
+        ) STRICT;`);
+      const hasReopened = () => this.#db.prepare("PRAGMA table_info(people_learning_runs)").all()
+        .some(col => col.name === "reopened_revision");
+      if (!hasReopened()) {
+        immediateTransaction(this.#db, () => {
+          if (!hasReopened()) this.#db.exec("ALTER TABLE people_learning_runs ADD COLUMN reopened_revision TEXT");
+        });
+      }
+      this.#db.prepare("INSERT OR IGNORE INTO people_learning_owner VALUES (1,?)").run(agentId);
+      const owner = this.#db.prepare("SELECT agent_id FROM people_learning_owner").get();
+      if (owner && owner.agent_id !== agentId) throw new Error("People learning state belongs to another agent");
+    } catch (error) {
+      this.#db.close();
+      throw error;
     }
-    this.#db.prepare("INSERT OR IGNORE INTO people_learning_owner VALUES (1,?)").run(agentId);
-    const owner = this.#db.prepare("SELECT agent_id FROM people_learning_owner").get();
-    if (owner && owner.agent_id !== agentId) { this.#db.close(); throw new Error("People learning state belongs to another agent"); }
   }
   close() { this.#db.close(); }
   sourceRevision() { return peopleSourceRevision(this.#db); }

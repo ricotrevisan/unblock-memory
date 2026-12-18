@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.20",
+  "version": "0.31.21",
   "sdkApiVersion": 1,
   "minSdkMinor": 4,
   "skills": [

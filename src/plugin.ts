@@ -42,7 +42,13 @@ import type { WorkerTracker } from "./worker-threads.js";
 import { registerOpenClawEventsTools } from "./openclaw-events-tools.js";
 import { createOpenClawSlackDirectory } from "./slack-directory.js";
 import { createSearchTool, createGetTool, createSyncSessionsTool, createSyncStatusTool } from "./memory-tools.js";
-import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry } from "./host-wiring.js";
+import {
+  buildMemoryWhispererOptions,
+  canonicalSkillCatalog,
+  createRecallTelemetry,
+  normalizeRuntimeCorpora,
+  normalizeWhispererBudgets,
+} from "./host-wiring.js";
 
 
 function formatDateInTimezone(timestamp: number, timezone: string): string {
@@ -166,8 +172,7 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     cancelTokenizerWarmup = scheduleO200kWarmup();
   });
   api.on("gateway_stop", () => cancelTokenizerWarmup());
-  const runtime = new QmdMemoryRuntime(config.corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
-    ? { ...corpus, maxExpandedTokens: Infinity } : corpus), {
+  const runtime = new QmdMemoryRuntime(normalizeRuntimeCorpora(config.corpora), {
     analysisExecutable: config.analysis.executable,
     keepEmbeddingModelWarm: config.keepEmbeddingModelWarm,
     extraction: config.extraction,
@@ -251,13 +256,9 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
       }).catch(() => {});
     });
   }
+  const budgets = normalizeWhispererBudgets(config, whispererDeadlineMs);
   registerWhispererPrompt(api, {
-    memory: registerMemoryWhisperer(api, runtime, {
-      ...whisperer,
-      maxHints: whisperer.maxHints || Infinity,
-      timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
-      minJudgeBudgetMs: whisperer.timeoutMs === 0 ? 0 : whisperer.minJudgeBudgetMs,
-    }, config.decisionModel, diagnostics, recallLedger, buildMemoryWhispererOptions({
+    memory: registerMemoryWhisperer(api, runtime, budgets.memory, config.decisionModel, diagnostics, recallLedger, buildMemoryWhispererOptions({
       config,
       dbPathForAgent: memoryDatabasePath,
       getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: api.config, agentId }, corpora),
@@ -284,9 +285,7 @@ export function registerUnblockMemory(api: OpenClawPluginApi): void {
     // A disabled whisperer must not register the conversation-access prompt hook at all.
     expectations: config.expectationsWhisperer.enabled
       ? createExpectationsWhisperer(api, memoryDatabasePath, config.expectationsWhisperer) : undefined,
-    safety: registerSafetyWhisperer(api, config.safetyWhisperer.timeoutMs === 0 ? {
-      ...config, safetyWhisperer: { ...config.safetyWhisperer, timeoutMs: whispererDeadlineMs },
-    } : config, diagnostics),
+    safety: registerSafetyWhisperer(api, budgets.safetyConfig, diagnostics),
   }, config.whispererTriggers, observeTurn,
   // Every in-flight build pins its run so a late overlapping build stays ignored past turnContextTtlMs; the last release
   // sweeps the expired observed-run marker.

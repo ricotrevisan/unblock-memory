@@ -23,7 +23,7 @@ import { createExpectationSignals } from "./ooda-signals-bridge.js";
 import { promptDecisionCredential, resolveDecisionCredential, resolveExtractionCredential, } from "./decision-client.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { nonBlank, record } from "./guards.js";
-import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
+import { createDisposableLongSignal, MAX_TIMEOUT_MS, setLongInterval } from "./long-timer.js";
 import { scheduleO200kWarmup } from "./o200k.js";
 import { DEFAULTS } from "./defaults.js";
 import { isSqliteBusy, WorkStore } from "./work-store.js";
@@ -39,7 +39,7 @@ import { createOodaPeopleInventory } from "./ooda-people-inventory.js";
 import { createOodaOperator } from "./ooda-operator.js";
 import { oodaCancelMethod, oodaRpcMethods } from "./ooda-rpc-methods.js";
 import { normalizeOodaToolInput, oodaToolSchema } from "./ooda-tool-schema.js";
-import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry } from "./host-wiring.js";
+import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry, normalizeRuntimeCorpora, normalizeWhispererBudgets, } from "./host-wiring.js";
 const COMMIT_COALESCE_MS = 50;
 /** Node's timer ceiling (2^31 - 1 ms): a longer delay fires after 1 ms (`TimeoutOverflowWarning`), spinning the queue. */
 const MAX_TIMER_MS = 2_147_483_647;
@@ -265,7 +265,7 @@ function instance(host, settings, diagnostics) {
         agentName,
         workspace: () => env.workspaceDir,
         transcript: () => env.transcriptSource,
-    }, config.corpora, {
+    }, normalizeRuntimeCorpora(config.corpora), {
         agentEnv: env, embeddings: settings.embeddings, legacyImport: settings.legacyImport,
         keepEmbeddingModelWarm: config.keepEmbeddingModelWarm, analysisExecutable: config.analysis.executable,
         extraction: config.extraction, fleetCommons: config.fleetCommons, syntheticInput: config.syntheticInput,
@@ -307,7 +307,6 @@ function instance(host, settings, diagnostics) {
             }),
         };
     };
-    const w = config.memoryWhisperer;
     const telemetry = createRecallTelemetry({
         config, host, dbPathForAgent, agentId: env.agentId, signal,
     });
@@ -352,8 +351,13 @@ function instance(host, settings, diagnostics) {
     registerCurationTools(registrar, runtime, config, decisionCredential);
     registerReviewTools({ ...registrar, config: i.cfg }, runtime, config, diagnostics, false, decisionCredential);
     tools.set("deep_thought", ctx => createDeepThoughtTool(ctx, deepThought));
+    // wakeDeadlineMs defaults to HOST_PROMPT_HOOK_TIMEOUT_MS when omitted; explicit 0 means unlimited (capped at Node's 32-bit timer ceiling).
+    const whispererDeadlineMs = settings.wakeDeadlineMs === 0
+        ? MAX_TIMEOUT_MS
+        : Math.min(settings.wakeDeadlineMs, MAX_TIMEOUT_MS);
+    const budgets = normalizeWhispererBudgets(config, whispererDeadlineMs);
     const whisperers = {
-        memory: registerMemoryWhisperer(hooks, runtime, { ...w, maxHints: w.maxHints || Infinity }, config.decisionModel, diagnostics, ledger, buildMemoryWhispererOptions({
+        memory: registerMemoryWhisperer(hooks, runtime, budgets.memory, config.decisionModel, diagnostics, ledger, buildMemoryWhispererOptions({
             config,
             dbPathForAgent,
             getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: i.cfg, agentId }, corpora),
@@ -373,7 +377,7 @@ function instance(host, settings, diagnostics) {
         people: config.people.enabled && config.people.whisperer.enabled ? createOodaPeopleWhisperer(stores, config.people) : undefined,
         myTurn: registerMyTurn(hooks, config.myTurn, config.decisionModel, diagnostics, { agentName }),
         expectations: config.expectationsWhisperer.enabled ? createExpectationsWhisperer(hooks, dbPathForAgent, { ...config.expectationsWhisperer, allAudiences: id => !settings.scopeFor(id) }) : undefined,
-        safety: registerSafetyWhisperer(hooks, config, diagnostics, "ooda"),
+        safety: registerSafetyWhisperer(hooks, budgets.safetyConfig, diagnostics, "ooda"),
     };
     const credentialForBuild = () => promptDecisionCredential(config.decisionModel, hostCredential);
     const buildWhisperers = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers, observeTurn, undefined, credentialForBuild);
@@ -429,7 +433,7 @@ function instance(host, settings, diagnostics) {
         signalsBridge?.start();
         // Once per started instance (a reload re-checks): otherwise a missing key only shows up as per-turn info skips.
         void track(warnIfMemoryWhispererCredentialMissing({
-            config: w, decisionModel: config.decisionModel, extractionModel: config.extractionModel,
+            config: config.memoryWhisperer, decisionModel: config.decisionModel, extractionModel: config.extractionModel,
             resolve: decisionCredential,
             resolveExtraction: () => resolveExtractionCredential(config.decisionModel, config.extractionModel, hostCredential),
             hostProviders: hostCredential !== undefined,

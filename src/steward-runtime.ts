@@ -715,7 +715,13 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
           let store: WorkStore | undefined;
           try {
             const dbPath = dbPathForAgent(agentId);
-            if (!runner && (pass.name === PEOPLE_SHADOW_KIND || pass.name === OVERNIGHT_KIND || pass.name === SKILLS_WORK_KIND)) return;
+            const peopleCfg = options.pluginConfig?.people;
+            const peopleNeedsMaintenance = Boolean(peopleCfg?.enabled && (
+              peopleCfg.todos.autoResolve ||
+              (options.slackDirectory && (peopleCfg.slackDirectory?.autoSyncIntervalMinutes ?? DEFAULTS.people.slackAutoSyncIntervalMinutes) > 0)
+            ));
+            if (!runner && ((pass.name === PEOPLE_SHADOW_KIND && !peopleNeedsMaintenance) ||
+              pass.name === OVERNIGHT_KIND || pass.name === SKILLS_WORK_KIND)) return;
             if (pass.name === CRYSTALS_KIND && !options.memory?.()) return;
             if (pass.name === CAPTAINS_LOG_KIND && (!runner || !options.config.captainsLog.enabled) &&
               !hasMemoryTable(dbPath, "captains_log_entries")) return;

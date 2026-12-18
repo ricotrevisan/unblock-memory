@@ -2,6 +2,9 @@ import { DEFAULTS } from "./defaults.js";
 import { existsSync } from "node:fs";
 import { MessageChannel } from "node:worker_threads";
 import { abortable } from "./abortable.js";
+import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
 import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS } from "./extraction-config.js";
 import { extractWithDecisionModel, validateExtractedMemories, EXTRACTION_VERSION, } from "./extraction-model.js";
 import { buildCompleteRevision, ExtractionLeaseLostError, extractionPolicyFingerprint, ExtractionStore, } from "./extraction-store.js";
@@ -301,14 +304,19 @@ export async function runExtraction(params) {
         return { status: "not_due_or_busy" };
     }
     const leaseAbort = new AbortController();
-    const signal = AbortSignal.any([params.signal, leaseAbort.signal, AbortSignal.timeout(DEFAULTS.extraction.runTimeoutMs)]);
-    const heartbeat = setInterval(() => { try {
-        store.renew(owner);
-    }
-    catch (error) {
-        leaseAbort.abort(error);
-    } }, DEFAULTS.extraction.heartbeatMs);
-    heartbeat.unref();
+    const runDeadline = createDisposableLongSignal(DEFAULTS.extraction.runTimeoutMs);
+    const signal = AbortSignal.any([params.signal, leaseAbort.signal, runDeadline.signal]);
+    const heartbeat = setPeriodicTimer(() => {
+        try {
+            store.renew(owner, { busyTimeoutMs: HEARTBEAT_BUSY_TIMEOUT_MS });
+        }
+        catch (error) {
+            if (isSqliteBusy(error))
+                return;
+            heartbeat.clear();
+            leaseAbort.abort(error);
+        }
+    }, DEFAULTS.extraction.heartbeatMs, { unref: true });
     let processed = 0, acceptedCount = 0, rejectedCount = 0, unchanged = 0, failed = 0;
     const descriptor = params.transcriptSource;
     const ooda = descriptor?.kind === "ooda" ? descriptor : undefined;
@@ -430,8 +438,9 @@ export async function runExtraction(params) {
         return { status: "completed", processed, accepted: acceptedCount, rejected: rejectedCount, unchanged, failed };
     }
     finally {
+        runDeadline?.dispose();
         await bridge?.close();
-        clearInterval(heartbeat);
+        heartbeat.clear();
         try {
             store.release(owner);
         }

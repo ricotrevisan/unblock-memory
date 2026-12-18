@@ -1,5 +1,5 @@
 import type { ChatType, DecisionModelPluginConfig } from "./config.js";
-import { resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, sharesDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
 import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
@@ -781,6 +781,8 @@ export async function resolveStewardCredential(config: StewardConfig, decision: 
   hostCredential?: HostDecisionCredential) {
   if (config.apiKey !== undefined || config.apiKeyFile !== undefined) return resolveDecisionCredential(config);
   if (!config.enabled) return undefined;
-  if (new URL(config.endpoint).origin === new URL(decision.endpoint).origin) return resolveDecisionCredential(decision, hostCredential);
+  if (sharesDecisionCredential(decision, { endpoint: config.endpoint })) {
+    return resolveDecisionCredential({ ...decision, enabled: true }, hostCredential);
+  }
   return hostCredential ? resolveDecisionCredential({ enabled: true, endpoint: config.endpoint }, hostCredential) : undefined;
 }

@@ -144,7 +144,10 @@ export function readOodaReport(method, env, config, params, offline) {
                     senderId: textParam(params, "sender"), accountScope: textParam(params, "account"), personId: textParam(params, "person"),
                     taskType: textParam(params, "taskType"), agentModel: textParam(params, "model"), maxRows: numberParam(params, "maxRows", 0) });
             }
-            case "emotions.report": return reportInsideOut(db, emotionReportOptions(params, true));
+            case "emotions.report": return reportInsideOut(db, {
+                ...emotionReportOptions(params, true),
+                minInteractions: config.insideOut.baselineMinInteractions,
+            });
             case "people.status": return { agentId, enabled: config.people.enabled,
                 people: tableExists(db, "people") ? db.prepare("SELECT status,count(*) n FROM people GROUP BY status").all() : [],
                 dossiers: tableExists(db, "person_dossiers") ? db.prepare("SELECT count(*) n FROM person_dossiers").get()?.n : 0,

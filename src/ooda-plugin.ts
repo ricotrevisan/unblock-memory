@@ -31,7 +31,7 @@ import {
 } from "./decision-client.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS } from "./memory-database.js";
 import { nonBlank, record } from "./guards.js";
-import { createDisposableLongSignal, setLongInterval } from "./long-timer.js";
+import { createDisposableLongSignal, MAX_TIMEOUT_MS, setLongInterval } from "./long-timer.js";
 import { scheduleO200kWarmup } from "./o200k.js";
 import { DEFAULTS } from "./defaults.js";
 import { isSqliteBusy, WorkStore } from "./work-store.js";
@@ -48,7 +48,13 @@ import { createOodaPeopleInventory } from "./ooda-people-inventory.js";
 import { createOodaOperator } from "./ooda-operator.js";
 import { oodaCancelMethod, oodaRpcMethods } from "./ooda-rpc-methods.js";
 import { normalizeOodaToolInput, oodaToolSchema } from "./ooda-tool-schema.js";
-import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry } from "./host-wiring.js";
+import {
+  buildMemoryWhispererOptions,
+  canonicalSkillCatalog,
+  createRecallTelemetry,
+  normalizeRuntimeCorpora,
+  normalizeWhispererBudgets,
+} from "./host-wiring.js";
 
 type Settings = ReturnType<typeof resolveOodaConfig>;
 type GetTool = (context: MemoryToolContext) => ReturnType<OpenClawPluginToolFactory>;
@@ -281,7 +287,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     agentName,
     workspace: () => env.workspaceDir,
     transcript: () => env.transcriptSource,
-  }, config.corpora, {
+  }, normalizeRuntimeCorpora(config.corpora), {
     agentEnv: env, embeddings: settings.embeddings, legacyImport: settings.legacyImport,
     keepEmbeddingModelWarm: config.keepEmbeddingModelWarm, analysisExecutable: config.analysis.executable,
     extraction: config.extraction, fleetCommons: config.fleetCommons, syntheticInput: config.syntheticInput,
@@ -318,7 +324,6 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
       }),
     };
   };
-  const w = config.memoryWhisperer;
   const telemetry = createRecallTelemetry({
     config, host, dbPathForAgent, agentId: env.agentId, signal,
   });
@@ -365,8 +370,13 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
   registerReviewTools({ ...registrar, config: i.cfg }, runtime, config, diagnostics, false, decisionCredential);
   tools.set("deep_thought", ctx => createDeepThoughtTool(ctx, deepThought));
 
+  // wakeDeadlineMs defaults to HOST_PROMPT_HOOK_TIMEOUT_MS when omitted; explicit 0 means unlimited (capped at Node's 32-bit timer ceiling).
+  const whispererDeadlineMs = settings.wakeDeadlineMs === 0
+    ? MAX_TIMEOUT_MS
+    : Math.min(settings.wakeDeadlineMs, MAX_TIMEOUT_MS);
+  const budgets = normalizeWhispererBudgets(config, whispererDeadlineMs);
   const whisperers = {
-    memory: registerMemoryWhisperer(hooks, runtime, { ...w, maxHints: w.maxHints || Infinity }, config.decisionModel, diagnostics,
+    memory: registerMemoryWhisperer(hooks, runtime, budgets.memory, config.decisionModel, diagnostics,
       ledger, buildMemoryWhispererOptions({
         config,
         dbPathForAgent,
@@ -389,7 +399,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     myTurn: registerMyTurn(hooks, config.myTurn, config.decisionModel, diagnostics, { agentName }),
     expectations: config.expectationsWhisperer.enabled ? createExpectationsWhisperer(hooks, dbPathForAgent,
       { ...config.expectationsWhisperer, allAudiences: id => !settings.scopeFor(id) }) : undefined,
-    safety: registerSafetyWhisperer(hooks, config, diagnostics, "ooda"),
+    safety: registerSafetyWhisperer(hooks, budgets.safetyConfig, diagnostics, "ooda"),
   };
   const credentialForBuild = () => promptDecisionCredential(config.decisionModel, hostCredential);
   const buildWhisperers = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers,
@@ -447,7 +457,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
     signalsBridge?.start();
     // Once per started instance (a reload re-checks): otherwise a missing key only shows up as per-turn info skips.
     void track(warnIfMemoryWhispererCredentialMissing({
-      config: w, decisionModel: config.decisionModel, extractionModel: config.extractionModel,
+      config: config.memoryWhisperer, decisionModel: config.decisionModel, extractionModel: config.extractionModel,
       resolve: decisionCredential,
       resolveExtraction: () => resolveExtractionCredential(config.decisionModel, config.extractionModel, hostCredential),
       hostProviders: hostCredential !== undefined,

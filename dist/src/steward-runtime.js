@@ -649,7 +649,11 @@ export function createStewardRuntime(api, options) {
                         let store;
                         try {
                             const dbPath = dbPathForAgent(agentId);
-                            if (!runner && (pass.name === PEOPLE_SHADOW_KIND || pass.name === OVERNIGHT_KIND || pass.name === SKILLS_WORK_KIND))
+                            const peopleCfg = options.pluginConfig?.people;
+                            const peopleNeedsMaintenance = Boolean(peopleCfg?.enabled && (peopleCfg.todos.autoResolve ||
+                                (options.slackDirectory && (peopleCfg.slackDirectory?.autoSyncIntervalMinutes ?? DEFAULTS.people.slackAutoSyncIntervalMinutes) > 0)));
+                            if (!runner && ((pass.name === PEOPLE_SHADOW_KIND && !peopleNeedsMaintenance) ||
+                                pass.name === OVERNIGHT_KIND || pass.name === SKILLS_WORK_KIND))
                                 return;
                             if (pass.name === CRYSTALS_KIND && !options.memory?.())
                                 return;

@@ -10,7 +10,7 @@ import { FLEET_COMMONS_COLLECTION, FLEET_COMMONS_PREFIX, FleetCommonsReader, fee
 import chokidar from "chokidar";
 import picomatch from "picomatch";
 import { isScalar, parseDocument } from "yaml";
-import { ensureMemoryAnalysisSchema, latestAnalysisCollections, latestAnalysisRunId, markMemoryAnalysisStale, readAnalysisSummary, inspectCluster, sessionPathAllowed, sessionUriAllowed, readClusters, runAnalysisWorker, } from "./analysis.js";
+import { ensureMemoryAnalysisSchema, latestAnalysisCollections, latestAnalysisRunId, markMemoryAnalysisStale, readAnalysisSummary, readSnapshot, inspectCluster, sessionPathAllowed, sessionUriAllowed, readClusters, runAnalysisWorker, } from "./analysis.js";
 import { CurationStore, } from "./curation.js";
 import { projectionHash, sessionMetadataByPath, syncSessionProjections, PROJECTOR_VERSION, } from "./session-sync.js";
 import { SessionSyncState } from "./session-sync-state.js";
@@ -1473,11 +1473,9 @@ export class QmdMemoryManager {
         this.#reclusterInFlight = result.then(() => undefined, () => undefined);
         return abortable(result, signal);
     }
-    #clusterSummaryInPolicy(db, summary) {
-        const sessions = this.#clusterSessionPolicy();
-        if (!sessions || !summary.preview)
+    #clusterSummaryInPolicy(holders, sessions, summary) {
+        if (!summary.preview)
             return summary;
-        const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
         const readable = holders.all(summary.preview.hash)
             .some(row => row.collection !== sessions.collection || sessionPathAllowed(sessions, row.path));
         if (!readable) {
@@ -1490,14 +1488,19 @@ export class QmdMemoryManager {
     listClusters(limit, offset) {
         return this.#enqueue(async () => {
             const db = (await this.#getAnalysisStore()).internal.db;
-            const list = readClusters(db, limit, offset);
-            if (!this.#sessions)
-                return list;
-            return {
-                ...list,
-                clusters: list.clusters.map(cluster => this.#clusterSummaryInPolicy(db, cluster)),
-                ...(list.noise ? { noise: this.#clusterSummaryInPolicy(db, list.noise) } : {}),
-            };
+            this.#refreshSessionMetadata();
+            const sessions = this.#clusterSessionPolicy();
+            return readSnapshot(db, () => {
+                const list = readClusters(db, limit, offset);
+                if (!sessions)
+                    return list;
+                const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
+                return {
+                    ...list,
+                    clusters: list.clusters.map(cluster => this.#clusterSummaryInPolicy(holders, sessions, cluster)),
+                    ...(list.noise ? { noise: this.#clusterSummaryInPolicy(holders, sessions, list.noise) } : {}),
+                };
+            });
         }, "list_clusters");
     }
     reviewClaim(params) {

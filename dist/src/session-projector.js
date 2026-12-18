@@ -40,10 +40,15 @@ export function projectDecodedMessage(value, source, input, event) {
     const role = message.role;
     if (role !== "user" && role !== "assistant")
         return undefined;
+    if (role === "assistant" && message.channel === "analysis")
+        return undefined;
     if (typeof message.content !== "string" && !Array.isArray(message.content)) {
         throw new Error("invalid transcript message content");
     }
-    let text = textContent(message.content);
+    // Never fall back from an explicit display override (string, array, [], "", or null) to raw content.
+    const hasDisplayOverride = role === "assistant" && Object.hasOwn(message, "openclawDisplayContent");
+    const visibleContent = hasDisplayOverride ? message.openclawDisplayContent : message.content;
+    let text = textContent(visibleContent);
     if (!text)
         return undefined;
     const metadata = record(message.__openclaw);

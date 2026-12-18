@@ -167,7 +167,7 @@ function readOodaWindows(ooda, options, read, missing) {
             return missing;
         const { sessionId, sessionKey } = session;
         const c = branch.conversation, chatType = c.chatType;
-        if (chatType === "internal" || options.excludeChatTypes?.includes(chatType))
+        if (chatType === "internal" || (options.excludeChatTypes ?? ["direct"]).includes(chatType))
             continue;
         generations.set(sessionId, branch.rewriteGeneration);
         const seen = Object.hasOwn(options.cursor ?? {}, sessionId) ? options.cursor[sessionId] : UNSEEN_SEQUENCE;
@@ -332,7 +332,7 @@ export function visibleTranscriptMessage(parsed, injectedContext, syntheticInput
         return undefined;
     if (message.role === "assistant" && message.channel === "analysis")
         return undefined;
-    const content = message.role === "assistant" && Array.isArray(message.openclawDisplayContent)
+    const content = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
         ? message.openclawDisplayContent : message.content;
     const text = (typeof content === "string" ? content : Array.isArray(content)
         ? content.flatMap(value => {

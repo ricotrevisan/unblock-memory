@@ -221,7 +221,7 @@ function readOodaWindows<T>(ooda: OodaTranscriptSource, options: WindowOptions,
     if (!branch) return missing;
     const { sessionId, sessionKey } = session;
     const c = branch.conversation, chatType = c.chatType;
-    if (chatType === "internal" || options.excludeChatTypes?.includes(chatType)) continue;
+    if (chatType === "internal" || (options.excludeChatTypes ?? ["direct"]).includes(chatType)) continue;
     generations.set(sessionId, branch.rewriteGeneration);
     const seen = Object.hasOwn(options.cursor ?? {}, sessionId) ? options.cursor![sessionId]! : UNSEEN_SEQUENCE;
     if (branch.maxSeq <= seen) continue;
@@ -388,7 +388,7 @@ export function visibleTranscriptMessage(parsed: unknown, injectedContext: RegEx
   const message = event?.type === "message" ? record(event.message) : undefined;
   if (message?.role !== "user" && message?.role !== "assistant") return undefined;
   if (message.role === "assistant" && message.channel === "analysis") return undefined;
-  const content = message.role === "assistant" && Array.isArray(message.openclawDisplayContent)
+  const content = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
     ? message.openclawDisplayContent : message.content;
   const text = (typeof content === "string" ? content : Array.isArray(content)
     ? content.flatMap(value => {

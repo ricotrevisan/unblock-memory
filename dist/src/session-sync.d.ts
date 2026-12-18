@@ -4,8 +4,8 @@ import { createSessionProjector, type SessionMetadata, type SessionProjectionInp
 import { type IndexedSession, type ManifestSource, type SessionManifest } from "./session-sync-state.js";
 import { createWorkerTracker, type WorkerTracker } from "./worker-threads.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
-/** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
-export declare const PROJECTOR_VERSION = 10;
+/** v11: Assistant analysis-channel messages and raw pre-override drafts are suppressed, so v10 documents must reproject on upgrade. */
+export declare const PROJECTOR_VERSION = 11;
 export type SessionSyncResult = {
     scanned: number;
     unchanged: number;

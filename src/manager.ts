@@ -23,6 +23,7 @@ import {
   latestAnalysisRunId,
   markMemoryAnalysisStale,
   readAnalysisSummary,
+  readSnapshot,
   inspectCluster,
   sessionPathAllowed,
   sessionUriAllowed,
@@ -1657,10 +1658,12 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     return abortable(result, signal);
   }
 
-  #clusterSummaryInPolicy(db: AnalysisStore["internal"]["db"], summary: MemoryClusterList["clusters"][number]): MemoryClusterList["clusters"][number] {
-    const sessions = this.#clusterSessionPolicy();
-    if (!sessions || !summary.preview) return summary;
-    const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
+  #clusterSummaryInPolicy(
+    holders: ReturnType<AnalysisStore["internal"]["db"]["prepare"]>,
+    sessions: ClusterSessionPolicy,
+    summary: MemoryClusterList["clusters"][number],
+  ): MemoryClusterList["clusters"][number] {
+    if (!summary.preview) return summary;
     const readable = holders.all<{ collection: string; path: string }>(summary.preview.hash)
       .some(row => row.collection !== sessions.collection || sessionPathAllowed(sessions, row.path));
     if (!readable) {
@@ -1674,13 +1677,18 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   listClusters(limit?: number, offset?: number): Promise<MemoryClusterList> {
     return this.#enqueue(async () => {
       const db = (await this.#getAnalysisStore()).internal.db;
-      const list = readClusters(db, limit, offset);
-      if (!this.#sessions) return list;
-      return {
-        ...list,
-        clusters: list.clusters.map(cluster => this.#clusterSummaryInPolicy(db, cluster)),
-        ...(list.noise ? { noise: this.#clusterSummaryInPolicy(db, list.noise) } : {}),
-      };
+      this.#refreshSessionMetadata();
+      const sessions = this.#clusterSessionPolicy();
+      return readSnapshot(db, () => {
+        const list = readClusters(db, limit, offset);
+        if (!sessions) return list;
+        const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
+        return {
+          ...list,
+          clusters: list.clusters.map(cluster => this.#clusterSummaryInPolicy(holders, sessions, cluster)),
+          ...(list.noise ? { noise: this.#clusterSummaryInPolicy(holders, sessions, list.noise) } : {}),
+        };
+      });
     }, "list_clusters");
   }
 

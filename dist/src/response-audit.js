@@ -10,7 +10,9 @@ import { responseMemoryCandidates } from "./response-memory.js";
 import { assessResponseStages } from "./response-stages.js";
 import { ResponsePeople } from "./response-identity.js";
 import { jsonHash } from "./json-hash.js";
-import { createDisposableLongSignal } from "./long-timer.js";
+import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
 export function responseCohort(config, model = DEFAULT_DECISION_MODEL, endpoint) {
     return responseRubricVersion(model, endpoint) + ":" + jsonHash({
         extractor: RESPONSE_EXTRACTOR_VERSION, historyMessages: config.historyMessages,
@@ -73,14 +75,17 @@ export async function auditResponses(options) {
             if (!lease)
                 return { status: "already_running" };
             const token = lease;
-            heartbeat = setInterval(() => {
+            heartbeat = setPeriodicTimer(() => {
                 try {
-                    store.renew(token);
+                    store.renew(token, Date.now(), { busyTimeoutMs: HEARTBEAT_BUSY_TIMEOUT_MS });
                 }
                 catch (error) {
+                    if (isSqliteBusy(error))
+                        return;
+                    heartbeat?.clear();
                     fence.abort(error);
                 }
-            }, Math.max(1, Math.floor(DEFAULTS.responseAudit.leaseMs / 3))).unref();
+            }, Math.max(1, Math.floor(DEFAULTS.responseAudit.leaseMs / 3)), { unref: true });
         }
         // The first store open may have imported people into the shared database.
         people = new ResponsePeople(options.peoplePath);
@@ -140,7 +145,7 @@ export async function auditResponses(options) {
     }
     finally {
         deadline?.dispose();
-        clearInterval(heartbeat);
+        heartbeat?.clear();
         try {
             await transcriptReader?.close();
         }

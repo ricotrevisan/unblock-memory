@@ -380,7 +380,7 @@ const MEMBERSHIP_KEYS = `SELECT m.run_id, m.hash, m.seq, m.cluster_id, m.probabi
  * Run one page read (count, key selection, hydration, aliases) on a single SQLite read snapshot, so a concurrent
  * recluster/sync commit can never mix orderings or counts across its queries. Joins an outer transaction as-is.
  */
-function readSnapshot(db, read) {
+export function readSnapshot(db, read) {
     const handle = db;
     if (handle.inTransaction ?? handle.isTransaction)
         return read();

@@ -102,7 +102,7 @@ function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: Respons
     return block?.type === "toolCall" && (block.name === "memory_search" || block.name === "memory_get");
   }).length : 0;
   const text = messageText(m)?.text;
-  if (!text || text === "NO_REPLY" || text === "HEARTBEAT_OK" || m.channel === "analysis") return { kind: "assistant", memorySearchCalls };
+  if (!text || text === "NO_REPLY" || text === "HEARTBEAT_OK" || text === "NO_HEARTBEAT" || m.channel === "analysis") return { kind: "assistant", memorySearchCalls };
   return { kind: "assistant", memorySearchCalls, reply: {
     text: detachString(text),
     model: typeof m.model === "string" ? m.model : "unknown",

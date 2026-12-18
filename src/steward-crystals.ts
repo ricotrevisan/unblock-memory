@@ -201,7 +201,7 @@ async function readWorkspaceEvidence(options: CrystalsPassOptions, clusterId: st
     if (detail.status !== "ok" || (runId !== undefined && detail.runId !== runId) ||
         (detail.cluster && detail.cluster.availableSize !== availableSize)) return undefined;
     const { members, page } = detail;
-    if (!members?.length || (page && (page.offset !== offset || page.total !== availableSize || page.returned !== members.length))) return undefined;
+    if (!members || (!page && !members.length) || (page && (page.offset !== offset || page.total !== availableSize || page.returned !== members.length))) return undefined;
     for (const member of members) {
       const key = `${member.hash}:${member.seq}`;
       if (seen.has(key)) return undefined;
@@ -218,8 +218,12 @@ async function readWorkspaceEvidence(options: CrystalsPassOptions, clusterId: st
         excerpt: { text: input.text, eventTime, sourceModifiedAt }, corpora: resolved.corpora,
         paths: resolved.sources.map(source => source.sourcePath) });
     }
-    if (seen.size === availableSize && !page?.hasMore) return authorized < minClusterSize ? "audience" : evidence;
-    if (seen.size >= availableSize || !page?.hasMore || page.nextOffset !== seen.size) return undefined;
+    if (!page) {
+      if (seen.size === availableSize) return authorized < minClusterSize ? "audience" : evidence;
+      return undefined;
+    }
+    if (!page.hasMore) return authorized < minClusterSize ? "audience" : evidence;
+    if (page.nextOffset === undefined || page.nextOffset <= offset) return undefined;
     offset = page.nextOffset;
   }
 }

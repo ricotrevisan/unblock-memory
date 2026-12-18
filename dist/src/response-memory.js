@@ -1,6 +1,9 @@
 import { DEFAULTS } from "./defaults.js";
-import { DatabaseSync } from "node:sqlite";
+import { openQmdReadOnly } from "./qmd-sqlite.js";
 const queryTerms = new RegExp(`[\\p{L}\\p{N}_-]{${DEFAULTS.responseAudit.memoryQueryMinTermChars},}`, "gu");
+// Matches QMD's FTS5 CJK indexing normalization (space-separated Han/Kana/Hangul runs).
+const CJK_RUN_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+const formatFtsTerm = (term) => `"${term.replace(CJK_RUN_PATTERN, run => ` ${Array.from(run).join(" ")} `).trim().replace(/"/g, '""')}"`;
 /** Current-index investigation only. No QMD manager startup, re-indexing or historical claims. */
 export function responseMemoryCandidates(indexPath, sources, episode, { memoryCandidateMaxDocChars = DEFAULTS.responseAudit.memoryCandidateMaxDocChars, memoryCandidateLimit = DEFAULTS.responseAudit.memoryCandidateLimit } = {}) {
     if (!sources.length)
@@ -11,10 +14,9 @@ export function responseMemoryCandidates(indexPath, sources, episode, { memoryCa
         .slice(0, DEFAULTS.responseAudit.memoryQueryMaxTerms);
     if (!words.length)
         return [];
-    const query = words.map(w => `"${w}"`).join(" OR ");
-    const db = new DatabaseSync(indexPath, { readOnly: true });
+    const query = words.map(formatFtsTerm).join(" OR ");
+    const db = openQmdReadOnly(indexPath);
     try {
-        db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
         // Whole short indexed documents only: never call a truncated excerpt complete evidence.
         const rows = db.prepare(`SELECT d.collection,d.path,d.hash,c.doc text
       FROM documents_fts JOIN documents d ON d.id=documents_fts.rowid JOIN content c ON c.hash=d.hash

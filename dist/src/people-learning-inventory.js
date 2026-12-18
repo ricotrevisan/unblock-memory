@@ -268,7 +268,7 @@ function sessionInventory(session, window, byIdentity, classify) {
         }
         if (message.channel === "analysis")
             return; // Never export hidden reasoning.
-        const visibleContent = Array.isArray(message.openclawDisplayContent) ? message.openclawDisplayContent : message.content;
+        const visibleContent = Object.hasOwn(message, "openclawDisplayContent") ? message.openclawDisplayContent : message.content;
         const text = messageText({ ...message, content: visibleContent })?.text;
         if (message.errorMessage || ["error", "aborted", "cancelled"].includes(String(message.stopReason))) {
             markParticipant(personId);
@@ -287,7 +287,7 @@ function sessionInventory(session, window, byIdentity, classify) {
                 mediaUrls: Array.isArray(mediaUrls) ? mediaUrls.filter(url => typeof url === "string") : [],
             });
         }
-        if (!text || ["NO_REPLY", "HEARTBEAT_OK"].includes(text.trim()))
+        if (!text || ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(text.trim()))
             return;
         markParticipant(personId);
         keep({ seq: row.seq, role: "assistant", timestamp: row.createdAt, text });

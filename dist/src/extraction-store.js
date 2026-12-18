@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, requireRegularFile, tableExists } from "./memory-database.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, requireRegularFile, tableExists, withBusyTimeout } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 export class ExtractionLeaseLostError extends Error {
     constructor() {
@@ -196,7 +196,7 @@ export class ExtractionStore {
         this.db = openMemoryDatabase(path);
         try {
             const version = this.db.prepare("SELECT version FROM memory_schema WHERE component='extraction'").get()?.version;
-            if (version !== undefined && version !== 1)
+            if (version !== undefined && version !== 1 && version !== 2)
                 throw new Error("Unsupported extraction schema");
             this.db.exec(`
       CREATE TABLE IF NOT EXISTS extraction_worker (
@@ -241,13 +241,19 @@ export class ExtractionStore {
         AND EXISTS (SELECT 1 FROM extracted_memories WHERE session_id=NEW.session_id AND status='active') BEGIN
         UPDATE extraction_fact_set SET revision=lower(hex(randomblob(16))) WHERE id=1;
       END;
-      INSERT OR IGNORE INTO memory_schema VALUES('extraction',1);
+      INSERT OR IGNORE INTO memory_schema VALUES('extraction',2);
     `);
-            if (!this.db.prepare("SELECT 1 FROM pragma_table_info('extraction_sessions') WHERE name='complete_revision'").get()) {
-                this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN complete_revision TEXT");
-            }
-            if (!this.db.prepare("SELECT 1 FROM pragma_table_info('extraction_sessions') WHERE name='policy_fingerprint'").get()) {
-                this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN policy_fingerprint TEXT");
+            const cols = readTableColumns(this.db, "extraction_sessions");
+            if (!cols.has("complete_revision") || !cols.has("policy_fingerprint")) {
+                immediateTransaction(this.db, () => {
+                    const current = readTableColumns(this.db, "extraction_sessions");
+                    if (!current.has("complete_revision")) {
+                        this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN complete_revision TEXT");
+                    }
+                    if (!current.has("policy_fingerprint")) {
+                        this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN policy_fingerprint TEXT");
+                    }
+                });
             }
             if (!readTableColumns(this.db, "extraction_sessions").has("source_fences"))
                 immediateTransaction(this.db, () => {
@@ -260,6 +266,16 @@ export class ExtractionStore {
             WHERE EXISTS (SELECT 1 FROM extracted_memories WHERE session_id=extraction_sessions.session_id AND status='active');
           UPDATE extracted_memories SET status='withdrawn' WHERE status='active'`);
                 });
+            if (version === 1) {
+                immediateTransaction(this.db, () => {
+                    const current = this.db.prepare("SELECT version FROM memory_schema WHERE component='extraction'").get()?.version;
+                    if (current !== 1)
+                        return;
+                    // Projector v11 suppresses analysis-channel and raw pre-override drafts; clear legacy carry-over context only.
+                    this.db.exec("UPDATE extraction_sessions SET context='[]' WHERE context<>'[]'");
+                    this.db.prepare("UPDATE memory_schema SET version=2 WHERE component='extraction'").run();
+                });
+            }
             this.db.prepare("INSERT OR IGNORE INTO extraction_worker(id,live_since) VALUES(1,?)").run(Date.now());
         }
         catch (error) {
@@ -275,10 +291,12 @@ export class ExtractionStore {
       WHERE id=1 AND lease_until<? AND (?=0 OR next_run<=?)`).run(owner, now + DEFAULTS.extraction.leaseMs, now + intervalMs, now, Number(scheduled), now);
         return result.changes ? owner : undefined;
     }
-    renew(owner) {
+    renew(owner, options = {}) {
         const now = Date.now();
-        if (!this.db.prepare("UPDATE extraction_worker SET lease_until=? WHERE id=1 AND owner=? AND lease_until>=?")
-            .run(now + DEFAULTS.extraction.leaseMs, owner, now).changes)
+        const run = () => this.db.prepare("UPDATE extraction_worker SET lease_until=? WHERE id=1 AND owner=? AND lease_until>=?")
+            .run(now + DEFAULTS.extraction.leaseMs, owner, now).changes;
+        const changes = options.busyTimeoutMs === undefined ? run() : withBusyTimeout(this.db, options.busyTimeoutMs, run);
+        if (!changes)
             throw new ExtractionLeaseLostError();
     }
     release(owner) { this.db.prepare("UPDATE extraction_worker SET owner=NULL,lease_until=0 WHERE id=1 AND owner=?").run(owner); }

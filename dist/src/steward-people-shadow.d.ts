@@ -74,6 +74,8 @@ export type PeopleInteractionArtifact = {
     mode: PeopleLearningMode;
     manifestId: string;
     manifestRevision: string;
+    /** Per-assertion input revision (manifest window + target assertion + person roster/session exports). */
+    inputRevision?: string;
     personId: string;
     /** The dossier revision (latest change id) the prompt showed; the publish fence refuses any other. */
     dossierRevision: string | null;
@@ -114,6 +116,8 @@ export type PeopleShadowArtifact = {
     mode?: PeopleLearningMode;
     manifestId: string;
     manifestRevision: string;
+    /** Per-assertion input revision (manifest window + target assertion + person roster/session exports). */
+    inputRevision?: string;
     personId: string;
     assertionId: string;
     source: "model" | "host";
@@ -256,6 +260,8 @@ type PeopleShadowComparison = {
     scope: string;
     manifestId: string;
     manifestRevision: string;
+    /** Per-assertion input revision (manifest window + target assertion + person roster/session exports). */
+    inputRevision?: string;
     personId: string;
     assertionId: string;
     shadow?: Disposition;

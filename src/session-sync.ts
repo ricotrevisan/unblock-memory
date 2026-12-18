@@ -20,8 +20,8 @@ import { createWorkerTracker, resolveWorkerSpec, spawnQuietWorker, type WorkerTr
 import type { OodaTranscriptSourceDescriptor, TranscriptSourceDescriptor } from "./transcript-source.js";
 import { OodaTranscriptSource, oodaMessageEvent, visibleOodaEvent, type OodaBranch } from "./ooda-transcript-reader.js";
 
-/** v10: Loggie retry copies are deduplicated before retention, so v9 documents must reproject on upgrade. */
-export const PROJECTOR_VERSION = 10;
+/** v11: Assistant analysis-channel messages and raw pre-override drafts are suppressed, so v10 documents must reproject on upgrade. */
+export const PROJECTOR_VERSION = 11;
 // Source lives in src/, published code in dist/src/. Read our own pinned dependency
 // metadata, not QMD internals (which may also be substituted by runtime inspectors).
 const sourcePackage = new URL("../package.json", import.meta.url);

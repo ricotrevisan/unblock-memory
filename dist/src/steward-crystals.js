@@ -126,7 +126,7 @@ async function readWorkspaceEvidence(options, clusterId, availableSize, runId, l
             (detail.cluster && detail.cluster.availableSize !== availableSize))
             return undefined;
         const { members, page } = detail;
-        if (!members?.length || (page && (page.offset !== offset || page.total !== availableSize || page.returned !== members.length)))
+        if (!members || (!page && !members.length) || (page && (page.offset !== offset || page.total !== availableSize || page.returned !== members.length)))
             return undefined;
         for (const member of members) {
             const key = `${member.hash}:${member.seq}`;
@@ -148,9 +148,14 @@ async function readWorkspaceEvidence(options, clusterId, availableSize, runId, l
                 excerpt: { text: input.text, eventTime, sourceModifiedAt }, corpora: resolved.corpora,
                 paths: resolved.sources.map(source => source.sourcePath) });
         }
-        if (seen.size === availableSize && !page?.hasMore)
+        if (!page) {
+            if (seen.size === availableSize)
+                return authorized < minClusterSize ? "audience" : evidence;
+            return undefined;
+        }
+        if (!page.hasMore)
             return authorized < minClusterSize ? "audience" : evidence;
-        if (seen.size >= availableSize || !page?.hasMore || page.nextOffset !== seen.size)
+        if (page.nextOffset === undefined || page.nextOffset <= offset)
             return undefined;
         offset = page.nextOffset;
     }

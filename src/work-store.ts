@@ -55,7 +55,7 @@ function strikeLimit(maxStrikes = DEFAULTS.steward.work.maxStrikes): number | nu
   if (!Number.isSafeInteger(maxStrikes) || maxStrikes < 0) throw new RangeError("WorkStore maxStrikes must be a non-negative integer");
   return maxStrikes === 0 ? null : maxStrikes;
 }
-const HEARTBEAT_BUSY_TIMEOUT_MS = 100;
+export const HEARTBEAT_BUSY_TIMEOUT_MS = 100;
 /** `gateway_stop` must never stall on a held write lock: a busy release lets the lease expire instead. */
 const INTERRUPT_BUSY_TIMEOUT_MS = 200;
 

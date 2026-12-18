@@ -120,9 +120,10 @@ export function registerResponseAudit(api, config, workers) {
     const tick = () => {
         if (running || lifetime.signal.aborted)
             return;
+        const signal = lifetime.signal;
         running = (async () => {
             for (const id of listAgentIds(api.config)) {
-                if (lifetime.signal.aborted)
+                if (signal.aborted)
                     break;
                 try {
                     const params = options(api.config, id);
@@ -136,7 +137,7 @@ export function registerResponseAudit(api, config, workers) {
                     }
                     if (!due)
                         continue;
-                    const result = await auditResponses({ ...params, signal: lifetime.signal, workers: workers?.() });
+                    const result = await auditResponses({ ...params, signal, workers: workers?.() });
                     if (result.status === "unavailable")
                         api.logger.warn("unblock-memory response audit unavailable; inspect operator report");
                 }
@@ -150,6 +151,7 @@ export function registerResponseAudit(api, config, workers) {
         cancelStart();
         if (timer)
             clearInterval(timer);
+        lifetime.abort();
         lifetime = new AbortController();
         // Staggered against the other schedulers so a gateway boot doesn't stampede SQLite.
         cancelStart = afterStartupJitter("responseAudit", () => {

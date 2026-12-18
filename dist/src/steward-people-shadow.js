@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { DEFAULTS } from "./defaults.js";
 import { jsonHash } from "./json-hash.js";
+import { stripInjectedUserScaffolding } from "./response-text.js";
 import { record, nonBlank } from "./guards.js";
 import { blurbSentenceSpans, dossierAssertions, withPeopleArtifacts } from "./people-learning-inventory.js";
 import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore } from "./people-learning-store.js";
@@ -342,7 +343,8 @@ function mintPersonPacket(manifest, personId, options) {
                 : typeof message.timestamp === "string" ? message.timestamp : undefined;
             if (message.role === "user") {
                 inExchange = message.personId === person.personId && message.accountScope === accountId;
-                const text = nonBlank(message.text);
+                const rawText = nonBlank(message.text);
+                const text = rawText ? nonBlank(stripInjectedUserScaffolding(rawText, nonBlank(message.senderId))) : undefined;
                 if (inExchange && text && Number.isFinite(seq))
                     excerpt(sessionId, seq, "user", timestamp, text);
             }
@@ -401,12 +403,20 @@ async function responseSignals(dbPath, personId, sessionIds) {
     catch { /* Optional: never fail interaction learning on the audit. */ }
     return signals;
 }
-function buildPrompt(manifest, assertion, evidence) {
-    const person = manifest.roster.find(p => p.personId === assertion.personId);
-    const claim = assertion.claim;
-    const lines = [
+/** Shared per-person prefix sent as `cachedPrefix` so back-to-back assertions for one person hit KV prompt cache. */
+function buildEvidencePrefix(manifest, personId, evidence) {
+    const person = manifest.roster.find(p => p.personId === personId);
+    return [
         `Person: ${person?.name ?? "(unknown)"}`,
         `Review window: ${new Date(manifest.window.since).toISOString()} – ${new Date(manifest.window.until).toISOString()}`,
+        "",
+        evidence.length ? "Evidence excerpts:" : "Evidence excerpts: (none approved)",
+        ...evidence.map(e => `[${e.handle}] ${e.timestamp ?? "unknown time"} ${e.role}: ${e.text}`),
+    ].join("\n");
+}
+function buildAssertionPrompt(assertion) {
+    const claim = assertion.claim;
+    return [
         `Assertion category: ${assertion.category}`,
         `Assertion: ${assertion.statement}`,
         ...(claim ? [
@@ -416,11 +426,7 @@ function buildPrompt(manifest, assertion, evidence) {
             ...(claim.reviewedAt ? [`Last reviewed: ${claim.reviewedAt}`] : []),
             ...(claim.expiresAt ? [`Expires: ${claim.expiresAt}`] : []),
         ] : []),
-        "",
-        evidence.length ? "Evidence excerpts:" : "Evidence excerpts: (none approved)",
-        ...evidence.map(e => `[${e.handle}] ${e.timestamp ?? "unknown time"} ${e.role}: ${e.text}`),
-    ];
-    return lines.join("\n");
+    ].join("\n");
 }
 /* ───────────────────────────── Verification ───────────────────────────── */
 function verifyProposal(proposal, minted) {
@@ -798,6 +804,19 @@ function interactionInputRevision(manifest, person, exports) {
     return jsonHash(["people_interactions_input", manifest.id, manifest.window, person.personId, person.name, person.status,
         person.injectionEnabled, person.identities, [...person.sessionIds].sort().map(id => [id, exports.get(id) ?? null])]);
 }
+/**
+ * `people_shadow` input revision: exactly what one assertion pass reads (manifest id and window, the target assertion,
+ * the person's roster entry, and each inventoried session's export fingerprint). Unlike the global manifest revision it
+ * does not move when an unrelated assertion is appended by `#expandAssertions`, so already-evaluated `unresolved`
+ * assertions are not re-run over identical evidence. Publication still fences on the live manifest revision.
+ */
+function assertionInputRevision(manifest, person, assertion, exports) {
+    return jsonHash([
+        "people_shadow_input", manifest.id, manifest.window, assertion,
+        person ? [person.personId, person.name, person.status, person.injectionEnabled, person.identities,
+            [...person.sessionIds].sort().map(id => [id, exports.get(id) ?? null])] : null,
+    ]);
+}
 function sessionExports(manifest) {
     return new Map(manifest.sessions.map(session => [session.sessionId, session.revision]));
 }
@@ -854,19 +873,25 @@ function interactionReview(person, artifact, publication) {
 function checkpointManifest(input) {
     const { manifest, revision } = input;
     const base = { manifestId: manifest.id, manifestRevision: revision, assertionReviews: 0, peopleReviews: 0, changes: 0, errors: [] };
-    const owners = new Map(manifest.assertions.map(a => [a.id, a.personId]));
+    const assertionsById = new Map(manifest.assertions.map(a => [a.id, a]));
+    const roster = new Map(manifest.roster.map(person => [person.personId, person]));
+    const allExports = sessionExports(manifest);
     const rows = input.workStore.list(PEOPLE_SHADOW_KIND).flatMap(row => {
         const parsed = parseScope(row.scope);
         const artifact = row.status === "completed" ? parseArtifact(row.artifactJson) : undefined;
+        const assertion = artifact ? assertionsById.get(artifact.assertionId) : undefined;
         if (!parsed || parsed.manifestId !== manifest.id || !artifact?.publication || artifact.mode !== "publish" ||
-            artifact.manifestRevision !== revision || owners.get(artifact.assertionId) !== artifact.personId)
+            !assertion || assertion.personId !== artifact.personId)
+            return [];
+        // A completed review over identical evidence stays valid when only the manifest revision moved (e.g. an appended assertion).
+        if (artifact.manifestRevision !== revision &&
+            row.inputRevision !== assertionInputRevision(manifest, roster.get(artifact.personId), assertion, allExports))
             return [];
         return [{ artifact, publication: artifact.publication }];
     });
-    const roster = new Map(manifest.roster.map(person => [person.personId, person]));
     /** Claims Steward interaction learning applied for this manifest, per person (any revision). */
     const stewardApplied = new Map();
-    const exports = manifest.kind !== "nightly" ? undefined : sessionExports(manifest);
+    const exports = manifest.kind !== "nightly" ? undefined : allExports;
     const learnedRows = !exports ? [] : input.workStore.list(PEOPLE_INTERACTIONS_KIND).flatMap(row => {
         const artifact = row.status === "completed" ? parseInteractionArtifact(row.artifactJson) : undefined;
         if (!artifact?.publication || artifact.mode !== "publish" || artifact.manifestId !== manifest.id ||
@@ -1164,6 +1189,8 @@ function collectPassTasks(db, options, result, manifestIds, publishing, interact
             return !cronDisposition || cronDisposition === "unresolved";
         });
         result.manifests.push({ manifestId: run.manifest.id, manifestRevision: run.revision, assertions: assertions.length });
+        const rosterById = new Map(run.manifest.roster.map(p => [p.personId, p]));
+        const exports = sessionExports(run.manifest);
         const assertionOwners = new Set(assertions.map(a => a.personId));
         const activeOwners = new Set(run.manifest.roster.filter(p => assertionOwners.has(p.personId) &&
             p.status === "active" && p.injectionEnabled && personIsActive(db, p.personId)).map(p => p.personId));
@@ -1174,14 +1201,14 @@ function collectPassTasks(db, options, result, manifestIds, publishing, interact
                 skipPaused(result, scope);
                 continue;
             }
-            tasks.push({ scope, manifest: run.manifest, revision: run.revision, assertion });
+            tasks.push({ scope, manifest: run.manifest, revision: run.revision,
+                inputRevision: assertionInputRevision(run.manifest, rosterById.get(assertion.personId), assertion, exports), assertion });
         }
         if (!interactionLearning || run.manifest.kind !== "nightly")
             continue;
         // A people review this revision's receipt already resolved (cron or Steward) is never re-learned.
         const receipt = run.receipt && (run.receipt.manifestRevision ?? run.revision) === run.revision ? run.receipt : undefined;
         const resolved = new Set((receipt?.peopleReviews ?? []).filter(r => r.status !== "unresolved").map(r => r.personId));
-        const exports = sessionExports(run.manifest);
         for (const person of run.manifest.roster) {
             // Paused/inactive (roster snapshot OR live record) and session-less people spend no tokens.
             if (!person.sessionIds.length || resolved.has(person.personId) || person.status !== "active" || !person.injectionEnabled ||
@@ -1191,6 +1218,16 @@ function collectPassTasks(db, options, result, manifestIds, publishing, interact
                 inputRevision: interactionInputRevision(run.manifest, person, exports), personId: person.personId });
         }
     }
+    // Group assertions by (manifestId, personId) preserving first-seen order so all of a person's assertions run
+    // back-to-back while the provider prompt cache and ExportCache stay hot.
+    const personGroupOrder = new Map();
+    for (const t of tasks) {
+        const k = `${t.manifest.id}\0${t.assertion.personId}`;
+        if (!personGroupOrder.has(k))
+            personGroupOrder.set(k, personGroupOrder.size);
+    }
+    tasks.sort((a, b) => personGroupOrder.get(`${a.manifest.id}\0${a.assertion.personId}`)
+        - personGroupOrder.get(`${b.manifest.id}\0${b.assertion.personId}`));
     return { tasks, learnTasks, manifestsById };
 }
 /* Claim/stage fence mechanics shared by the assertion and interaction tasks. */
@@ -1289,7 +1326,7 @@ function interactionPublisher(ctx, staged, artifact) {
 async function runAssertionTask(ctx, task) {
     const { options, result, mode, now } = ctx;
     const { workStore } = options;
-    const existing = admit(ctx, PEOPLE_SHADOW_KIND, task.scope, task.revision);
+    const existing = admit(ctx, PEOPLE_SHADOW_KIND, task.scope, task.inputRevision);
     if (!existing)
         return "next";
     // Resume a staged proposal at publication without re-running the model, only for this exact manifest revision.
@@ -1301,7 +1338,7 @@ async function runAssertionTask(ctx, task) {
         skipPaused(result, task.scope);
         return "next";
     }
-    const claimed = claimItem(ctx, PEOPLE_SHADOW_KIND, task.scope, task.revision, ctx.recipe);
+    const claimed = claimItem(ctx, PEOPLE_SHADOW_KIND, task.scope, task.inputRevision, ctx.recipe);
     if (!claimed)
         return "next";
     const { claim, priorUsage } = claimed;
@@ -1339,7 +1376,7 @@ async function runAssertionTask(ctx, task) {
     const coordinates = evidence.map(({ text: _text, signal: _signal, ...rest }) => rest);
     const artifactBase = {
         schemaVersion: 1, mode, manifestId: task.manifest.id, manifestRevision: task.revision,
-        personId: task.assertion.personId, assertionId: task.assertion.id,
+        inputRevision: task.inputRevision, personId: task.assertion.personId, assertionId: task.assertion.id,
     };
     const publisher = (artifact) => (staged) => assertionPublisher(ctx, staged, artifact, task.assertion);
     if (!evidence.length) {
@@ -1349,9 +1386,13 @@ async function runAssertionTask(ctx, task) {
         stageAndCommit(ctx, task.scope, claim, priorUsage, artifact, "host", publisher(artifact), "host_unresolved", "failed", countPublished);
         return "next";
     }
+    const evidencePrefix = buildEvidencePrefix(task.manifest, task.assertion.personId, evidence);
     const called = await callModel(ctx, task.scope, claim, priorUsage, {
         purpose: "people_shadow", systemPrompt: SYSTEM_PROMPTS[mode],
-        userPrompt: buildPrompt(task.manifest, task.assertion, evidence), schema: PEOPLE_SHADOW_PROPOSAL_SCHEMA,
+        cachedPrefix: evidencePrefix,
+        userPrompt: buildAssertionPrompt(task.assertion),
+        promptCacheKey: jsonHash(["people_shadow_cache", task.manifest.id, task.assertion.personId, evidencePrefix]).slice(0, 48),
+        schema: PEOPLE_SHADOW_PROPOSAL_SCHEMA,
     });
     if (!called.ok)
         return called.stop ? "stop" : "next";
@@ -1521,8 +1562,19 @@ export async function runPeopleShadowPass(options) {
     // One write transaction (one WAL commit) for the whole batch instead of one per task.
     inTransaction(options.workStore.db, () => {
         for (const task of tasks) {
+            // Legacy rows stamped `input_revision = manifestRevision`; migrate settled/staged rows in place when still current
+            // so upgrading to per-assertion inputRevision never un-quarantines items or discards staged/completed work.
+            const prior = options.workStore.get(PEOPLE_SHADOW_KIND, task.scope);
+            if (prior && (prior.status === "completed" || prior.status === "quarantined" || prior.status === "staged") &&
+                prior.recipeHash === recipe && prior.inputRevision === task.revision) {
+                options.workStore.db.prepare(`UPDATE work_items
+          SET input_revision=?, artifact_json=CASE WHEN artifact_json IS NOT NULL AND json_valid(artifact_json) THEN json_set(artifact_json,'$.inputRevision',?) ELSE artifact_json END
+          WHERE kind=? AND scope=? AND status IN ('completed','quarantined','staged')`)
+                    .run(task.inputRevision, task.inputRevision, PEOPLE_SHADOW_KIND, task.scope);
+                continue;
+            }
             options.workStore.enqueue({ kind: PEOPLE_SHADOW_KIND, scope: task.scope, mode: "item",
-                inputRevision: task.revision, recipeHash: recipe });
+                inputRevision: task.inputRevision, recipeHash: recipe });
         }
         for (const task of learnTasks) {
             options.workStore.enqueue({ kind: PEOPLE_INTERACTIONS_KIND, scope: task.scope, mode: "item",
@@ -1601,9 +1653,33 @@ function readShadowRows(db) {
         lastError: typeof row.lastError === "string" ? row.lastError : null,
     }));
 }
-/** Groups shadow rows by (manifest, revision), tallying usage, quarantined and pending work, and publications. */
-function collectShadowGroups(report, rows, manifestId) {
+/** Groups shadow rows by (manifest, manifestRevision), tallying usage, quarantined and pending work, and publications. */
+function collectShadowGroups(db, report, rows, manifestId) {
     const groups = new Map();
+    const currentInfoCache = new Map();
+    const currentInfo = (id) => {
+        if (!currentInfoCache.has(id)) {
+            const row = tableExists(db, "people_learning_runs")
+                ? db.prepare("SELECT manifest FROM people_learning_runs WHERE id=?").get(id) : undefined;
+            const manifest = row ? parseManifest(row.manifest) : undefined;
+            if (!manifest) {
+                currentInfoCache.set(id, undefined);
+                return undefined;
+            }
+            const rosterById = new Map(manifest.roster.map(p => [p.personId, p]));
+            const exports = sessionExports(manifest);
+            const inputRevisions = new Map(manifest.assertions.map(a => [a.id, assertionInputRevision(manifest, rosterById.get(a.personId), a, exports)]));
+            currentInfoCache.set(id, { revision: manifestRevision(manifest), inputRevisions });
+        }
+        return currentInfoCache.get(id);
+    };
+    const validManifestCache = new Map();
+    const hasManifestRevision = (id, rev) => {
+        const k = `${id}\0${rev}`;
+        if (!validManifestCache.has(k))
+            validManifestCache.set(k, manifestAtRevision(db, id, rev) !== undefined);
+        return validManifestCache.get(k);
+    };
     for (const row of rows) {
         const parsed = parseScope(row.scope);
         if (!parsed || !row.inputRevision)
@@ -1616,22 +1692,29 @@ function collectShadowGroups(report, rows, manifestId) {
             }
             catch { }
         }
-        const key = JSON.stringify([parsed.manifestId, row.inputRevision]);
+        const artifact = row.status === "staged" || row.status === "completed" ? parseArtifact(row.artifactJson) : undefined;
+        const matchesRow = Boolean(artifact &&
+            (artifact.inputRevision !== undefined ? artifact.inputRevision === row.inputRevision : artifact.manifestRevision === row.inputRevision) &&
+            hasManifestRevision(parsed.manifestId, artifact.manifestRevision));
+        const current = currentInfo(parsed.manifestId);
+        const rev = matchesRow
+            ? (current && current.inputRevisions.get(parsed.assertionId) === row.inputRevision ? current.revision : artifact.manifestRevision)
+            : (current?.revision ?? row.inputRevision);
+        const key = JSON.stringify([parsed.manifestId, rev]);
         let group = groups.get(key);
         if (!group) {
-            group = { manifestId: parsed.manifestId, revision: row.inputRevision, shadow: new Map() };
+            group = { manifestId: parsed.manifestId, revision: rev, shadow: new Map() };
             groups.set(key, group);
         }
-        const comparison = { scope: row.scope, ...parsed, manifestRevision: row.inputRevision };
+        const comparison = { scope: row.scope, ...parsed, manifestRevision: rev };
         if (row.status === "quarantined") {
             report.quarantined += 1;
             report.quarantinedItems.push({ scope: row.scope, strikes: row.strikes, lastError: row.lastError });
             group.shadow.set(parsed.assertionId, comparison);
             continue;
         }
-        const artifact = row.status === "staged" || row.status === "completed" ? parseArtifact(row.artifactJson) : undefined;
-        // An artifact proposed against another manifest revision is never compared with this revision's receipt.
-        if (!artifact || artifact.manifestRevision !== row.inputRevision) {
+        // An artifact proposed against another revision (or tampered manifestRevision) is never compared with this revision's receipt.
+        if (!matchesRow || !artifact) {
             report.pending += 1;
             group.shadow.set(parsed.assertionId, comparison);
             continue;
@@ -1761,7 +1844,7 @@ export function buildPeopleShadowReport(dbPath, manifestId) {
     return withReader(dbPath, report, db => {
         if (!tableExists(db, "work_items"))
             return report;
-        const groups = collectShadowGroups(report, readShadowRows(db), manifestId);
+        const groups = collectShadowGroups(db, report, readShadowRows(db), manifestId);
         compareWithCron(db, report, groups);
         const interactionManifests = collectInteractionItems(db, report, manifestId);
         reportRuns(db, report, new Set([...[...groups.values()].map(group => group.manifestId), ...interactionManifests]));

@@ -151,6 +151,10 @@ test("credential overrides never inherit a decision key across origins or after 
   const c = resolveStewardConfig({ enabled: true });
   const decision = { enabled: true, endpoint: "https://codex.unblocklabs.ai/v1/decisions", apiKey: "decision-key", model: "d", timeoutMs: 1000 };
   assert.equal(await resolveStewardCredential(c, decision), "decision-key");
+  assert.equal(await resolveStewardCredential(c, { ...decision, enabled: false }), "decision-key",
+    "same-origin Steward still resolves the shared credential when decisionModel is disabled");
+  assert.equal(await resolveStewardCredential({ ...c, endpoint: "not a url" }, decision), undefined,
+    "malformed endpoint fails closed instead of throwing");
   assert.equal(await resolveStewardCredential({ ...c, endpoint: "https://other.test/v1/responses" }, decision), undefined);
   assert.equal(await resolveStewardCredential({ ...c, apiKey: "explicit" }, decision), "explicit");
   assert.equal(await resolveStewardCredential({ ...c, apiKeyFile: "/nonexistent/b2-test-secret" }, decision), undefined);

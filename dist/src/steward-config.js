@@ -1,4 +1,4 @@
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, sharesDecisionCredential } from "./decision-client.js";
 import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isHttpsOrLoopbackUrl, isRecord } from "./guards.js";
@@ -514,7 +514,8 @@ export async function resolveStewardCredential(config, decision, hostCredential)
         return resolveDecisionCredential(config);
     if (!config.enabled)
         return undefined;
-    if (new URL(config.endpoint).origin === new URL(decision.endpoint).origin)
-        return resolveDecisionCredential(decision, hostCredential);
+    if (sharesDecisionCredential(decision, { endpoint: config.endpoint })) {
+        return resolveDecisionCredential({ ...decision, enabled: true }, hostCredential);
+    }
     return hostCredential ? resolveDecisionCredential({ enabled: true, endpoint: config.endpoint }, hostCredential) : undefined;
 }

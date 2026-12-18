@@ -164,7 +164,7 @@ function scriptedRunner(decide: Decide, learn: Learn = NO_NEWS) {
   const learnPrompts: string[] = [];
   const runner: CompleteRunner = {
     async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {
-      const prompt = request.userPrompt;
+      const prompt = request.cachedPrefix ? `${request.cachedPrefix}\n${request.userPrompt}` : request.userPrompt;
       const handles = [...prompt.matchAll(/\[(ev_\d+)\]/gu)].map(match => match[1]!);
       if (request.schema === PEOPLE_INTERACTION_SCHEMA) {
         learnPrompts.push(prompt);
@@ -225,7 +225,8 @@ test("shadow pass: opaque handles, rejected hallucinations, work_items-only writ
     .map(a => `${f.manifest.id}:${f.mira.id}:${a!.id}`).sort());
   for (const item of items) {
     assert.equal(item.mode, "item");
-    assert.equal(item.inputRevision, f.revision);
+    assert.ok(item.inputRevision, "assertion row carries per-assertion inputRevision");
+    assert.notEqual(item.inputRevision, f.revision, "not keyed on global manifestRevision");
   }
 
   // Evidence packet: opaque handles only — no raw paths, other people, other accounts or outside-root files.
@@ -352,7 +353,8 @@ test("heartbeat keeps a slow model call's lease alive; a lost fence aborts the c
   // Slow call outlives the 60ms lease several times over; renewals keep a rival owner out.
   const slow: CompleteRunner = {
     async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {
-      const handle = /\[(ev_\d+)\]/u.exec(request.userPrompt)![1]!;
+      const combined = request.cachedPrefix ? `${request.cachedPrefix}\n${request.userPrompt}` : request.userPrompt;
+      const handle = /\[(ev_\d+)\]/u.exec(combined)![1]!;
       const scope = running().scope;
       for (let i = 0; i < 4; i += 1) {
         await new Promise(resolve => setTimeout(resolve, 50));
@@ -481,7 +483,7 @@ test("revision binding: claims, resumes and the report only use artifacts for th
   // A staged artifact proposed against another revision is not resumed: the model re-adjudicates this revision.
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
-  const scope = store.list(PEOPLE_SHADOW_KIND).find(item => item.inputRevision === f.revision && item.status === "completed")!.scope;
+  const scope = store.list(PEOPLE_SHADOW_KIND).find(item => item.status === "completed")!.scope;
   assert.equal(store.requeue(PEOPLE_SHADOW_KIND, scope), true);
   const ref = store.claim({ kind: PEOPLE_SHADOW_KIND, scope, owner: "crashed", leaseMs: 1, now: 0, ignoreDueAt: true })!;
   const foreign: PeopleShadowArtifact = { schemaVersion: 1, manifestId: f.manifest.id, manifestRevision: "some-other-revision",
@@ -852,7 +854,7 @@ test("configurable limits: 0 = unlimited for handles, excerpt chars and items; t
   const runner: CompleteRunner = {
     async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {
       timeouts.push(request.timeoutMs);
-      prompts.push(request.userPrompt);
+      prompts.push(request.cachedPrefix ? `${request.cachedPrefix}\n${request.userPrompt}` : request.userPrompt);
       return { ok: true, backend: "host_llm", usage: { requests: 1 },
         data: { disposition: "unresolved", reason: "n/a", citedHandles: [], confidence: "low" } as T };
     },
@@ -1417,4 +1419,64 @@ test("assertion review: a person paused mid-pass is rechecked live before each d
   const paused = result.items.filter(i => i.detail === "paused" && !i.scope.endsWith(":interactions"));
   assert.equal(paused.length, 4);
   for (const item of paused) assert.equal(store.get(PEOPLE_SHADOW_KIND, item.scope)!.strikes, 0, "released without a strike");
+});
+
+test("people_shadow caches shared person evidence prefix, skips unchanged unresolved assertions on manifest expand, and migrates legacy completed rows", async t => {
+  const f = await fixture();
+  t.after(f.cleanup);
+  const store = new WorkStore(f.dbPath);
+  t.after(() => store.close());
+  const seenRequests: { cachedPrefix?: string; userPrompt: string; promptCacheKey?: string }[] = [];
+  let first = true;
+  const runner: CompleteRunner = {
+    async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {
+      if (request.schema === PEOPLE_INTERACTION_SCHEMA) {
+        return { ok: true, backend: "responses_api", usage: { requests: 1 },
+          data: { status: "no_new_claims", proposals: [], summary: "none" } as T };
+      }
+      seenRequests.push({ cachedPrefix: request.cachedPrefix, userPrompt: request.userPrompt, promptCacheKey: request.promptCacheKey });
+      const handles = [...(request.cachedPrefix ?? "").matchAll(/\[(ev_\d+)\]/gu)].map(m => m[1]!);
+      if (first) {
+        first = false;
+        // Correct one assertion so checkpointManifest/#expandAssertions appends a new assertion and bumps manifestRevision.
+        return { ok: true, backend: "responses_api", usage: { requests: 1 },
+          data: { disposition: "corrected", proposedClaim: "Prefers live syncs over async updates.",
+            reason: "Updated from transcript", citedHandles: [handles[0]!], confidence: "high" } as T };
+      }
+      return { ok: true, backend: "responses_api", usage: { requests: 1 },
+        data: { disposition: "unresolved", reason: "Insufficient evidence", citedHandles: [], confidence: "low" } as T };
+    },
+  };
+  await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner, owner: "o",
+    includeInteractionLearning: false });
+  assert.equal(seenRequests.length, 5);
+  // All 5 assertions for Mira share an identical cachedPrefix + promptCacheKey, with only the Assertion changing in userPrompt.
+  const prefixes = new Set(seenRequests.map(r => r.cachedPrefix));
+  const keys = new Set(seenRequests.map(r => r.promptCacheKey));
+  assert.equal(prefixes.size, 1, "shared evidence packet lives in cachedPrefix");
+  assert.equal(keys.size, 1, "all assertions for one person share one promptCacheKey");
+  assert.ok(seenRequests[0]!.cachedPrefix?.includes("Evidence excerpts:"));
+  assert.ok(!seenRequests[0]!.userPrompt.includes("Evidence excerpts:"), "changing assertion alone goes in userPrompt");
+
+  // checkpointManifest expanded the manifest with the newly corrected claim (bumping manifestRevision).
+  const expanded = f.ledger.get(f.manifest.id)!;
+  assert.notEqual(expanded.manifestRevision, f.revision, "manifestRevision moved when corrected claim was appended");
+
+  // Next pass MUST evaluate ONLY the 1 newly added assertion — never re-run the 4 unchanged unresolved assertions.
+  seenRequests.length = 0;
+  await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner, owner: "o",
+    includeInteractionLearning: false });
+  assert.equal(seenRequests.length, 1, "only the 1 newly appended assertion runs; 4 unresolved assertions stay completed");
+
+  // Legacy upgrade path: a completed row still stamped with `input_revision = manifestRevision` migrates in-place with 0 model calls.
+  const migratedScope = store.list(PEOPLE_SHADOW_KIND).find(item => item.status === "completed")!.scope;
+  store.db.prepare("UPDATE work_items SET input_revision=?, artifact_json=json_remove(artifact_json,'$.inputRevision') WHERE kind=? AND scope=?")
+    .run(expanded.manifestRevision, PEOPLE_SHADOW_KIND, migratedScope);
+  seenRequests.length = 0;
+  await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner, owner: "o",
+    includeInteractionLearning: false });
+  assert.equal(seenRequests.length, 0, "legacy completed row migrates in-place without re-invoking the model");
+  const migratedRow = store.get(PEOPLE_SHADOW_KIND, migratedScope)!;
+  assert.equal(migratedRow.status, "completed");
+  assert.notEqual(migratedRow.inputRevision, expanded.manifestRevision);
 });

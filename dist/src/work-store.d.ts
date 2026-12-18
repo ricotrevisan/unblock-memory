@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { isSqliteBusy } from "./sqlite-busy.js";
 export { isSqliteBusy };
+export declare const HEARTBEAT_BUSY_TIMEOUT_MS = 100;
 export type WorkMode = "run" | "item";
 export type WorkStatus = "pending" | "running" | "staged" | "completed" | "quarantined";
 export type WorkClaim = {

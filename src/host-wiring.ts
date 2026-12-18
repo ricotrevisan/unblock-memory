@@ -146,3 +146,25 @@ export async function canonicalSkillCatalog<P>(runtime: SkillCatalogRuntime<P>, 
   }
   return [...canonical.values()];
 }
+
+/** Expand the repo-wide `0 = unlimited` convention for session expansion tokens before handing corpora to the runtime. */
+export function normalizeRuntimeCorpora(corpora: UnblockMemoryConfig["corpora"]): UnblockMemoryConfig["corpora"] {
+  return corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
+    ? { ...corpus, maxExpandedTokens: Infinity } : corpus);
+}
+
+/** Expand `0 = inherit host deadline` and `0 = unlimited hints` consistently across OpenClaw and OODA hosts. */
+export function normalizeWhispererBudgets(config: UnblockMemoryConfig, whispererDeadlineMs: number) {
+  const whisperer = config.memoryWhisperer;
+  return {
+    memory: {
+      ...whisperer,
+      maxHints: whisperer.maxHints || Infinity,
+      timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
+      minJudgeBudgetMs: whisperer.timeoutMs === 0 ? 0 : whisperer.minJudgeBudgetMs,
+    },
+    safetyConfig: config.safetyWhisperer.timeoutMs === 0
+      ? { ...config, safetyWhisperer: { ...config.safetyWhisperer, timeoutMs: whispererDeadlineMs } }
+      : config,
+  };
+}

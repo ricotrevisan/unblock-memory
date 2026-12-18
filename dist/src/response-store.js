@@ -1,6 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import { randomUUID } from "node:crypto";
-import { immediateTransaction, openMemoryDatabase } from "./memory-database.js";
+import { immediateTransaction, openMemoryDatabase, withBusyTimeout } from "./memory-database.js";
 import { validateCachedStage } from "./response-judge.js";
 import { responseOutcome, RESPONSE_REPORT_VERSION } from "./response-outcome.js";
 import { ResponsePeople } from "./response-identity.js";
@@ -98,9 +98,11 @@ export class ResponseAuditStore {
         this.#leaseClockOffset = now - Date.now();
         return token;
     }
-    renew(token, now = Date.now()) {
-        if (!this.#db.prepare("UPDATE response_lease SET expires=? WHERE token=? AND expires>=?")
-            .run(now + DEFAULTS.responseAudit.leaseMs, token, now).changes)
+    renew(token, now = Date.now(), options = {}) {
+        const run = () => this.#db.prepare("UPDATE response_lease SET expires=? WHERE token=? AND expires>=?")
+            .run(now + DEFAULTS.responseAudit.leaseMs, token, now).changes;
+        const changes = options.busyTimeoutMs === undefined ? run() : withBusyTimeout(this.#db, options.busyTimeoutMs, run);
+        if (!changes)
             throw new Error("Response audit lease lost");
         if (this.#lease === token)
             this.#leaseClockOffset = now - Date.now();
