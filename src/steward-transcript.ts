@@ -9,6 +9,7 @@ import { redactSecrets } from "./expectations-store.js";
 import { detachString, record } from "./guards.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { readTableColumns } from "./memory-database.js";
+import { stripInjectedUserScaffolding } from "./response-text.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
 export { isSqliteBusy };
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
@@ -390,11 +391,12 @@ export function visibleTranscriptMessage(parsed: unknown, injectedContext: RegEx
   if (message.role === "assistant" && message.channel === "analysis") return undefined;
   const content = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
     ? message.openclawDisplayContent : message.content;
-  const text = (typeof content === "string" ? content : Array.isArray(content)
+  const raw = (typeof content === "string" ? content : Array.isArray(content)
     ? content.flatMap(value => {
       const block = record(value);
       return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
     }).join("\n") : "").trim();
+  const text = message.role === "user" ? stripInjectedUserScaffolding(raw) : raw;
   if (!text || injectedContext.test(text)) return undefined;
   const input = classifySyntheticInput({ text, role: message.role,
     inputProvenance: message.inputProvenance ?? message.provenance ?? event?.inputProvenance,

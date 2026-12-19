@@ -895,3 +895,38 @@ test("timeoutMs 0 is bounded by the host abort signal, else by the host's prompt
     assert.equal(await pending, undefined, "the host abort signal ends the run");
   } finally { signalled.stop(); }
 });
+
+test("skips pure synthetic control prompts and deduplicates the trailing current user request in history", async t => {
+  const seenStates: Array<{ currentRequest: string; history: Array<{ role: string; content: string }> }> = [];
+  t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof globalThis.fetch>) => {
+    const state = decisionState(init) as { currentRequest: string; history: Array<{ role: string; content: string }> };
+    seenStates.push(state);
+    return scores(decisionState(init));
+  });
+  const h = harness(catalogRuntime([hit("deploy")]), active, {}, enabled, { cron: [], subagent: ["skill"], heartbeat: [] });
+  try {
+    assert.equal(await h.prompt(prompt("HEARTBEAT_OK"), ctx("hb-1")), undefined);
+    assert.equal(await h.prompt(prompt("NO_REPLY"), ctx("nr-1")), undefined);
+    assert.equal(seenStates.length, 0, "synthetic control turns do not call /v1/decisions");
+
+    await h.prompt({
+      prompt: "Deploy the service",
+      messages: [
+        { role: "user", content: "Earlier question" },
+        { role: "assistant", content: "Earlier reply" },
+        { role: "user", content: "Deploy the service" },
+      ],
+    }, ctx("dedup-1"));
+    assert.equal(seenStates.length, 1);
+    assert.equal(seenStates[0]!.currentRequest, "Deploy the service");
+    assert.deepEqual(seenStates[0]!.history.map(m => m.content), ["Earlier reply"],
+      "duplicate trailing user prompt from host messages is not sent twice");
+
+    // Opted-in subagent runtime envelopes must NOT be silently dropped by the synthetic filter.
+    await h.prompt(
+      prompt("[Subagent Context] You are running as a subagent (depth 1/2).\nDeploy the service"),
+      { ...ctx("sub-1", "sub-session"), sessionKey: "agent:main:subagent:sub-1" },
+    );
+    assert.equal(seenStates.length, 2, "opted-in subagent envelope still routes skills");
+  } finally { h.stop(); }
+});

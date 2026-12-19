@@ -670,6 +670,7 @@ async function executeDeepThoughtJob(admitted, job) {
             : (maxHops ?? configMaxTurns);
         const run = await deps.runner.run({
             purpose: "deep_thought",
+            promptCacheKey: job.id,
             systemPrompt: CURATOR_SYSTEM_PROMPT,
             userPrompt: input,
             tools,

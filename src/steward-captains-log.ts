@@ -15,7 +15,8 @@ import { conversationAudienceKey, directAudienceKey, redactSecrets, type Expecta
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { waitForPublicationLock } from "./skill-proposals-store.js";
-import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseScheduledAttempt,
+  scheduledRetryDueAt } from "./steward-pass.js";
 import { isProviderWideFailure, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import {
   budgetSequencePrefix, captureWindowStart, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA,
@@ -673,13 +674,13 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       return recoverWatermark(workspaceDir, claim?.artifactJson ?? (typeof preview === "string" ? preview : null));
     };
     const usageJson = () => usage ? JSON.stringify(usage) : undefined;
-    const finish = (captured?: CaptainsLogWatermark, publish?: (db: DatabaseSync) => void, dueAt = targetDueAt) => {
+    const finish = (captured?: CaptainsLogWatermark, publish?: (db: DatabaseSync) => void, dueAt = targetDueAt, strikes = 0) => {
       signal.throwIfAborted();
       if (!claim || !workStore) return;
       const held = claim;
-      workStore.commitWithDomain(held, { nextDueAt: dueAt, keepArtifact: true, usageJson: usageJson(), now: now() }, db => {
+      workStore.commitWithDomain(held, { nextDueAt: dueAt, keepArtifact: true, strikes, usageJson: usageJson(), now: now() }, db => {
         publish?.(db);
-        if (captured) workStore.stageArtifact(held, { stage: "watermark", artifactJson: JSON.stringify(captured), now: now() });
+        if (captured) workStore.stageArtifact(held, { stage: "watermark", artifactJson: JSON.stringify(captured), preserveStrikes: true, now: now() });
       });
       claim = undefined;
       fence?.stopHeartbeat();
@@ -805,10 +806,13 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       return result({ status: "no_append" });
     }
     const partialPass = Boolean(distillationError) || yielded;
+    const strikeablePartial = Boolean(distillationError) && isStrikeableScheduledFailure(distillationError!);
+    const nextStrikes = strikeablePartial ? priorStrikes + 1 : 0;
     const capture = captureOf(watermark, partialPass ? { excerpts: completed, resumeAtMs: windowStart } : read, startedAt);
-    const dueAt = partialPass ? retryDueAt() : targetDueAt;
+    const dueAt = strikeablePartial ? scheduledRetryDueAt(now(), baseRetryMs, priorStrikes)
+      : partialPass ? retryDueAt() : targetDueAt;
     if (!entries.length) {
-      finish(applyCapture(watermark, capture), undefined, dueAt);
+      finish(applyCapture(watermark, capture), undefined, dueAt, nextStrikes);
       return result({ status: "no_append", ...(skipReason ? { skipReason: oneLine(skipReason) } : {}) });
     }
     entries.sort((a, b) => Number(b.blocked) - Number(a.blocked) || salienceRank(b) - salienceRank(a));
@@ -819,7 +823,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       const digest = hash(JSON.stringify([agentId, stamp.day, startedAt, entries.map(e => [e.audienceKey ?? "", e.topic, e.summary])]));
       const receipt: PendingAppend = { day: stamp.day, hash: digest, sectionChars: 1, priorMatches: 0, ...capture, entries };
       let published: CapturedEntry[] = [];
-      finish(applyCapture(watermark, receipt, digest), db => { published = persistEntries(db, agentId, receipt); }, dueAt);
+      finish(applyCapture(watermark, receipt, digest), db => { published = persistEntries(db, agentId, receipt); }, dueAt, nextStrikes);
       return result({ status: "appended", filePath, markdown: "", sectionHash: digest, capturedAtMs: startedAt,
         entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });
     }
@@ -842,7 +846,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       workStore.stageArtifact(held, { stage: "pending_append", artifactJson: JSON.stringify({ ...watermark, pendingAppend: receipt }), now: now() });
       // Successors cannot recover or replace the staged receipt while this writer finishes the file.
       appendDaily(workspaceDir, filePath, markdown, receipt, () => workStore.withFence(held, () => signal.throwIfAborted()));
-      finish(applyCapture(watermark, receipt, receipt.hash), db => { published = persistEntries(db, agentId, receipt); }, dueAt);
+      finish(applyCapture(watermark, receipt, receipt.hash), db => { published = persistEntries(db, agentId, receipt); }, dueAt, nextStrikes);
     } finally { releaseAppend(); }
     return result({ status: "appended", filePath, markdown, sectionHash: digest, capturedAtMs: startedAt,
       // Grade payloads stay in the private ledger; the CLI result carries only the scalar scores.

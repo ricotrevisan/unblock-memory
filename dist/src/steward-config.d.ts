@@ -232,6 +232,8 @@ type StewardOvernightConfig = {
     dailyLogCorpora: string[];
     /** Distinct citation sources listed per daily-log note (`0` = unlimited). */
     dailyLogMaxSources: number;
+    /** Minimum minutes before re-investigating an observation when corpus generations advance (`0` = unlimited). */
+    minReinvestigateMinutes: number;
     /** Per model call and per investigation timeout in ms (`0` = unlimited). */
     timeoutMs: number;
 };

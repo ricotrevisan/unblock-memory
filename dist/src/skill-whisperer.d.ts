@@ -3,6 +3,7 @@ import { type UnblockMemoryConfig } from "./config.js";
 import { type SkillCatalogEntry, type SkillSearchCandidate } from "./manager.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import type { RecallLedgerWriter } from "./recall-ledger.js";
+import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type WhispererPrompt } from "./whisperer-prompt.js";
 export declare const SKILL_WHISPERER_TIMEOUT_MS: number;
 type RuntimeParams = {
@@ -23,5 +24,5 @@ export declare function registerSkillWhisperer(api: Pick<OpenClawPluginApi, "con
     writer: RecallLedgerWriter;
     dbPathForAgent: (agentId: string) => string;
     recipeHash?: string;
-}): WhispererPrompt | undefined;
+}, syntheticInput?: SyntheticInputFilterConfig): WhispererPrompt | undefined;
 export {};

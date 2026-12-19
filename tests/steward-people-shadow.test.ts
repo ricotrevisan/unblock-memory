@@ -431,6 +431,22 @@ test("runner failures: invalid output strikes toward quarantine, missing credent
   assert.equal(calls, 5);
   assert.equal(slow.failed, 5);
   assert.ok(store.list(PEOPLE_SHADOW_KIND).every(item => item.status === "quarantined" && item.strikes === 1));
+
+  // Ambiguous provider_error strikes toward quarantine AND trips maxConsecutiveFailures; provider-wide provider_error stops immediately without strikes.
+  for (const item of store.list(PEOPLE_SHADOW_KIND)) assert.equal(store.requeue(item.kind, item.scope), true);
+  calls = 0;
+  const overloaded: CompleteRunner = { complete: async () => { calls++; return { ok: false, code: "provider_error", error: "server_is_overloaded", retryable: false, usage: { requests: 1 } }; } };
+  const stopOverload = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner: overloaded, owner: "o", maxStrikes: 1 });
+  assert.equal(calls, 1, "provider-wide provider_error stops immediately");
+  assert.equal(stopOverload.failed, 1);
+  assert.ok(store.list(PEOPLE_SHADOW_KIND).every(item => item.strikes === 0), "provider-wide provider_error adds no strike");
+
+  calls = 0;
+  const bad400: CompleteRunner = { complete: async () => { calls++; return { ok: false, code: "provider_error", error: "http=400, code=bad_request", retryable: false, usage: { requests: 1 } }; } };
+  const stopBreaker = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner: bad400, owner: "o", maxStrikes: 1, maxConsecutiveFailures: 2 });
+  assert.equal(calls, 2, "ambiguous provider_error trips maxConsecutiveFailures instead of quarantining the whole queue");
+  assert.equal(stopBreaker.failed, 2);
+  assert.equal(store.list(PEOPLE_SHADOW_KIND).filter(item => item.status === "quarantined").length, 2);
 });
 
 test("usage accumulates on the row across failed and successful attempts", async t => {

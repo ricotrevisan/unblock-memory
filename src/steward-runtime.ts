@@ -214,7 +214,7 @@ function crystalsAnalysis(manager: StewardMemoryManager, analysisExecutable: boo
 const crystalWorthiness = { worthy: noul({ question: CRYSTAL_WORTHINESS_QUESTION }) };
 /** One Crystals pass, shared by the background tick and `memory-steward crystals --run`. */
 function crystalsPassOptions(
-  config: StewardConfig["crystals"],
+  stewardConfig: Pick<StewardConfig, "crystals" | "maxPassMinutes" | "provider">,
   base: Pick<CrystalsPassOptions, "agentId" | "workStore" | "owner" | "signal" | "ignoreDueAt">,
   runner: Pick<StewardRunner, "complete"> | undefined,
   manager: StewardMemoryManager,
@@ -222,12 +222,15 @@ function crystalsPassOptions(
   pluginConfig?: UnblockMemoryConfig,
   hostCredential?: HostDecisionCredential,
 ): CrystalsPassOptions {
+  const config = stewardConfig.crystals;
   const decision = pluginConfig?.decisionModel;
   let credential: ReturnType<typeof resolveDecisionCredential> | undefined;
   const { enabled: _enabled, ltmPromoteMinHelped: _unsupported, ...tuning } = config;
   return {
     ...base,
     ...tuning,
+    maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
+    maxPassMinutes: stewardConfig.maxPassMinutes,
     analysis: crystalsAnalysis(manager, analysisExecutable),
     corpusForCollection: collection => manager.corpusForCollection(collection),
     // Without a runner nothing can be synthesized, so never pay for a recluster; decay and promotion still run.
@@ -239,7 +242,7 @@ function crystalsPassOptions(
         const apiKey = await (credential ??= resolveDecisionCredential(decision, hostCredential).catch(() => undefined));
         if (!apiKey || signal.aborted) return undefined;
         const result = await decideWithModel({ apiKey, endpoint: decision.endpoint, model: decision.model,
-          timeoutMs: decision.timeoutMs || undefined, signal }, { members: previews }, crystalWorthiness);
+          timeoutMs: decision.timeoutMs || undefined, signal }, { members: previews }, crystalWorthiness, { validateModel: false });
         return result.answers.worthy.noul;
       },
     } : {}),
@@ -273,6 +276,7 @@ function overnightInvestigate(deps: DeepThoughtDeps, cfg: OpenClawConfig, agentI
       ...(outcome.unverifiedCitationsDropped !== undefined ? { unverifiedCitationsDropped: outcome.unverifiedCitationsDropped } : {}),
       ...(outcome.collectionGenerations ? { collectionGenerations: outcome.collectionGenerations } : {}),
       ...(outcome.derivedObservationId ? { derivedObservationId: outcome.derivedObservationId } : {}),
+      ...(outcome.usage ? { usage: outcome.usage } : {}),
     };
   };
 }
@@ -303,12 +307,13 @@ function crystalsNotDue(store: WorkStore, agentId: string): CrystalsPassResult {
 
 /** One Overnight Thinking pass, shared by the background tick and `memory-steward overnight --run`. */
 function overnightPassOptions(
-  config: StewardConfig["overnight"],
+  stewardConfig: Pick<StewardConfig, "overnight" | "maxPassMinutes" | "provider">,
   base: Pick<OvernightThinkingPassOptions, "agentId" | "workStore" | "owner" | "timezone" | "signal" | "ignoreDueAt" | "ignoreQuietHours" | "syntheticInput">,
   runner: Pick<StewardRunner, "complete">,
   memory: { manager: StewardMemoryManager; deepThought?: DeepThoughtDeps; cfg: OpenClawConfig } | undefined,
   workspaceDir: () => string,
 ): OvernightThinkingPassOptions {
+  const config = stewardConfig.overnight;
   const { manager, deepThought, cfg } = memory ?? {};
   // Quiet hours are present only when both are configured (the resolver omits them otherwise).
   const { enabled: _enabled, writeDailyLogNotes, ...tuning } = config;
@@ -316,6 +321,8 @@ function overnightPassOptions(
     ...base,
     runner,
     ...tuning,
+    maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
+    maxPassMinutes: stewardConfig.maxPassMinutes,
     // Shifts anchor through the default writer: Memory Crystals' shared `recordCoreMemory` on its `core_memories` table.
     ...(manager ? { getCollectionGenerations: (corpora: readonly string[]) => manager.getCollectionGenerations(corpora) } : {}),
     ...(manager?.currentCollectionGenerations ? { getPublicationGenerations: manager.currentCollectionGenerations.bind(manager) } : {}),
@@ -355,15 +362,17 @@ async function skillReplayDecision(pluginConfig: UnblockMemoryConfig | undefined
 
 /** One Skills pass, shared by the background tick and `memory-steward skills --run`. */
 function skillsPassOptions(
-  config: StewardConfig["skills"],
+  stewardConfig: Pick<StewardConfig, "skills" | "maxPassMinutes" | "provider">,
   base: Pick<StewardSkillsPassOptions, "agentId" | "workStore" | "owner" | "signal" | "ignoreDueAt">,
   runner: Pick<StewardRunner, "complete">,
   catalog: readonly SkillCatalogEntry[],
   decision: SkillReplayDecision | undefined,
   allowedSkillSources: readonly SkillSource[] | undefined,
 ): StewardSkillsPassOptions {
+  const config = stewardConfig.skills;
   const { enabled: _enabled, autoApplyEnabled: _aae, autoApplyKinds: _aak, autoApplyMaxPerRun: _aam, ...tuning } = config;
-  return { ...base, ...tuning, runner, catalog, ...(decision ? { decision } : {}), ...(allowedSkillSources ? { allowedSkillSources } : {}) };
+  return { ...base, ...tuning, maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
+    maxPassMinutes: stewardConfig.maxPassMinutes, runner, catalog, ...(decision ? { decision } : {}), ...(allowedSkillSources ? { allowedSkillSources } : {}) };
 }
 
 /**
@@ -511,6 +520,8 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
           maxInteractionHandles: options.config.peopleShadow.maxInteractionHandles,
           includeResponseAudit: options.config.peopleShadow.includeResponseAudit, maxItems: options.config.peopleShadow.maxItemsPerRun,
           timeoutMs: options.config.peopleShadow.timeoutMs, maxStrikes: options.config.work.maxStrikes,
+          maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
+          maxPassMinutes: options.config.maxPassMinutes,
         }));
       }
       case CAPTAINS_LOG_KIND:
@@ -524,7 +535,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         if (!manual && !workDue(store, CRYSTALS_KIND, agentId)) return save(lastCrystalsResults, crystalsNotDue(store, agentId));
         const { manager, error } = await memory.getMemorySearchManager({ cfg: api.config, agentId });
         if (!manager) throw new Error(error ?? "memory manager unavailable");
-        return save(lastCrystalsResults, await runCrystalsPass(crystalsPassOptions(crystals, common,
+        return save(lastCrystalsResults, await runCrystalsPass(crystalsPassOptions(options.config, common,
           runner, manager, memory.analysisExecutable === true, options.pluginConfig, options.hostCredential)));
       }
       case OVERNIGHT_KIND: {
@@ -538,7 +549,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
           catch { manager = null; } // Post-mortems still run without the index.
         }
         const deepThought = manager ? memory?.deepThought?.(agentId, api.config) : undefined;
-        return save(lastOvernightResults, await runOvernightThinkingPass(overnightPassOptions(overnight,
+        return save(lastOvernightResults, await runOvernightThinkingPass(overnightPassOptions(options.config,
           { ...common, timezone, syntheticInput, ignoreQuietHours: manual }, runner,
           manager ? { manager, cfg: api.config, ...(deepThought ? { deepThought } : {}) } : undefined,
           () => workspaceDirForAgent(api.config, agentId))));
@@ -550,7 +561,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         const catalog = await memory.skillCatalog({ cfg: api.config, agentId });
         const decision = await skillReplayDecision(options.pluginConfig, options.hostCredential);
         const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
-        const passResult = await runStewardSkillsPass(skillsPassOptions(skills, common, runner, catalog, decision, sources));
+        const passResult = await runStewardSkillsPass(skillsPassOptions(options.config, common, runner, catalog, decision, sources));
         if (skills.autoApplyEnabled && passResult.status === "ok" && sources?.length && !signal.aborted) {
           const applied = await autoApplySkillProposals({
             db: store.db,
@@ -614,6 +625,8 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
           timeoutMs: maintenance.timeoutMs,
           autoAuditQuality: maintenance.autoAuditQuality,
           auditMaxPagesPerRun: maintenance.auditMaxPagesPerRun,
+          maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
+          maxPassMinutes: options.config.maxPassMinutes,
         }));
       }
     }
@@ -739,6 +752,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
             if (!signal.aborted) api.logger.warn(`unblock-memory steward ${pass.name} (${agentId}): ${String(error)}`);
           } finally {
             if (store) { openStores.delete(store); try { store.close(); } catch {} }
+            if (!pass.durable) next = Math.max(next, Date.now() + Math.min(interval, 60_000));
             if (!signal.aborted) dueTimes.set(key, next);
           }
         } });
@@ -1050,7 +1064,7 @@ export function registerStewardCli(
             try { runner = options.createRunner(); }
             catch (error) { console.warn(`unblock-memory steward runner unavailable; running decay/promotion only: ${String(error)}`); }
             await withStoreAsync(dbPath, async store => {
-              const result = await runCrystalsPass(crystalsPassOptions(options.config.crystals, {
+              const result = await runCrystalsPass(crystalsPassOptions(options.config, {
                 agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
               }, runner, manager, memory?.analysisExecutable === true, options.pluginConfig, options.hostCredential));
               console.log(JSON.stringify(result, null, 2));
@@ -1083,7 +1097,7 @@ export function registerStewardCli(
           await withCliManager(opts.agent, needsIndex, async (manager, memory) => {
             const deepThought = manager ? memory?.deepThought?.(opts.agent, cfg) : undefined;
             await withStoreAsync(dbPath, async store => {
-              const result = await runOvernightThinkingPass(overnightPassOptions(overnight, {
+              const result = await runOvernightThinkingPass(overnightPassOptions(options.config, {
                 agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`,
                 syntheticInput: options.pluginConfig?.syntheticInput,
                 timezone: resolveTimezone(cfg.agents?.defaults?.userTimezone?.trim()), ignoreDueAt: true, ignoreQuietHours: true,
@@ -1139,7 +1153,7 @@ export function registerStewardCli(
           try { catalog = await memory.skillCatalog({ cfg, agentId: opts.agent }); }
           finally { try { await memory.release?.(opts.agent); } catch {} }
           await withStoreAsync(dbPath, async store => {
-            const result = await runStewardSkillsPass(skillsPassOptions(options.config.skills, {
+            const result = await runStewardSkillsPass(skillsPassOptions(options.config, {
               agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
             }, runner, catalog, await skillReplayDecision(options.pluginConfig, options.hostCredential), sources));
             if (options.config.skills.autoApplyEnabled && result.status === "ok" && sources?.length) {
@@ -1293,6 +1307,8 @@ export function registerStewardCli(
               timeoutMs: options.config.maintenance.timeoutMs,
               autoAuditQuality: options.config.maintenance.autoAuditQuality,
               auditMaxPagesPerRun: options.config.maintenance.auditMaxPagesPerRun,
+              maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
+              maxPassMinutes: options.config.maxPassMinutes,
             });
             console.log(JSON.stringify(result, null, 2));
             if (result.status === "failed") process.exitCode = 1;

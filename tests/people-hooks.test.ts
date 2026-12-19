@@ -418,6 +418,42 @@ test("People receipt respects a smaller replay budget and zero stays unlimited",
   assert.match((await build(0))?.appendContext ?? "", /owns the final customer approval/u);
 });
 
+test("whispererMaxInjectedChars admits whole sections in safety-preserving priority order before finalize()", async () => {
+  let skillFinalized = false;
+  let skillDropped = false;
+  let safetyFinalized = false;
+  const observed: Record<string, unknown>[] = [];
+  const build = createWhispererPrompt(
+    { warn() {} },
+    {
+      memory: async () => ({ appendContext: "<memory>mem-12345</memory>" }),
+      skill: async () => ({
+        appendContext: "<skills>huge-skill-block-that-exceeds-budget</skills>",
+        telemetry: { whispererState: "injected", injectedPaths: ["/a"] },
+        finalize: () => { skillFinalized = true; return { appendContext: "<skills>huge-skill-block-that-exceeds-budget</skills>" }; },
+        onDrop: () => { skillDropped = true; },
+      }),
+      safety: async () => ({
+        appendContext: "<safety>always-keep-safety-even-if-over-cap</safety>",
+        finalize: () => { safetyFinalized = true; return { appendContext: "<safety>always-keep-safety-even-if-over-cap</safety>" }; },
+      }),
+    },
+    resolveConfig({}).whispererTriggers,
+    (_e, _c, _s, delivered) => { observed.push(delivered); },
+    undefined,
+    undefined,
+    120,
+  );
+  const res = await build("user", { prompt: "hi", messages: [] }, promptContext("U1", "r1"));
+  assert.equal(safetyFinalized, true, "safety is always kept");
+  assert.equal(skillFinalized, false, "over-budget skill block is dropped before finalize()");
+  assert.equal(skillDropped, true, "onDrop fires for dropped sections");
+  assert.match(res?.appendContext ?? "", /<memory>mem-12345<\/memory>/u);
+  assert.match(res?.appendContext ?? "", /<safety>always-keep-safety/u);
+  assert.doesNotMatch(res?.appendContext ?? "", /<skills>/u);
+  assert.deepEqual(observed[0]?.skill, { whispererState: "skipped", injectedPaths: [] });
+});
+
 test("People whispers and receipts omit an over-budget scoped claim rather than stripping its scope", async t => {
   const blurb = "Mira leads ExampleCo.";
   const statement = "Send the report to the team.";

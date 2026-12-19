@@ -85,7 +85,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
       enabled: true, intervalMinutes: 720, voltaireEnabled: true, postmortemsEnabled: true, preAnswerEnabled: true, lookbackDays: 30,
       minRecurrence: 2, lookaheadMinutes: 720, maxVoltairePerRun: 5, maxPostmortemsPerRun: 5, maxPreAnswersPerRun: 3,
       minConfidence: "medium", recallChatTypes: ["channel", "group"], saveDerivedObservations: true, writeDailyLogNotes: true,
-      dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, timeoutMs: 0,
+      dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, minReinvestigateMinutes: 1440, timeoutMs: 0,
     },
     // Review-only self-writing skills: on by default, pinned explicitly so a default change is a visible test change.
     skills: {
@@ -831,4 +831,49 @@ test("wrapUpReserveMs forces submit_result before a finite wall timeout discards
   assert.deepEqual(result.data, { answer: "preserved before deadline" });
   assert.deepEqual(sent[1]!.tools.map(t => t.name), ["submit_result"]);
   assert.deepEqual(sent[1]!.tool_choice, { type: "function", name: "submit_result" });
+});
+
+test("complete() shares transient retries across schema passes; run() sets sticky promptCacheKey and deduplicates identical large tool calls", async () => {
+  // M2: maxTransientRetries=2 + maxSchemaRetries=1 shares the transient budget (max 4 POSTs, never 2×3=6).
+  const badJson = Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "{}" }] }] });
+  const srvErr = () => Response.json({}, { status: 503, headers: { "Retry-After": "0" } });
+  const { runner: retryRunner, sent: retrySent } = scripted(srvErr(), srvErr(), badJson, srvErr(), badJson);
+  const failed = await retryRunner.complete({ ...prompt, schema });
+  assert.ok(!failed.ok && failed.code === "transient_provider");
+  assert.equal(retrySent.length, 4, "second schema pass does not get a fresh transient retry allowance");
+
+  // F4 + M1: run() sends one stable prompt_cache_key across turns and avoids re-executing/replaying identical large tool reads.
+  let execCount = 0;
+  const bigOutput = "evidence-chunk ".repeat(40);
+  const tools = [{ name: "read", description: "read", parameters: schema, execute: async () => { execCount++; return bigOutput; } }];
+  const { runner: runRunner, sent: runSent } = scripted(
+    collected(call("read", "r1", { answer: "same" })),
+    collected(call("read", "r2", { answer: "same" })),
+    collected(submit),
+  );
+  const res = await runRunner.run({ ...req, maxTurns: 5, tools });
+  assert.ok(res.ok);
+  assert.equal(execCount, 1, "identical tool call is not re-executed");
+  const keys = runSent.map(body => (body as Record<string, unknown>).prompt_cache_key);
+  assert.ok(typeof keys[0] === "string" && keys[0].startsWith("steward-run:") && keys.every(k => k === keys[0]),
+    "all turns share one stable prompt_cache_key");
+  const outputs = runSent[2]!.input.filter(i => i.type === "function_call_output");
+  assert.equal(outputs[0]?.output, bigOutput);
+  assert.match(String(outputs[1]?.output), /Already retrieved earlier/u, "duplicate call gets compact reference instead of replaying full output");
+
+  // Soft-failure tool outputs (e.g. status: "not_found") must NOT be cached so a later retry succeeds.
+  let probeCalls = 0;
+  const retryTools = [{ name: "read", description: "read", parameters: schema, execute: async () => {
+    probeCalls++;
+    return probeCalls === 1 ? { status: "not_found", text: "missing" } : { status: "ok", text: "found" };
+  } }];
+  const { runner: softRunner, sent: softSent } = scripted(
+    collected(call("read", "p1", { answer: "x" })),
+    collected(call("read", "p2", { answer: "x" })),
+    collected(submit),
+  );
+  assert.ok((await softRunner.run({ ...req, maxTurns: 5, tools: retryTools })).ok);
+  assert.equal(probeCalls, 2, "not_found tool result is not cached");
+  const softOuts = softSent[2]!.input.filter(i => i.type === "function_call_output");
+  assert.match(String(softOuts[1]?.output), /"status":"ok"/u);
 });

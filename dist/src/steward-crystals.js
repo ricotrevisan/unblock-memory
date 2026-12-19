@@ -8,6 +8,7 @@ import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal } from "./memory-crystals.js";
 import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import { isProviderWideFailure } from "./steward-runner.js";
 import { classifySyntheticInput, isSyntheticEvidence } from "./synthetic-input.js";
 export const CRYSTALS_KIND = "memory_crystals";
 export const CRYSTALS_DEFAULTS = {
@@ -454,6 +455,7 @@ export async function runCrystalsPass(options) {
                 ranked.sort((a, b) => b.score - a.score);
             const publish = (plan) => {
                 signal.throwIfAborted();
+                const previousDigest = crystals.get(plan.id)?.inputDigest;
                 const published = workStore.withFence(held, db => {
                     workStore.renew(held, leaseMs, now());
                     return publishCrystal(db, agentId, plan, startedAt, stmStaleAfterMinutes * MINUTE_MS);
@@ -464,11 +466,21 @@ export async function runCrystalsPass(options) {
                     counts.skippedUnchanged++;
                 if (published.action === "created" || published.action === "revised")
                     counts[published.action]++;
+                // When a second cluster converges onto a crystal whose previous digest was already handled this pass,
+                // record the absorbed digest in `memory_crystal_skips` so the two clusters do not ping-pong every pass.
+                if (previousDigest && previousDigest !== plan.inputDigest && seenDigests.has(previousDigest)) {
+                    cacheSkip(previousDigest, "absorbed_by_crystal_update");
+                }
                 crystals.set(plan.id, indexedCrystal(published.crystal, published.crystal.members?.map(member => member.quoteSha256) ?? []));
                 seenDigests.add(plan.inputDigest);
             };
-            // No further model calls after a credential fault; unchanged crystals still re-verify for free.
+            // No further model calls after credential/provider-outage faults; unchanged crystals still re-verify for free.
             let modelUnavailable = false;
+            let consecutiveProviderFailures = 0;
+            let gateAttempts = 0;
+            const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
+            const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
+            const passCacheKey = createHash("sha256").update(`steward:crystals:${agentId}:${startedAt}`).digest("hex").slice(0, 48);
             // The cap counts synthesis attempts only: unchanged, private or ineligible clusters never consume the budget.
             for (const { clusterId, availableSize, brightness, inputDigest, legacyDigests, quotes } of ranked) {
                 signal.throwIfAborted();
@@ -488,6 +500,8 @@ export async function runCrystalsPass(options) {
                 }
                 if (modelUnavailable || (maxClustersPerRun > 0 && counts.synthesized >= maxClustersPerRun))
                     continue;
+                if (maxPassMs > 0 && (counts.synthesized + gateAttempts) > 0 && now() - startedAt >= maxPassMs)
+                    continue;
                 // Discovery retained no excerpts. Re-read only what might be synthesized and recheck its audience and digest.
                 const hydrated = await readRanked(clusterId, availableSize);
                 if (hydrated === "audience") {
@@ -500,6 +514,7 @@ export async function runCrystalsPass(options) {
                 for (const member of evidence)
                     member.excerpt.text = redactSecrets(member.excerpt.text);
                 if (options.clusterGate && minClusterWorthiness > 0) {
+                    gateAttempts++;
                     const sample = evidence.length > 12 ? [...evidence.slice(0, 11), evidence.at(-1)] : evidence;
                     const previews = sample.map(({ excerpt }) => ({ ...excerpt, text: excerpt.text.slice(0, 320) }));
                     let score;
@@ -517,22 +532,34 @@ export async function runCrystalsPass(options) {
                 const handles = new Map(evidence.map((member, index) => [`m${index + 1}`, member]));
                 const active = activeForPrompt();
                 const candidates = promptCrystals(active, quotes, evidence);
+                const existingCrystals = candidates.map(({ id, title, summary }) => ({ id, title, summary }));
+                const cachedPrefix = existingCrystals.length ? JSON.stringify({ existingCrystals }) : undefined;
                 const userPrompt = JSON.stringify({
-                    existingCrystals: candidates.map(({ id, title, summary }) => ({ id, title, summary })),
+                    ...(existingCrystals.length ? {} : { existingCrystals }),
                     members: [...handles].map(([handle, { excerpt }]) => ({ handle: `[${handle}]`, ...excerpt })),
                 });
                 const completion = await abortable(runner.complete({ purpose: CRYSTALS_KIND, schema: CRYSTAL_SYNTHESIS_SCHEMA,
-                    systemPrompt: SYSTEM_PROMPT, userPrompt, timeoutMs, signal }), signal);
+                    systemPrompt: SYSTEM_PROMPT, ...(cachedPrefix ? { cachedPrefix } : {}), userPrompt, promptCacheKey: passCacheKey, timeoutMs, signal }), signal);
                 usage = mergeCompletionUsage(usage, completion.usage);
                 counts.synthesized++;
                 if (!completion.ok) {
-                    // Cancellation and fence loss stop further writes; other model faults are isolated to this cluster.
+                    // Cancellation and fence loss stop further writes; provider-wide faults trip the breaker.
                     signal.throwIfAborted();
                     errors.push(`${clusterId}:${completion.code}`);
-                    if (completion.code === "missing_credentials" || completion.code === "auth_denied")
+                    if (completion.code === "missing_credentials" || completion.code === "auth_denied") {
                         modelUnavailable = true;
+                    }
+                    else if (isProviderWideFailure(completion.code, completion.error)) {
+                        consecutiveProviderFailures++;
+                        if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                            modelUnavailable = true;
+                    }
+                    else {
+                        consecutiveProviderFailures = 0;
+                    }
                     continue;
                 }
+                consecutiveProviderFailures = 0;
                 const { action, targetCrystalId, skipReason, citedHandles = [] } = completion.data;
                 if (action === "skip") {
                     cacheSkip(inputDigest, skipReason);
@@ -541,13 +568,16 @@ export async function runCrystalsPass(options) {
                 const target = action === "update" ? candidates.find(crystal => crystal.id === targetCrystalId) : undefined;
                 if (action === "update" && !target) {
                     errors.push(`${clusterId}:invalid_update_target`);
+                    cacheSkip(inputDigest, "invalid_update_target");
                     continue;
                 }
                 const cited = new Set(citedHandles.map(handle => handles.get(handle.replace(/^\[(m[1-9]\d*)\]$/u, "$1")))
                     .filter(member => member !== undefined));
                 const title = redactSecrets(completion.data.title ?? "").trim(), summary = redactSecrets(completion.data.summary ?? "").trim();
-                if (!cited.size || !title || !summary)
+                if (!cited.size || !title || !summary) {
+                    cacheSkip(inputDigest, "empty_synthesis");
                     continue;
+                }
                 const id = target?.id ?? prior?.id ?? overlappingCrystal(active, title, summary)?.id
                     ?? `crystal:${agentId}:${inputDigest.slice(0, 32)}`;
                 publish({ ...plan, id, synthesis: { title, summary, evidence, cited } });

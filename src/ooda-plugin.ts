@@ -394,7 +394,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
         },
       })),
     skill: registerSkillWhisperer(hooks, runtime, config.skillWhisperer, config.decisionModel, diagnostics,
-      ledger && { ...ledger, recipeHash: config.skillWhisperer.recipeHash }),
+      ledger && { ...ledger, recipeHash: config.skillWhisperer.recipeHash }, config.syntheticInput),
     people: config.people.enabled && config.people.whisperer.enabled ? createOodaPeopleWhisperer(stores, config.people) : undefined,
     myTurn: registerMyTurn(hooks, config.myTurn, config.decisionModel, diagnostics, { agentName }),
     expectations: config.expectationsWhisperer.enabled ? createExpectationsWhisperer(hooks, dbPathForAgent,
@@ -403,7 +403,7 @@ function instance(host: OodaHostContext, settings: Settings, diagnostics: Whispe
   };
   const credentialForBuild = () => promptDecisionCredential(config.decisionModel, hostCredential);
   const buildWhisperers = createWhispererPrompt(host.logger, whisperers, config.whispererTriggers,
-    observeTurn, undefined, credentialForBuild);
+    observeTurn, undefined, credentialForBuild, config.whispererMaxInjectedChars);
   const buildSafety = whisperers.safety && createWhispererPrompt(host.logger, { safety: whisperers.safety },
     config.whispererTriggers, undefined, undefined, credentialForBuild);
 

@@ -15,7 +15,7 @@ import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, record
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { isProviderWideFailure, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkItem, type WorkStore } from "./work-store.js";
 
 // Steward People Learning: adjudicates immutable People Learning manifest assertions.
@@ -259,6 +259,10 @@ export type PeopleShadowPassOptions = {
   timeoutMs?: number;
   /** Maximum model calls this pass; `0` or omitted = unlimited. */
   maxItems?: number;
+  /** Stop the pass after this many consecutive provider/item failures (`0` = unlimited). */
+  maxConsecutiveFailures?: number;
+  /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
+  maxPassMinutes?: number;
   /** Evidence handles per packet (most recent kept); `0` or omitted = unlimited. */
   maxHandles?: number;
   /** Characters per excerpt; `0` or omitted = unlimited. */
@@ -1288,7 +1292,7 @@ function commit<P>(store: WorkStore, claim: WorkClaim, publish?: (db: DatabaseSy
  */
 const SYSTEMIC_FAILURES = new Set(["missing_credentials", "auth_denied", "lifecycle_reload", "transient_provider", "gateway_timeout"]);
 /** Codes that are this item's fault (bad output, oversized packet, a packet too slow to adjudicate): strike toward quarantine. */
-const ITEM_FAILURES = new Set(["invalid_output", "context_overflow", "timeout"]);
+const ITEM_FAILURES = new Set(["invalid_output", "context_overflow", "timeout", "budget_exhausted"]);
 
 async function ensureManifests(context: PeopleInventoryContext, signal?: AbortSignal): Promise<PeopleManifestEnsureResult[]> {
   try {
@@ -1310,6 +1314,13 @@ type PassContext = {
   exportRoot: string;
   /** Model calls allowed this pass (`Infinity` = unlimited). */
   maxItems: number;
+  /** Pass start timestamp for cooperative `maxPassMinutes` yield. */
+  startedAt: number;
+  /** Cooperative pass budget in ms (`0` = unlimited). */
+  maxPassMs: number;
+  /** Consecutive non-systemic failure breaker (`0` = unlimited). */
+  maxConsecutiveFailures: number;
+  consecutiveFailures: number;
   minConfidence: Confidence;
   bootstrap: boolean;
   /** Publish mode only: validates edits with the People store's exact dossier rules. */
@@ -1368,12 +1379,24 @@ async function callModel<T>(ctx: PassContext, scope: string, claim: WorkClaim, p
   if (!completion?.ok) {
     const code = completion?.code ?? "provider_error";
     const detail = completion ? `${completion.code}: ${completion.error}` : safeError(thrown);
-    // Provider/credential/rate-limit failures are not the item's fault: no strike, and the pass stops.
-    tryFail(options.workStore, claim, detail, ITEM_FAILURES.has(code), maxStrikes, usageJson);
+    const providerWide = SYSTEMIC_FAILURES.has(code) || isProviderWideFailure(code, completion?.error);
+    // Provider-wide outages are not the item's fault: no strike, and stop immediately.
+    // Deterministic item faults strike toward quarantine; ambiguous `provider_error` also strikes, with a
+    // consecutive-failure breaker so a misclassified outage cannot quarantine the entire queue.
+    const strike = !providerWide && (ITEM_FAILURES.has(code) || code === "provider_error");
+    tryFail(options.workStore, claim, detail, strike, maxStrikes, usageJson);
     result.failed += 1;
     result.items.push({ scope, outcome: "failed", detail });
-    return { ok: false, stop: SYSTEMIC_FAILURES.has(code) };
+    if (providerWide) return { ok: false, stop: true };
+    if (code === "provider_error") {
+      ctx.consecutiveFailures += 1;
+      const tripped = ctx.maxConsecutiveFailures > 0 && ctx.consecutiveFailures >= ctx.maxConsecutiveFailures;
+      return { ok: false, stop: tripped };
+    }
+    ctx.consecutiveFailures = 0;
+    return { ok: false, stop: false };
   }
+  ctx.consecutiveFailures = 0;
   if (!Value.Check(request.schema, completion.data)) {
     tryFail(options.workStore, claim, "proposal failed schema validation", true, maxStrikes, usageJson);
     result.rejected += 1;
@@ -1800,17 +1823,23 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
   // Publish mode only: a People store on the same file validates edits with the store's exact dossier rules.
   const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(options.inventoryContext?.config?.people)) : undefined;
   try {
+    const startedAt = now();
+    const maxPassMs = Math.max(0, options.maxPassMinutes ?? 0) * 60_000;
+    const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
     const ctx: PassContext = {
       options, result, leaseMs: options.leaseMs ?? DEFAULT_LEASE_MS, mode, now, recipe, interactionRecipe,
       exportRoot: options.exportRoot ?? join(dirname(options.dbPath), "people-learning", "exports"),
       maxItems: options.maxItems && options.maxItems > 0 ? options.maxItems : Number.POSITIVE_INFINITY,
+      startedAt, maxPassMs, maxConsecutiveFailures, consecutiveFailures: 0,
       minConfidence: options.minConfidence ?? "medium",
       bootstrap: publishing && options.inventoryContext?.bootstrapDossiers === true,
       people, exportCache: new ExportCache(),
     };
+    const passYielded = () => ctx.maxPassMs > 0 && result.attempted > 0 && now() - ctx.startedAt >= ctx.maxPassMs;
     let stopped = false;
     for (const task of tasks) {
       if (options.signal?.aborted) { result.interrupted = true; stopped = true; break; }
+      if (passYielded()) { stopped = true; break; }
       const step = await runAssertionTask(ctx, task);
       if (step === "stop") { stopped = true; break; }
       if (step === "break") break;
@@ -1818,6 +1847,7 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
     // Interaction learning: net-new claims per (manifest, person), after assertion adjudication in the same pass.
     for (const task of stopped ? [] : learnTasks) {
       if (options.signal?.aborted) { result.interrupted = true; break; }
+      if (passYielded()) break;
       if (await runInteractionTask(ctx, task) !== "next") break;
     }
     if (people) checkpointPassManifests(ctx, people, manifestsById, interactionLearning);

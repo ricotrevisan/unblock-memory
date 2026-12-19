@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.21",
+  "version": "0.31.22",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -1580,6 +1580,12 @@
           }
         }
       },
+      "whispererMaxInjectedChars": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "Optional aggregate character cap across all <unblock_memory> whisperer sections (safety is never dropped; 0 = unlimited)."
+      },
       "whispererTriggers": {
         "type": "object",
         "additionalProperties": false,
@@ -2730,6 +2736,11 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Distinct citation sources listed per daily-log note. Default 3; 0 = unlimited."
+              },
+              "minReinvestigateMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Minimum minutes before Voltaire re-investigates an observation after corpus generations advance. Default 1440 (24h); 0 = no minimum."
               },
               "timeoutMs": {
                 "type": "integer",

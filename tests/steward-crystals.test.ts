@@ -75,8 +75,8 @@ function fixture(t: TestContext) {
     members.slice(0, 3).map(value => value.text.split(" ").at(-1)).join(" "), members[0]!.text.split(" ").at(-1));
   let respond: (prompt: Prompt) => CrystalSynthesis | Promise<CrystalSynthesis> = scopedSynthesis;
   const runner = createStewardRunner({ config, resolveApiKey: async () => "fake-provider-credential", fetch: async (_url, init) => {
-    const request: { input: [{ content: string }] } = JSON.parse(String(init?.body));
-    const prompt: Prompt = JSON.parse(request.input[0].content);
+    const request: { input: Array<{ content: string }> } = JSON.parse(String(init?.body));
+    const prompt = Object.assign({}, ...request.input.map(entry => JSON.parse(entry.content))) as Prompt;
     prompts.push(prompt);
     const value = await respond(prompt);
     return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(value) }] }] });
@@ -881,4 +881,38 @@ test("chronological sample keeps oldest and newest evidence outside the represen
   assert.deepEqual(sent.map(item => item.text), [oldest.text, ...representatives.slice(0, 10).reverse().map(item => item.text), newest.text]);
   assert.equal(sent[0]?.eventTime, day(1));
   assert.equal(sent[11]?.sourceModifiedAt, day(27));
+});
+
+test("converging clusters do not ping-pong across passes, invalid/empty synthesis caches a skip, and provider breaker halts outages", async t => {
+  const f = fixture(t);
+  const c1 = { id: "c1", members: [member("a1", { text: "shared topic alpha one" }), member("a2", { text: "shared topic alpha two" }), member("a3", { text: "shared topic alpha three" })] };
+  const c2 = { id: "c2", members: [member("b1", { text: "shared topic beta one" }), member("b2", { text: "shared topic beta two" }), member("b3", { text: "shared topic beta three" })] };
+  f.load([c1, c2]);
+  f.setResponse(() => synthesis(["m1", "m2"], "Unified topic crystal", "Unified topic summary"));
+  const p1 = await f.run();
+  assert.equal(p1.synthesized, 2);
+  f.advance();
+  const p2 = await f.run();
+  assert.equal(p2.synthesized, 0, "absorbed cluster digest is cached in skips so pass 2 fires 0 model calls");
+
+  // Empty synthesis is cached so unchanged evidence does not re-burn on pass 2.
+  const f2 = fixture(t);
+  f2.load([{ id: "empty-c", members: [member("e1"), member("e2"), member("e3")] }]);
+  f2.setResponse(() => ({ action: "create", title: "", summary: "", citedHandles: [] }));
+  assert.equal((await f2.run()).synthesized, 1);
+  f2.advance();
+  assert.equal((await f2.run()).synthesized, 0, "empty synthesis is cached in memory_crystal_skips");
+
+  // Consecutive transient_provider failures trip maxConsecutiveFailures instead of looping through every cluster.
+  const f3 = fixture(t);
+  f3.load([
+    { id: "o1", members: [member("x1"), member("x2"), member("x3")] },
+    { id: "o2", members: [member("y1"), member("y2"), member("y3")] },
+    { id: "o3", members: [member("z1"), member("z2"), member("z3")] },
+  ]);
+  let outageCalls = 0;
+  const outageRunner = { complete: async () => { outageCalls++; return { ok: false as const, code: "transient_provider" as const, error: "503", retryable: true, usage: { requests: 1 } }; } };
+  const p3 = await f3.run({ runner: outageRunner, maxConsecutiveFailures: 2 });
+  assert.equal(p3.status, "ok");
+  assert.equal(outageCalls, 2, "circuit breaker stops after 2 consecutive provider-wide failures");
 });

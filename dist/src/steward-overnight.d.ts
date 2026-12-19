@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 /**
@@ -57,6 +57,8 @@ export type OvernightInvestigateResult = {
     unverifiedCitationsDropped?: number;
     /** Set when the investigation already persisted its verified synthesis (legacy adapters; prefer `skipSave`). */
     derivedObservationId?: string;
+    /** Token/request usage from the underlying investigation so Overnight work_items record real spend. */
+    usage?: StewardUsage;
 };
 export type OvernightInvestigate = (params: OvernightInvestigateParams) => Promise<OvernightInvestigateResult>;
 export type OvernightUpcomingTopic = {
@@ -145,6 +147,12 @@ export type OvernightThinkingPassOptions = {
     maxPreAnswersPerRun?: number;
     /** Per model call and per investigation; `0` (default) = unlimited. */
     timeoutMs?: number;
+    /** Minimum minutes before re-investigating a previously saved observation when generations advance (`0` = unlimited). */
+    minReinvestigateMinutes?: number;
+    /** Stop model calls after this many consecutive provider-wide failures (`0` = unlimited). */
+    maxConsecutiveFailures?: number;
+    /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
+    maxPassMinutes?: number;
     /** Lowest diff confidence that records a shift (default `medium`, i.e. `low` is skipped). */
     minConfidence?: OvernightConfidence;
     /** Both set → run only inside `[start, end)` local hours (wraps midnight, e.g. 22 → 6). Both unset → normal schedule. */

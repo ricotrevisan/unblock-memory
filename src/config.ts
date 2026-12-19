@@ -194,6 +194,8 @@ export type UnblockMemoryConfig = {
   /** On by default: open commitments, blockers and todos from the `expectations` table (read-only, zero model cost). */
   expectationsWhisperer: ExpectationsWhispererConfig;
   whispererTriggers: WhispererTriggersConfig;
+  /** Optional aggregate character cap across all `<unblock_memory>` whisperer sections (`0` = unlimited). */
+  whispererMaxInjectedChars: number;
   recallLedger: RecallLedgerConfig;
   /** QMD index purge maintenance (FTS optimize coalescing, VACUUM policy); never weakens what a purge erases. */
   qmdMaintenance: QmdMaintenanceConfig;
@@ -848,7 +850,7 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
   if (value === undefined || value === null) value = {};
   const config = checkedConfig(
     value,
-    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "extractionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput", "qmdMaintenance"],
+    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "extractionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "whispererMaxInjectedChars", "syntheticInput", "qmdMaintenance"],
     "config",
   );
   const corpora = resolveCorpora(config.corpora, host === "ooda");
@@ -905,6 +907,7 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
     safetyWhisperer: resolveSafetyWhisperer(config.safetyWhisperer),
     expectationsWhisperer: resolveExpectationsWhisperer(config.expectationsWhisperer),
     whispererTriggers: resolveWhispererTriggers(config.whispererTriggers),
+    whispererMaxInjectedChars: integer(config.whispererMaxInjectedChars, 0, "whispererMaxInjectedChars", 0),
     recallLedger: resolveRecallLedger(config.recallLedger),
     qmdMaintenance: resolveQmdMaintenance(config.qmdMaintenance),
     steward: resolveStewardConfig(config.steward),

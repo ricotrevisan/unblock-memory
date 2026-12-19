@@ -4,6 +4,7 @@ import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import { isProviderWideFailure } from "./steward-runner.js";
 // Loaded by plain-Node workers and OODA: keep this module free of `openclaw`.
 export const MAINTENANCE_KIND = "steward_maintenance";
 export const MAINTENANCE_DEFAULTS = {
@@ -199,6 +200,22 @@ export async function runStewardMaintenancePass(options) {
         // Phase 2: Drain pending maintenance_tasks (deterministic stale cleanup + model-backed triage/dating).
         const tasks = await abortable(manager.listMaintenanceTasks({ status: "pending", limit: maxTasksPerRun }), signal);
         let modelUnavailable = false;
+        let consecutiveProviderFailures = 0;
+        const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
+        const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
+        const recordModelFailure = (code, detail) => {
+            if (code === "missing_credentials" || code === "auth_denied") {
+                modelUnavailable = true;
+            }
+            else if (isProviderWideFailure(code, detail)) {
+                consecutiveProviderFailures++;
+                if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                    modelUnavailable = true;
+            }
+            else {
+                consecutiveProviderFailures = 0;
+            }
+        };
         for (const task of tasks) {
             signal.throwIfAborted();
             tasksExamined += 1;
@@ -241,7 +258,7 @@ export async function runStewardMaintenancePass(options) {
                 errors.push(`read_not_found:${task.id}`);
                 continue;
             }
-            if (!runner || modelUnavailable)
+            if (!runner || modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs))
                 continue;
             const excerpt = clipText(readResult.text || detailMeta.excerpt || "", maxContextChars);
             const taskHeader = [
@@ -268,10 +285,10 @@ export async function runStewardMaintenancePass(options) {
                 if (!completion.ok) {
                     signal.throwIfAborted();
                     errors.push(`ambiguous_event_time:${task.id}:${completion.code}`);
-                    if (completion.code === "missing_credentials" || completion.code === "auth_denied")
-                        modelUnavailable = true;
+                    recordModelFailure(completion.code, completion.error);
                     continue;
                 }
+                consecutiveProviderFailures = 0;
                 const v = completion.data;
                 const note = sanitizeNote(v.note, "auto-triaged by Steward maintenance consumer");
                 if (v.decision === "resolve") {
@@ -327,10 +344,10 @@ export async function runStewardMaintenancePass(options) {
             if (!completion.ok) {
                 signal.throwIfAborted();
                 errors.push(`${task.type}:${task.id}:${completion.code}`);
-                if (completion.code === "missing_credentials" || completion.code === "auth_denied")
-                    modelUnavailable = true;
+                recordModelFailure(completion.code, completion.error);
                 continue;
             }
+            consecutiveProviderFailures = 0;
             const nextStatus = statusFromDecision(completion.data.decision);
             const note = sanitizeNote(completion.data.note, "auto-triaged by Steward maintenance consumer");
             manager.updateMaintenanceTask({ id: task.id, status: nextStatus, note });

@@ -250,7 +250,7 @@ export function registerUnblockMemory(api) {
         skill: registerSkillWhisperer(api, runtime, config.skillWhisperer, config.decisionModel, diagnostics, recallLedger && {
             writer: recallLedger.writer, dbPathForAgent: memoryDatabasePath,
             ...(config.skillWhisperer.recipeHash ? { recipeHash: config.skillWhisperer.recipeHash } : {}),
-        }),
+        }, config.syntheticInput),
         people: peopleWhisperer,
         myTurn: registerMyTurn(api, config.myTurn, config.decisionModel, diagnostics, {
             agentName: agentDisplayName,
@@ -276,7 +276,7 @@ export function registerUnblockMemory(api) {
     }, config.whispererTriggers, observeTurn, 
     // Every in-flight build pins its run so a late overlapping build stays ignored past turnContextTtlMs; the last release
     // sweeps the expired observed-run marker.
-    fallbackSearch && (context => fallbackSearch.beginTurn(context.agentId, nonBlank(context.runId))), () => promptDecisionCredential(config.decisionModel));
+    fallbackSearch && (context => fallbackSearch.beginTurn(context.agentId, nonBlank(context.runId))), () => promptDecisionCredential(config.decisionModel), config.whispererMaxInjectedChars);
     if (writer)
         api.on("gateway_stop", async () => {
             // Admission has stopped. Let already-finalized deliveries enqueue their setImmediate callbacks.

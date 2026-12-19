@@ -119,6 +119,7 @@ const DEFAULT_STEWARD_CONFIG = {
         dailyLogChatTypes: ["workspace", "channel"],
         dailyLogCorpora: ["memory", "knowledge"],
         dailyLogMaxSources: DEFAULTS.steward.overnightDailyLogMaxSources,
+        minReinvestigateMinutes: 1440,
         timeoutMs: 0,
     },
     skills: {
@@ -421,6 +422,7 @@ function resolveOvernight(value) {
         dailyLogChatTypes: f.expectationChatTypes("dailyLogChatTypes"),
         dailyLogCorpora: f.corpora("dailyLogCorpora"),
         dailyLogMaxSources: f.int("dailyLogMaxSources"),
+        minReinvestigateMinutes: f.int("minReinvestigateMinutes"),
         timeoutMs: f.int("timeoutMs"),
     };
 }

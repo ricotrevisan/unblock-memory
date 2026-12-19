@@ -195,6 +195,8 @@ export type UnblockMemoryConfig = {
     /** On by default: open commitments, blockers and todos from the `expectations` table (read-only, zero model cost). */
     expectationsWhisperer: ExpectationsWhispererConfig;
     whispererTriggers: WhispererTriggersConfig;
+    /** Optional aggregate character cap across all `<unblock_memory>` whisperer sections (`0` = unlimited). */
+    whispererMaxInjectedChars: number;
     recallLedger: RecallLedgerConfig;
     /** QMD index purge maintenance (FTS optimize coalescing, VACUUM policy); never weakens what a purge erases. */
     qmdMaintenance: QmdMaintenanceConfig;

@@ -7,9 +7,12 @@ const SKIPPED = { whispererState: "skipped", injectedPaths: [] };
 export function hasWhispererTrigger(trigger, surface) {
     return Boolean(surface) || trigger === "user";
 }
-/** Attaches a non-enumerable `finalize` hook onto a whisperer contribution. */
-export function withFinalize(result, finalize) {
-    return Object.defineProperty(result, "finalize", { value: finalize });
+/** Attaches a non-enumerable `finalize` (and optional `onDrop`) hook onto a whisperer contribution. */
+export function withFinalize(result, finalize, onDrop) {
+    Object.defineProperty(result, "finalize", { value: finalize });
+    if (onDrop)
+        Object.defineProperty(result, "onDrop", { value: onDrop });
+    return result;
 }
 /** Wraps a replayed contribution's `finalize` so a late host abort suppresses delivery. */
 export function guardReplayFinalize(result, hostSignal) {
@@ -45,9 +48,11 @@ export function whispererSurface(context) {
     if (trigger === "cron" || trigger === "heartbeat" || trigger === "user")
         return trigger;
 }
+/** Safety-preserving priority when an optional aggregate `<unblock_memory>` char cap (`maxInjectedChars > 0`) is set. */
+const BUDGET_PRIORITY = ["safety", "myTurn", "people", "memory", "expectations", "skill"];
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
-export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, pinTurn, credentialForBuild) {
-    const build = createWhispererPrompt(api.logger, whisperers, triggers, observeTurn, pinTurn, credentialForBuild);
+export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, pinTurn, credentialForBuild, maxInjectedChars = 0) {
+    const build = createWhispererPrompt(api.logger, whisperers, triggers, observeTurn, pinTurn, credentialForBuild, maxInjectedChars);
     if (!Object.values(whisperers).some(Boolean) && !observeTurn)
         return;
     api.on("before_prompt_build", (event, context) => {
@@ -56,7 +61,7 @@ export function registerWhispererPrompt(api, whisperers, triggers, observeTurn, 
             return build(surface, event, context).then(result => result && { appendContext: result.appendContext });
     });
 }
-export function createWhispererPrompt(logger, whisperers, triggers, observeTurn, pinTurn, credentialForBuild) {
+export function createWhispererPrompt(logger, whisperers, triggers, observeTurn, pinTurn, credentialForBuild, maxInjectedChars = 0) {
     const ordered = ORDER.flatMap(name => {
         const handler = whisperers[name];
         return handler ? [{ name, handler }] : [];
@@ -110,10 +115,43 @@ export function createWhispererPrompt(logger, whisperers, triggers, observeTurn,
         if (context.ooda && context.abortSignal?.aborted)
             return;
         const delivered = {};
+        // When a positive aggregate char budget is configured, admit whole sections in safety-preserving priority order
+        // BEFORE calling `finalize()`, so dropped sections never record false delivery or cooldowns. Safety is never dropped.
+        const admittedNames = new Set();
+        if (maxInjectedChars > 0) {
+            const WRAPPER_OVERHEAD = "<unblock_memory>\n\n</unblock_memory>".length;
+            let used = WRAPPER_OVERHEAD;
+            let count = 0;
+            const byName = new Map(settled.filter((e) => Boolean(e)).map(e => [e.name, e.result]));
+            for (const name of BUDGET_PRIORITY) {
+                const res = byName.get(name);
+                if (!res)
+                    continue;
+                const len = res.appendContext?.length ?? 0;
+                const delta = len > 0 ? len + (count > 0 ? 1 : 0) : 0;
+                if (name === "safety" || len === 0 || used + delta <= maxInjectedChars) {
+                    admittedNames.add(name);
+                    used += delta;
+                    if (len > 0)
+                        count++;
+                }
+            }
+        }
         const blocks = settled.flatMap(entry => {
             if (!entry)
                 return [];
             const { name, result } = entry;
+            if (maxInjectedChars > 0 && !admittedNames.has(name)) {
+                try {
+                    result.onDrop?.();
+                }
+                catch {
+                    logger.warn(`unblock-memory ${name} whisperer drop hook failed`);
+                }
+                if (result.telemetry)
+                    delivered[name] = { whispererState: SKIPPED.whispererState, injectedPaths: [] };
+                return [];
+            }
             let final = result;
             if (result.finalize) {
                 try {

@@ -62,7 +62,7 @@ const STRIKEABLE_SCHEDULED_CODES = new Set([
  * and persistent provider errors back off; graceful aborts, missing credentials, auth denials, short-lived transient
  * provider blips and local filesystem guards stay at 0 strikes.
  */
-function isStrikeableScheduledFailure(reason) {
+export function isStrikeableScheduledFailure(reason) {
     if (!reason)
         return false;
     if (STRIKEABLE_SCHEDULED_CODES.has(reason))
@@ -73,7 +73,7 @@ function isStrikeableScheduledFailure(reason) {
     return false;
 }
 /** Exponential retry timestamp for scheduled `mode='run'` stewards: baseDelayMs * 2^strikes, capped at maxBackoffMs (default 6h). */
-function scheduledRetryDueAt(nowMs, baseDelayMs, consecutiveStrikes, maxBackoffMs = 6 * 60 * 60_000) {
+export function scheduledRetryDueAt(nowMs, baseDelayMs, consecutiveStrikes, maxBackoffMs = 6 * 60 * 60_000) {
     const cap = Math.max(baseDelayMs, maxBackoffMs);
     return nowMs + Math.min(cap, baseDelayMs * 2 ** Math.min(Math.max(0, consecutiveStrikes), 10));
 }

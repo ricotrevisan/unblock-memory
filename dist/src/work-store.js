@@ -246,16 +246,17 @@ export class WorkStore {
         requireJson(options.usageJson, "usageJson");
         const now = safeTimestamp(options.now ?? Date.now(), "now"), keep = Number(options.keepArtifact ?? false);
         const nextDueAt = options.nextDueAt === undefined ? undefined : safeTimestamp(options.nextDueAt, "nextDueAt");
+        const strikes = options.strikes === undefined ? 0 : Math.max(0, Math.floor(options.strikes));
         // `preserveDueAt` re-arms at the row's due time as read inside this transaction (manual runs keep the schedule).
         const preserve = Number(options.preserveDueAt ?? false);
         return immediateTransaction(this.db, () => {
             this.#requireFence(claim, "commit");
             const result = domainFn(this.db);
             const changed = this.db.prepare(`UPDATE work_items SET status=?, due_at=CASE WHEN ? THEN due_at ELSE ? END, owner=NULL,
-          lease_until=0, strikes=0, last_error=NULL, usage_json=COALESCE(?, usage_json),
+          lease_until=0, strikes=?, last_error=NULL, usage_json=COALESCE(?, usage_json),
           stage=CASE WHEN ? THEN stage ELSE NULL END, artifact_json=CASE WHEN ? THEN artifact_json ELSE NULL END,
           updated_at=? WHERE kind=? AND scope=? AND attempt=? AND status='running'`)
-                .run(nextDueAt !== undefined || preserve ? "pending" : "completed", preserve, nextDueAt ?? 0, options.usageJson ?? null, keep, keep, now, claim.kind, claim.scope, claim.attempt).changes;
+                .run(nextDueAt !== undefined || preserve ? "pending" : "completed", preserve, nextDueAt ?? 0, strikes, options.usageJson ?? null, keep, keep, now, claim.kind, claim.scope, claim.attempt).changes;
             if (!Number(changed))
                 throw new WorkFenceLostError(claim, "commit");
             return result;

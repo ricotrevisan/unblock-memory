@@ -245,6 +245,8 @@ type StewardOvernightConfig = {
   dailyLogCorpora: string[];
   /** Distinct citation sources listed per daily-log note (`0` = unlimited). */
   dailyLogMaxSources: number;
+  /** Minimum minutes before re-investigating an observation when corpus generations advance (`0` = unlimited). */
+  minReinvestigateMinutes: number;
   /** Per model call and per investigation timeout in ms (`0` = unlimited). */
   timeoutMs: number;
 };
@@ -384,6 +386,7 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     dailyLogChatTypes: ["workspace", "channel"],
     dailyLogCorpora: ["memory", "knowledge"],
     dailyLogMaxSources: DEFAULTS.steward.overnightDailyLogMaxSources,
+    minReinvestigateMinutes: 1440,
     timeoutMs: 0,
   },
   skills: {
@@ -686,6 +689,7 @@ function resolveOvernight(value: unknown): StewardOvernightConfig {
     dailyLogChatTypes: f.expectationChatTypes("dailyLogChatTypes"),
     dailyLogCorpora: f.corpora("dailyLogCorpora"),
     dailyLogMaxSources: f.int("dailyLogMaxSources"),
+    minReinvestigateMinutes: f.int("minReinvestigateMinutes"),
     timeoutMs: f.int("timeoutMs"),
   };
 }

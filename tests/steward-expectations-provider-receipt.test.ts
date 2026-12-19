@@ -46,11 +46,11 @@ test("a host exception reaches the retry receipt with its status, code, and erro
   assert.equal(f.item()?.lastError, "provider_error(extraction, backend=host_llm, http=503, code=EUPSTREAM, type=Error)");
 });
 
-test("HTTP 524 fails fast, preserves completed audiences, and backs off exponentially on consecutive zero-progress failures", async t => {
+test("HTTP 524 fails fast, preserves completed audiences, and backs off exponentially even across partial-progress failures", async t => {
   let calls = 0;
   const f = fixture(t, { extract: prompt => {
     calls++;
-    if (calls === 1) {
+    if (prompt.sessions.some(s => s.messages.some(m => m.text.toLowerCase().includes("ship a")))) {
       return { expectations: [{ kind: "commitment", summary: "Ship A", expectedState: "Done", sessionRefs: [prompt.sessions[0]!.ref] }] };
     }
     return new Response("Cloudflare timeout", { status: 524 });
@@ -62,18 +62,21 @@ test("HTTP 524 fails fast, preserves completed audiences, and backs off exponent
   assert.equal(first.status, "failed");
   assert.equal(calls, 2, "524 fails fast without inner retries");
   assert.equal(first.extracted, 1, "completed audience commits even when the next fails");
-  assert.equal(f.item()?.strikes, 0, "pass made forward progress so strikes stayed 0");
+  assert.equal(f.item()?.strikes, 1, "partial-success 524 records a strike so a stuck audience backs off");
+  assert.equal((first.nextDueAt ?? 0) - START, 15 * 60_000, "first strike retries after base 15m delay");
   assert.equal(f.item()?.lastError, "provider_error(extraction, backend=responses_api, gateway_timeout, http=524)");
 
+  // Even if another healthy audience arrives and succeeds on pass 2, strikes still accumulate and back off.
   const delays: number[] = [];
   let nowMs = START;
-  for (let expectedStrike = 1; expectedStrike <= 3; expectedStrike++) {
+  for (let expectedStrike = 2; expectedStrike <= 4; expectedStrike++) {
     f.advance(INTERVAL);
     nowMs += INTERVAL;
+    if (expectedStrike === 2) f.seed("a2", "We will ship A2.", "channel", nowMs - 1000);
     const fail = await f.run({ ignoreDueAt: true });
     assert.equal(fail.status, "failed");
     assert.equal(f.item()?.strikes, expectedStrike);
     delays.push((fail.nextDueAt ?? 0) - nowMs);
   }
-  assert.deepEqual(delays, [15 * 60_000, 30 * 60_000, 60 * 60_000], "retry delay doubles on consecutive 524 strikes");
+  assert.deepEqual(delays, [30 * 60_000, 60 * 60_000, 120 * 60_000], "retry delay doubles across consecutive partial and zero-progress 524 strikes");
 });

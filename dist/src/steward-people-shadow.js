@@ -11,6 +11,7 @@ import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore } from "
 import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, writeDossierInTransaction } from "./people-database.js";
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
+import { isProviderWideFailure } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
 // Steward People Learning: adjudicates immutable People Learning manifest assertions.
 //
@@ -1095,7 +1096,7 @@ function commit(store, claim, publish) {
  */
 const SYSTEMIC_FAILURES = new Set(["missing_credentials", "auth_denied", "lifecycle_reload", "transient_provider", "gateway_timeout"]);
 /** Codes that are this item's fault (bad output, oversized packet, a packet too slow to adjudicate): strike toward quarantine. */
-const ITEM_FAILURES = new Set(["invalid_output", "context_overflow", "timeout"]);
+const ITEM_FAILURES = new Set(["invalid_output", "context_overflow", "timeout", "budget_exhausted"]);
 async function ensureManifests(context, signal) {
     try {
         return await context.ensure(signal);
@@ -1154,12 +1155,25 @@ async function callModel(ctx, scope, claim, priorUsage, request) {
     if (!completion?.ok) {
         const code = completion?.code ?? "provider_error";
         const detail = completion ? `${completion.code}: ${completion.error}` : safeError(thrown);
-        // Provider/credential/rate-limit failures are not the item's fault: no strike, and the pass stops.
-        tryFail(options.workStore, claim, detail, ITEM_FAILURES.has(code), maxStrikes, usageJson);
+        const providerWide = SYSTEMIC_FAILURES.has(code) || isProviderWideFailure(code, completion?.error);
+        // Provider-wide outages are not the item's fault: no strike, and stop immediately.
+        // Deterministic item faults strike toward quarantine; ambiguous `provider_error` also strikes, with a
+        // consecutive-failure breaker so a misclassified outage cannot quarantine the entire queue.
+        const strike = !providerWide && (ITEM_FAILURES.has(code) || code === "provider_error");
+        tryFail(options.workStore, claim, detail, strike, maxStrikes, usageJson);
         result.failed += 1;
         result.items.push({ scope, outcome: "failed", detail });
-        return { ok: false, stop: SYSTEMIC_FAILURES.has(code) };
+        if (providerWide)
+            return { ok: false, stop: true };
+        if (code === "provider_error") {
+            ctx.consecutiveFailures += 1;
+            const tripped = ctx.maxConsecutiveFailures > 0 && ctx.consecutiveFailures >= ctx.maxConsecutiveFailures;
+            return { ok: false, stop: tripped };
+        }
+        ctx.consecutiveFailures = 0;
+        return { ok: false, stop: false };
     }
+    ctx.consecutiveFailures = 0;
     if (!Value.Check(request.schema, completion.data)) {
         tryFail(options.workStore, claim, "proposal failed schema validation", true, maxStrikes, usageJson);
         result.rejected += 1;
@@ -1585,18 +1599,27 @@ export async function runPeopleShadowPass(options) {
     // Publish mode only: a People store on the same file validates edits with the store's exact dossier rules.
     const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(options.inventoryContext?.config?.people)) : undefined;
     try {
+        const startedAt = now();
+        const maxPassMs = Math.max(0, options.maxPassMinutes ?? 0) * 60_000;
+        const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
         const ctx = {
             options, result, leaseMs: options.leaseMs ?? DEFAULT_LEASE_MS, mode, now, recipe, interactionRecipe,
             exportRoot: options.exportRoot ?? join(dirname(options.dbPath), "people-learning", "exports"),
             maxItems: options.maxItems && options.maxItems > 0 ? options.maxItems : Number.POSITIVE_INFINITY,
+            startedAt, maxPassMs, maxConsecutiveFailures, consecutiveFailures: 0,
             minConfidence: options.minConfidence ?? "medium",
             bootstrap: publishing && options.inventoryContext?.bootstrapDossiers === true,
             people, exportCache: new ExportCache(),
         };
+        const passYielded = () => ctx.maxPassMs > 0 && result.attempted > 0 && now() - ctx.startedAt >= ctx.maxPassMs;
         let stopped = false;
         for (const task of tasks) {
             if (options.signal?.aborted) {
                 result.interrupted = true;
+                stopped = true;
+                break;
+            }
+            if (passYielded()) {
                 stopped = true;
                 break;
             }
@@ -1614,6 +1637,8 @@ export async function runPeopleShadowPass(options) {
                 result.interrupted = true;
                 break;
             }
+            if (passYielded())
+                break;
             if (await runInteractionTask(ctx, task) !== "next")
                 break;
         }

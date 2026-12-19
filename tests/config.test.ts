@@ -893,7 +893,7 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
     enabled: true, intervalMinutes: 720, voltaireEnabled: true, postmortemsEnabled: true, preAnswerEnabled: true, lookbackDays: 30,
     minRecurrence: 2, lookaheadMinutes: 720, maxVoltairePerRun: 5, maxPostmortemsPerRun: 5, maxPreAnswersPerRun: 3,
     minConfidence: "medium", recallChatTypes: ["channel", "group"], saveDerivedObservations: true, writeDailyLogNotes: true,
-    dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, timeoutMs: 0,
+    dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, minReinvestigateMinutes: 1440, timeoutMs: 0,
   });
   const tuned = { steward: {
     crystals: { enabled: false, intervalMinutes: 30, reclusterMinIntervalMinutes: 0, autoRecluster: false, minClusterSize: 1,
@@ -906,7 +906,7 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
       maxPostmortemsPerRun: 0, maxPreAnswersPerRun: 0, minConfidence: "high", recallChatTypes: ["channel", "group", "direct"],
       saveDerivedObservations: false, writeDailyLogNotes: false,
       dailyLogChatTypes: ["workspace", "channel", "group", "direct"], dailyLogCorpora: ["memory", "knowledge", "sessions", "extracted"],
-      dailyLogMaxSources: 0, timeoutMs: 1 },
+      dailyLogMaxSources: 0, minReinvestigateMinutes: 0, timeoutMs: 1 },
   } };
   const hosted = validate(tuned);
   assert.equal(hosted.ok, true, JSON.stringify(hosted.errors));

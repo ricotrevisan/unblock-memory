@@ -6,7 +6,7 @@ import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import type { QualityCursor } from "./quality-audit.js";
 import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { isProviderWideFailure, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
 
 // Loaded by plain-Node workers and OODA: keep this module free of `openclaw`.
@@ -111,6 +111,10 @@ export type StewardMaintenancePassOptions = {
   maxTasksPerRun?: number;
   maxContextChars?: number;
   timeoutMs?: number;
+  /** Stop model calls after this many consecutive provider-wide failures (`0` = unlimited). */
+  maxConsecutiveFailures?: number;
+  /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
+  maxPassMinutes?: number;
   autoAuditQuality?: boolean;
   auditMaxPagesPerRun?: number;
   leaseMs?: number;
@@ -312,6 +316,19 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     // Phase 2: Drain pending maintenance_tasks (deterministic stale cleanup + model-backed triage/dating).
     const tasks = await abortable(manager.listMaintenanceTasks({ status: "pending", limit: maxTasksPerRun }), signal);
     let modelUnavailable = false;
+    let consecutiveProviderFailures = 0;
+    const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
+    const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
+    const recordModelFailure = (code: Parameters<typeof isProviderWideFailure>[0], detail?: string) => {
+      if (code === "missing_credentials" || code === "auth_denied") {
+        modelUnavailable = true;
+      } else if (isProviderWideFailure(code, detail)) {
+        consecutiveProviderFailures++;
+        if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
+      } else {
+        consecutiveProviderFailures = 0;
+      }
+    };
 
     for (const task of tasks) {
       signal.throwIfAborted();
@@ -357,7 +374,7 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
         continue;
       }
 
-      if (!runner || modelUnavailable) continue;
+      if (!runner || modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs)) continue;
 
       const excerpt = clipText(readResult.text || detailMeta.excerpt || "", maxContextChars);
       const taskHeader = [
@@ -385,9 +402,10 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
         if (!completion.ok) {
           signal.throwIfAborted();
           errors.push(`ambiguous_event_time:${task.id}:${completion.code}`);
-          if (completion.code === "missing_credentials" || completion.code === "auth_denied") modelUnavailable = true;
+          recordModelFailure(completion.code, completion.error);
           continue;
         }
+        consecutiveProviderFailures = 0;
         const v = completion.data;
         const note = sanitizeNote(v.note, "auto-triaged by Steward maintenance consumer");
         if (v.decision === "resolve") {
@@ -440,9 +458,10 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
       if (!completion.ok) {
         signal.throwIfAborted();
         errors.push(`${task.type}:${task.id}:${completion.code}`);
-        if (completion.code === "missing_credentials" || completion.code === "auth_denied") modelUnavailable = true;
+        recordModelFailure(completion.code, completion.error);
         continue;
       }
+      consecutiveProviderFailures = 0;
       const nextStatus = statusFromDecision(completion.data.decision);
       const note = sanitizeNote(completion.data.note, "auto-triaged by Steward maintenance consumer");
       manager.updateMaintenanceTask({ id: task.id, status: nextStatus, note });

@@ -847,3 +847,53 @@ test("daily-log notes list a configurable number of distinct sources (0 = unlimi
   assert.equal(sources(formatVoltaireDailyLogNote(shift, "2026-11-01T00:00:00Z", 0)).length, 4);
   assert.deepEqual(sources(formatVoltaireDailyLogNote(shift, "2026-11-01T00:00:00Z", 1)), ["memory:a.md"]);
 });
+
+test("Voltaire propagates investigation usage, skips repeated failed attempts at identical generations, and honors minReinvestigateMinutes", async t => {
+  const f = fixture(t);
+  f.observe(QUESTION, "Bek loves Adidas.", 3);
+  const { runner } = fakeRunner({ voltaire: () => SHIFTED });
+  const incompleteProbe = investigator(() => ({ status: "incomplete", answer: "", citations: [], usage: { requests: 3, inputTokens: 1200, outputTokens: 200 } }));
+  const r1 = await runOvernightThinkingPass(f.options({ runner, investigate: incompleteProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(incompleteProbe.calls.length, 1);
+  assert.equal(r1.usage?.requests, 3, "investigation usage is billed even when incomplete");
+  assert.equal(r1.usage?.inputTokens, 1200);
+
+  // Scheduled pass at the exact same generations skips the previously failed candidate.
+  f.advance(721 * MINUTE);
+  const r2 = await runOvernightThinkingPass(f.options({ runner, investigate: incompleteProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(incompleteProbe.calls.length, 1, "same generation + confidence skips re-investigating failed candidate");
+  assert.equal(r2.voltaire.skippedUnchanged, 1);
+
+  // minReinvestigateMinutes skips a recently saved observation even when generations advance,
+  // and Phase C pre-answer must NOT bypass that skip and overwrite the observation without a Voltaire diff.
+  const f2 = fixture(t);
+  f2.observe(QUESTION, "Bek loves Adidas.", 3, START - 60 * MINUTE);
+  f2.recallQuery(QUESTION, START - 2 * DAY);
+  f2.recallQuery(QUESTION, START - DAY);
+  const freshProbe = investigator(() => ({ answer: "Bek wears Nike.", usage: { requests: 2, inputTokens: 800 } }));
+  const r3 = await runOvernightThinkingPass(f2.options({ runner, investigate: freshProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: true, getCollectionGenerations: () => ({ notes: 4 }), minReinvestigateMinutes: 1440 }));
+  assert.equal(freshProbe.calls.length, 0, "observation created < 24h ago is skipped by both Voltaire and pre-answer");
+  assert.equal(r3.voltaire.skippedUnchanged, 1);
+
+  // Transient failures (e.g. timed_out) must NOT suppress retries on the next scheduled pass.
+  const f3 = fixture(t);
+  f3.observe(QUESTION, "Bek loves Adidas.", 3);
+  let attemptCount = 0;
+  const flakyProbe = investigator(() => {
+    attemptCount++;
+    return attemptCount === 1
+      ? { status: "timed_out", answer: "", citations: [] }
+      : { answer: "Bek wears Puma." };
+  });
+  await runOvernightThinkingPass(f3.options({ runner, investigate: flakyProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(attemptCount, 1);
+  f3.advance(721 * MINUTE);
+  const r4 = await runOvernightThinkingPass(f3.options({ runner, investigate: flakyProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(attemptCount, 2, "transient timed_out failure is retried on next scheduled pass");
+  assert.equal(r4.voltaire.shifts, 1);
+});

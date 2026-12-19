@@ -564,7 +564,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
           });
           if (upsert.action !== "unchanged") { counts.extracted++; changed++; }
         }
-        workStore.stageArtifact(held, { stage: "watermark", now: at, preserveStrikes: changed === 0, artifactJson: JSON.stringify({
+        workStore.stageArtifact(held, { stage: "watermark", now: at, preserveStrikes: true, artifactJson: JSON.stringify({
           schemaVersion: 1, lastCapturedAtMs: watermark.lastCapturedAtMs, sessionMaxSeq,
           ...(Object.keys(sessionPartial).length ? { sessionPartial } : {}),
           resumeAtMs: windowStart,
@@ -591,10 +591,10 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
       workStore.withFence(held, () => {
         const nextArtifactJson = JSON.stringify(captured);
         if (madeProgress || nextArtifactJson !== held.artifactJson) {
-          workStore.stageArtifact(held, { stage: "watermark", artifactJson: nextArtifactJson, now: now(), preserveStrikes: !madeProgress });
+          workStore.stageArtifact(held, { stage: "watermark", artifactJson: nextArtifactJson, now: now(), preserveStrikes: true });
         }
       });
-      return release("failed", modelError, madeProgress);
+      return release("failed", modelError);
     }
     finish(captured, yielded ? retryDueAt() : targetDueAt);
     return result({ status: !excerpts.length || (yielded && processedBuckets === 0) ? "empty" : "completed" });
@@ -604,10 +604,10 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
       ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));
   } finally { fence.stopHeartbeat(); }
 
-  function release(status: "aborted" | "failed", reason = "aborted", madeProgress = false): ExpectationsPassResult {
+  function release(status: "aborted" | "failed", reason = "aborted"): ExpectationsPassResult {
     if (claim) {
       nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs: baseRetryMs,
-        priorStrikes: madeProgress ? undefined : priorStrikes, usage, now }) ?? nextDueAt;
+        priorStrikes, usage, now }) ?? nextDueAt;
       claim = undefined;
     }
     return result(status === "aborted" ? { status } : { status, reason });

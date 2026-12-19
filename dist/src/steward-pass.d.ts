@@ -56,5 +56,14 @@ export declare function releaseScheduledAttempt(workStore: WorkStore, claim: Wor
     usage: StewardUsage | undefined;
     now: () => number;
 }): number | undefined;
+/**
+ * Whether a scheduled `mode='run'` failure should increment consecutive strikes for exponential backoff.
+ * Provider timeouts (including Cloudflare 524 / 504 / 408), context overflows, malformed output, budget exhaustion
+ * and persistent provider errors back off; graceful aborts, missing credentials, auth denials, short-lived transient
+ * provider blips and local filesystem guards stay at 0 strikes.
+ */
+export declare function isStrikeableScheduledFailure(reason: string): boolean;
+/** Exponential retry timestamp for scheduled `mode='run'` stewards: baseDelayMs * 2^strikes, capped at maxBackoffMs (default 6h). */
+export declare function scheduledRetryDueAt(nowMs: number, baseDelayMs: number, consecutiveStrikes: number, maxBackoffMs?: number): number;
 /** Sums two completion receipts; a token or cost field appears once either side reported it. */
 export declare function mergeCompletionUsage(total: StewardUsage | undefined, next: StewardUsage): StewardUsage;

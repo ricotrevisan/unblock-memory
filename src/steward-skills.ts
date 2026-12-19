@@ -18,7 +18,7 @@ import {
   type SkillProposalUpsertResult, type SkillReplayMetrics, type SkillSource,
 } from "./skill-proposals-store.js";
 import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
-import type { StewardCompleteResult, StewardRunner, StewardUsage } from "./steward-runner.js";
+import { isProviderWideFailure, type StewardCompleteResult, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
 
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
@@ -144,6 +144,10 @@ export type StewardSkillsPassOptions = {
   newSkillMinBrightness?: number;
   coverageMinOverlap?: number;
   timeoutMs?: number;
+  /** Stop model calls after this many consecutive provider-wide failures (`0` = unlimited). */
+  maxConsecutiveFailures?: number;
+  /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
+  maxPassMinutes?: number;
   /**
    * Configured skills sources (root + glob): catalog skills outside them are skipped before any model spend, with the
    * same admission check `skill-apply` enforces. Absent = every catalog skill is considered.
@@ -968,22 +972,38 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
     const gates: ReplayGates = { minRecallGainPp, maxFalseActivationPp, maxCriticalRegressions, minPositivesEvaluated,
       minNegativesEvaluated, minSamplesEvaluated: minSamplesPerSkill, maxReplayFailureRate };
     const drafts: SkillProposalInput[] = [];
+    const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
+    const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
+    let consecutiveProviderFailures = 0;
+    let modelUnavailable = false;
     const complete = async <T>(purpose: string, schema: CompleteSchema, systemPrompt: string, userPrompt: string) => {
       const completion = await abortable(runner!.complete<T>({ purpose: `${SKILLS_WORK_KIND}:${purpose}`, schema,
         systemPrompt, userPrompt, timeoutMs, signal }), signal);
       usage = mergeCompletionUsage(usage, completion.usage);
       modelCalls++;
-      if (!completion.ok) signal.throwIfAborted();
+      if (!completion.ok) {
+        signal.throwIfAborted();
+        if (completion.code === "missing_credentials" || completion.code === "auth_denied") {
+          modelUnavailable = true;
+        } else if (isProviderWideFailure(completion.code, completion.error)) {
+          consecutiveProviderFailures++;
+          if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
+        } else {
+          consecutiveProviderFailures = 0;
+        }
+      } else {
+        consecutiveProviderFailures = 0;
+      }
       return completion;
     };
-    let modelUnavailable = false;
     const modelFailed = (kind: SkillProposalKind, name: string, code: string) => {
       errors.push(`${kind}:${name}:${code}`);
       if (code === "missing_credentials" || code === "auth_denied") modelUnavailable = true;
     };
+    const isModelUnavailable = () => modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs);
 
     const ctx: SkillsPhaseContext = { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars,
-      maxSkillBodyChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable: () => modelUnavailable, modelDescription,
+      maxSkillBodyChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable, modelDescription,
       attempted, drafts, rejected, errors };
     if (enableDescriptionOptimizer && runner && skills.length) {
       await runDescriptionOptimizerPhase(ctx, {

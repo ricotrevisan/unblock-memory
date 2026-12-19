@@ -28,11 +28,13 @@ export type WhispererContribution = {
         appendContext: string;
         telemetry?: WhispererTurnOutcome;
     } | undefined;
+    /** Invoked if the aggregate prompt cap drops this contribution before `finalize()`. */
+    onDrop?: () => void;
 };
 /** Direct calls lack a dispatcher surface, so only the host's user trigger admits them. */
 export declare function hasWhispererTrigger(trigger: Parameters<PromptHook>[1]["trigger"], surface?: WhispererSurface): boolean;
-/** Attaches a non-enumerable `finalize` hook onto a whisperer contribution. */
-export declare function withFinalize<T extends Partial<WhispererContribution>>(result: T, finalize: NonNullable<WhispererContribution["finalize"]>): T;
+/** Attaches a non-enumerable `finalize` (and optional `onDrop`) hook onto a whisperer contribution. */
+export declare function withFinalize<T extends Partial<WhispererContribution>>(result: T, finalize: NonNullable<WhispererContribution["finalize"]>, onDrop?: NonNullable<WhispererContribution["onDrop"]>): T;
 /** Wraps a replayed contribution's `finalize` so a late host abort suppresses delivery. */
 export declare function guardReplayFinalize<T extends {
     finalize?: WhispererContribution["finalize"];
@@ -63,8 +65,8 @@ export type WhispererTurnObserver = (event: Parameters<PromptHook>[0], context: 
  */
 export type WhispererTurnPin = (context: Parameters<PromptHook>[1]) => () => void;
 /** One host contribution keeps every whisperer after the user in a stable order; safety stays closest to the reply. */
-export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential): void;
-export declare function createWhispererPrompt(logger: Pick<OpenClawPluginApi["logger"], "warn">, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential): (surface: WhispererSurface, event: Parameters<PromptHook>[0], context: PromptContext, deadline?: AbortSignal) => Promise<{
+export declare function registerWhispererPrompt(api: OpenClawPluginApi, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential, maxInjectedChars?: number): void;
+export declare function createWhispererPrompt(logger: Pick<OpenClawPluginApi["logger"], "warn">, whisperers: Partial<Record<WhispererName, WhispererPrompt>>, triggers: WhispererTriggersConfig, observeTurn?: WhispererTurnObserver, pinTurn?: WhispererTurnPin, credentialForBuild?: () => PromptCredential, maxInjectedChars?: number): (surface: WhispererSurface, event: Parameters<PromptHook>[0], context: PromptContext, deadline?: AbortSignal) => Promise<{
     appendContext: string;
     delivered: {
         name: "people" | "myTurn" | "expectations" | "memory" | "skill" | "safety";

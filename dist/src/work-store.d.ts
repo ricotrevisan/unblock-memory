@@ -108,6 +108,7 @@ export declare class WorkStore {
         preserveDueAt?: boolean;
         usageJson?: string | null;
         keepArtifact?: boolean;
+        strikes?: number;
         now?: number;
     }, domainFn: (db: DatabaseSync) => T): T;
     /**

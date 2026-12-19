@@ -1,6 +1,6 @@
 import type { MaintenanceStatus, MaintenanceTask, TemporalBasis } from "./curation.js";
 import type { QualityCursor } from "./quality-audit.js";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
 export declare const MAINTENANCE_KIND = "steward_maintenance";
 export declare const MAINTENANCE_DEFAULTS: {
@@ -83,6 +83,10 @@ export type StewardMaintenancePassOptions = {
     maxTasksPerRun?: number;
     maxContextChars?: number;
     timeoutMs?: number;
+    /** Stop model calls after this many consecutive provider-wide failures (`0` = unlimited). */
+    maxConsecutiveFailures?: number;
+    /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
+    maxPassMinutes?: number;
     autoAuditQuality?: boolean;
     auditMaxPagesPerRun?: number;
     leaseMs?: number;

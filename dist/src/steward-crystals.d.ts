@@ -1,6 +1,6 @@
 import { Type, type Static } from "typebox";
 import type { MemoryAnalysisSummary, MemoryClusterDetail, MemoryClusterList, MemoryClusterSort } from "./analysis.js";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import type { WorkStore } from "./work-store.js";
 export declare const CRYSTALS_KIND = "memory_crystals";
@@ -82,6 +82,10 @@ export type CrystalsPassOptions = {
     ltmPromoteMinHits?: number;
     allowedCorpora?: readonly string[];
     timeoutMs?: number;
+    /** Stop model calls after this many consecutive provider-wide failures (`0` = unlimited). */
+    maxConsecutiveFailures?: number;
+    /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
+    maxPassMinutes?: number;
     /**
      * Let high-salience (Flashbulb) evidence take a bounded share of member slots and nudge the synthesis order. Off: the
      * representative sample only, and no salience is read.
