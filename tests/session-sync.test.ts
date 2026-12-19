@@ -992,10 +992,20 @@ test("manifest revision is a scalar lookup: receipt-only rows read 0, each manif
     assert.equal(state.revision(), 0);
     state.writeReceipt({ status: "running", phase: "queued", startedAt: "2026-11-29T00:00:00.000Z", attempt: 1 });
     assert.equal(state.revision(), 0, "a receipt without a manifest is not a manifest revision");
+    assert.equal(db.prepare("SELECT receipt_json FROM session_sync_state WHERE agent_id=?").get("main"), undefined,
+      "receipt writes live in session_sync_receipts, never touching the multi-MB manifest row");
+    assert.equal(state.readReceipt()?.status, "running");
     const manifest = state.readManifest();
     state.writeManifest(manifest);
     state.writeManifest(manifest);
     assert.equal(state.revision(), 2);
+    // Simulate a legacy upgrade where a receipt still sits in session_sync_state.receipt_json: schema init migrates it.
+    db.exec("DROP TABLE session_sync_receipts");
+    db.prepare("UPDATE session_sync_state SET receipt_json=? WHERE agent_id=?")
+      .run(JSON.stringify({ status: "running", phase: "indexing", startedAt: "2026-11-29T00:00:00.000Z", attempt: 2 }), "main");
+    const migrated = new SessionSyncState(db, "main");
+    assert.equal(migrated.readReceipt()?.status, "running");
+    assert.equal(db.prepare("SELECT receipt_json FROM session_sync_state WHERE agent_id=?").get("main")?.receipt_json, null);
     assert.equal(new SessionSyncState(db, "other").revision(), 0);
     // The scalar revision check must stay index-only so multi-MB manifest_json overflow pages are never walked.
     const query = "EXPLAIN QUERY PLAN SELECT revision FROM session_sync_state INDEXED BY idx_session_sync_state_revision WHERE agent_id=?";

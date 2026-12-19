@@ -82,6 +82,11 @@ export declare class FleetCommonsReader {
     close(): void;
 }
 /**
+ * Reusable single-snapshot Fleet Commons citation verifier: hoists table/policy/statement setup and memoizes
+ * entry hygiene/expiry checks per `(id, revision)` across a call.
+ */
+export declare function createFleetCitationChecker(db: DatabaseSync, nowMs: number, allowExpired?: boolean): (sources: readonly string[]) => boolean;
+/**
  * Whether every Fleet Commons entry cited in `sources` is still cached at that revision and unexpired at `nowMs` (unless
  * the last sync ran with `allowExpired`). Expiry never moves a collection generation, so cached syntheses check this too.
  */

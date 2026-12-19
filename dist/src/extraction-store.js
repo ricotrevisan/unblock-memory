@@ -94,14 +94,26 @@ function selectRecords(db, sessionId, paths, page) {
     const keys = recordKeys(paths);
     if (keys && !keys.length)
         return [];
-    return db.prepare(`SELECT m.*,s.metadata FROM extracted_memories m JOIN extraction_sessions s USING(session_id)
+    const rows = db.prepare(`SELECT m.*,s.metadata FROM extracted_memories m JOIN extraction_sessions s USING(session_id)
     WHERE status='active' ${sessionId === undefined ? "" : "AND session_id=?"}
     ${keys ? `AND (m.id,m.revision) IN (VALUES ${keys.map(() => "(?,?)").join(",")})` : ""}
     ${page?.after ? "AND (m.observed_at,m.id)>(?,?)" : ""}
     ORDER BY m.observed_at,m.id${page ? " LIMIT ?" : ""}`)
-        .all(...(sessionId === undefined ? [] : [sessionId]), ...(keys?.flat() ?? []), ...(page?.after ? [page.after.observedAt, page.after.id] : []), ...(page ? [page.limit] : []))
-        .map(r => ({ id: String(r.id), revision: Number(r.revision), text: String(r.text), sessionId: String(r.session_id),
-        observedAt: Number(r.observed_at), evidence: JSON.parse(String(r.evidence)), metadata: JSON.parse(String(r.metadata)), judgment: JSON.parse(String(r.judgment)) }));
+        .all(...(sessionId === undefined ? [] : [sessionId]), ...(keys?.flat() ?? []), ...(page?.after ? [page.after.observedAt, page.after.id] : []), ...(page ? [page.limit] : []));
+    const metadataBySession = new Map();
+    const parseMetadata = (sid, raw) => {
+        let parsed = metadataBySession.get(sid);
+        if (parsed === undefined) {
+            parsed = JSON.parse(String(raw));
+            metadataBySession.set(sid, parsed);
+        }
+        return parsed;
+    };
+    return rows.map(r => {
+        const sid = String(r.session_id);
+        return { id: String(r.id), revision: Number(r.revision), text: String(r.text), sessionId: sid,
+            observedAt: Number(r.observed_at), evidence: JSON.parse(String(r.evidence)), metadata: parseMetadata(sid, r.metadata), judgment: JSON.parse(String(r.judgment)) };
+    });
 }
 /**
  * Search hot path: one read-only connection, no DDL and no writable open. A store the worker never initialized
@@ -114,11 +126,24 @@ export function readExtractedKeys(path, options = {}) {
     const keys = recordKeys(options.paths);
     if (keys && !keys.length)
         return [];
-    return withReadOnly(path, options.busyTimeoutMs, [], db => !hasAnchorSchema(db) ? [] : db.prepare(`SELECT m.id,m.revision,s.metadata
-    FROM extracted_memories m JOIN extraction_sessions s USING(session_id) WHERE status='active'
-    ${keys ? "AND (m.id,m.revision) IN (SELECT value->>0, CAST(value->>1 AS INTEGER) FROM json_each(?))" : ""}
-    ORDER BY observed_at,id`).all(...(keys ? [JSON.stringify(keys)] : []))
-        .map(r => ({ id: String(r.id), revision: Number(r.revision), metadata: JSON.parse(String(r.metadata)) })));
+    return withReadOnly(path, options.busyTimeoutMs, [], db => {
+        if (!hasAnchorSchema(db))
+            return [];
+        const rows = db.prepare(`SELECT m.id,m.revision,m.session_id,s.metadata
+      FROM extracted_memories m JOIN extraction_sessions s USING(session_id) WHERE status='active'
+      ${keys ? "AND (m.id,m.revision) IN (SELECT value->>0, CAST(value->>1 AS INTEGER) FROM json_each(?))" : ""}
+      ORDER BY observed_at,id`).all(...(keys ? [JSON.stringify(keys)] : []));
+        const metadataBySession = new Map();
+        return rows.map(r => {
+            const sid = String(r.session_id);
+            let metadata = metadataBySession.get(sid);
+            if (metadata === undefined) {
+                metadata = JSON.parse(String(r.metadata));
+                metadataBySession.set(sid, metadata);
+            }
+            return { id: String(r.id), revision: Number(r.revision), metadata };
+        });
+    });
 }
 /** Constant-size identity of the active publication input, changed atomically with the facts. */
 export function readExtractedRevision(source) {

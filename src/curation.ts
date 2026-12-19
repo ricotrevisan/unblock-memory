@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { immediateTransaction, openMemoryDatabase } from "./memory-database.js";
+import { immediateTransaction, inTransaction, openMemoryDatabase } from "./memory-database.js";
 import type { QualityJudgment } from "./decision-ranking.js";
 
 const TEMPORAL_BASES = ["path", "frontmatter", "session", "agent_verified"] as const;
@@ -196,6 +196,10 @@ export class CurationStore {
   cacheQualityJudgment(key: string, judgment: QualityJudgment): void {
     this.#db.prepare("INSERT OR REPLACE INTO quality_judgments(cache_key, noise, evidence) VALUES (?, ?, ?)")
       .run(key, judgment.noise, judgment.evidence);
+  }
+
+  inTransaction<T>(fn: () => T): T {
+    return inTransaction(this.#db, fn);
   }
 
   annotations(): TemporalAnnotation[] {

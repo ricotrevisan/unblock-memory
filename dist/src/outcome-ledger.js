@@ -285,6 +285,23 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
     /** Returns null for a memory candidate the model never saw (not delivered and not read): it is not an exposure. */
     const byRun = new Map();
     const bySession = new Map();
+    // Adjacent exposures from the same turn share identical lookup binds: single-slot last-key memos preserve exact SQLite results.
+    const lastMemo = () => {
+        let lastKey;
+        let lastVal;
+        return (key, compute) => {
+            if (key === lastKey)
+                return lastVal;
+            lastVal = compute();
+            lastKey = key;
+            return lastVal;
+        };
+    };
+    const memoResolveSession = lastMemo();
+    const memoNextTurn = lastMemo();
+    const memoAudit = lastMemo();
+    const memoGrade = lastMemo();
+    const memoBaseline = lastMemo();
     return async (exposure) => {
         const { kind, subject, at, run } = exposure;
         const through = Math.min(observedThrough, at + windowMs);
@@ -294,9 +311,7 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
         }
         const intents = run ? byRun.get(run)?.filter(intent => intent.updatedAt >= at && intent.updatedAt <= through) : undefined;
         const intentSessions = new Set(intents?.map(intent => intent.sessionId));
-        const session = exposure.session ?? (run ? stringOrNull(resolveSession?.get({
-            agent: agentId, run, from: at - windowMs, through,
-        })?.session) : null) ?? (intentSessions.size === 1 ? [...intentSessions][0] : null);
+        const session = exposure.session ?? (run ? memoResolveSession(JSON.stringify([agentId, run, at - windowMs, through]), () => stringOrNull(resolveSession?.get({ agent: agentId, run, from: at - windowMs, through })?.session)) : null) ?? (intentSessions.size === 1 ? [...intentSessions][0] : null);
         if (session && readTranscript && !bySession.has(session)) {
             const result = await readTranscript({ sessionId: session, from, through: observedThrough });
             bySession.set(session, "branch" in result ? result.branch : undefined);
@@ -311,9 +326,7 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
         checkBranch?.();
         const nextUser = branch ? firstAtOrAfter(branch.users, at + 1, value => value) : undefined;
         const boundary = nextUser !== undefined && nextUser <= through ? nextUser : Infinity;
-        const nextObserved = session && through >= at ? nextTurn?.get({
-            agent: agentId, session, run, from: at, through,
-        })?.at : null;
+        const nextObserved = session && through >= at ? memoNextTurn(JSON.stringify([agentId, session, run, at, through]), () => nextTurn?.get({ agent: agentId, session, run, from: at, through })?.at) : null;
         const firstBoundary = Math.min(typeof nextObserved === "number" ? nextObserved : Infinity, boundary ?? Infinity);
         const following = Number.isFinite(firstBoundary) ? firstBoundary : null;
         const stop = typeof following === "number" ? following - 1 : through;
@@ -322,14 +335,18 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
         if (kind === "memory_hit" && !exposure.delivered && !read)
             return null;
         const opened = kind === "skill" && !!matchOpen?.get({ ...match, sessionKey: exposure.sessionKey });
-        const episode = session ? audit?.get({ cohort: options.responseCohort, session, from: at, through: stop }) : undefined;
+        const episode = session && audit ? memoAudit(JSON.stringify([options.responseCohort, session, at, stop]), () => audit.get({ cohort: options.responseCohort, session, from: at, through: stop })) : undefined;
         const response = parseResponse(episode?.result);
         // Inside Out grades the human reply, not the assistant answer. It can arrive at the
         // next turn's start, but must not come from a subsequent exchange.
-        const current = session ? grade?.get({ session, from: Math.max(at + 1, Number(episode?.episode_at ?? at) + 1),
-            through: typeof following === "number" ? following : through,
-            person: kind === "person_whisper" ? subject : null, sender: exposure.sender,
-            provider: exposure.provider, account: exposure.account }) : undefined;
+        const gradeFrom = Math.max(at + 1, Number(episode?.episode_at ?? at) + 1);
+        const gradeThrough = typeof following === "number" ? following : through;
+        const gradePerson = kind === "person_whisper" ? subject : null;
+        const current = session && grade ? memoGrade(JSON.stringify([session, gradeFrom, gradeThrough, gradePerson, exposure.sender, exposure.provider, exposure.account]), () => grade.get({
+            session, from: gradeFrom, through: gradeThrough,
+            person: gradePerson, sender: exposure.sender,
+            provider: exposure.provider, account: exposure.account,
+        })) : undefined;
         let insideOutDelta = null;
         let insideOutValence = null;
         let insideOutIntensity = null;
@@ -338,10 +355,11 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
         if (current && baseline && typeof current.valence === "number") {
             insideOutValence = current.valence;
             insideOutIntensity = typeof current.intensity === "number" ? current.intensity : null;
-            const history = baseline.get({
+            const since = lookbackMs ? at - lookbackMs : Number.MIN_SAFE_INTEGER;
+            const history = memoBaseline(JSON.stringify([current.person_id, current.human_key, current.rubric, since, at, current.interaction_id]), () => baseline.get({
                 person: current.person_id, human: current.human_key, rubric: current.rubric,
-                since: lookbackMs ? at - lookbackMs : Number.MIN_SAFE_INTEGER, before: at, interaction: current.interaction_id,
-            });
+                since, before: at, interaction: current.interaction_id,
+            }));
             baselineCount = Number(history.n);
             if (baselineCount >= (options.baselineMinInteractions ?? DEFAULTS.insideOut.defaultBaselineMinInteractions)) {
                 const mean = Number(history.mean);

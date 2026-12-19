@@ -387,22 +387,54 @@ function citedFleetEntry(source) {
     return match ? { id: match[1], revision: Number(match[2]) } : undefined;
 }
 /**
+ * Reusable single-snapshot Fleet Commons citation verifier: hoists table/policy/statement setup and memoizes
+ * entry hygiene/expiry checks per `(id, revision)` across a call.
+ */
+export function createFleetCitationChecker(db, nowMs, allowExpired) {
+    let initialized = false;
+    let hasEntries = false;
+    let effectiveAllowExpired = false;
+    let allowed;
+    let lookup;
+    const verdicts = new Map();
+    const ensureInit = () => {
+        if (initialized)
+            return;
+        initialized = true;
+        hasEntries = tableExists(db, "fleet_commons_entries");
+        if (!hasEntries)
+            return;
+        effectiveAllowExpired = allowExpired ?? (tableExists(db, "fleet_commons_meta") && readMeta(db, "allow_expired") === "1");
+        allowed = servableEntry(db);
+        lookup = db.prepare("SELECT * FROM fleet_commons_entries WHERE id=? AND revision=?");
+    };
+    return (sources) => {
+        const cited = sources.flatMap(source => citedFleetEntry(source) ?? []);
+        if (!cited.length)
+            return true;
+        ensureInit();
+        if (!hasEntries)
+            return false;
+        return cited.every(({ id, revision }) => {
+            const key = `${id}\0${revision}`;
+            const cached = verdicts.get(key);
+            if (cached !== undefined)
+                return cached;
+            const row = lookup.get(id, revision);
+            const ok = row !== undefined
+                && (effectiveAllowExpired || row.expires_at_ms === null || Number(row.expires_at_ms) > nowMs)
+                && allowed(decodeEntry(row));
+            verdicts.set(key, ok);
+            return ok;
+        });
+    };
+}
+/**
  * Whether every Fleet Commons entry cited in `sources` is still cached at that revision and unexpired at `nowMs` (unless
  * the last sync ran with `allowExpired`). Expiry never moves a collection generation, so cached syntheses check this too.
  */
 export function fleetCitationsActive(db, sources, nowMs, allowExpired) {
-    const cited = sources.flatMap(source => citedFleetEntry(source) ?? []);
-    if (!cited.length)
-        return true;
-    if (!tableExists(db, "fleet_commons_entries"))
-        return false;
-    allowExpired ??= tableExists(db, "fleet_commons_meta") && readMeta(db, "allow_expired") === "1";
-    const allowed = servableEntry(db);
-    const lookup = db.prepare("SELECT * FROM fleet_commons_entries WHERE id=? AND revision=?");
-    return cited.every(({ id, revision }) => {
-        const row = lookup.get(id, revision);
-        return row !== undefined && (allowExpired || row.expires_at_ms === null || Number(row.expires_at_ms) > nowMs) && allowed(decodeEntry(row));
-    });
+    return createFleetCitationChecker(db, nowMs, allowExpired)(sources);
 }
 /** Recheck selected syntheses at delivery, using the running plugin's policy rather than the previous sync's. */
 export function filterActiveFleetCitations(path, items, sources, allowExpired) {
@@ -412,7 +444,10 @@ export function filterActiveFleetCitations(path, items, sources, allowExpired) {
         return [...items];
     const now = Date.now();
     try {
-        return withReadDb(path, nonFleet(), db => candidates.filter(candidate => fleetCitationsActive(db, candidate.sources, now, allowExpired)).map(({ item }) => item));
+        return withReadDb(path, nonFleet(), db => {
+            const check = createFleetCitationChecker(db, now, allowExpired);
+            return candidates.filter(candidate => check(candidate.sources)).map(({ item }) => item);
+        });
     }
     catch {
         // A cache that cannot be verified must not suppress unrelated syntheses.

@@ -31,6 +31,7 @@ type StewardMemoryManager = {
         offset?: number;
         sort?: MemoryClusterSort;
     }): Promise<MemoryClusterDetail>;
+    withClusterReader?<T>(fn: () => Promise<T>): Promise<T>;
     recluster(options?: undefined, signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
     getCollectionGenerations(corpora?: readonly string[]): Promise<Record<string, number>>;
     currentCollectionGenerations?(corpora: readonly string[]): Record<string, number> | undefined;

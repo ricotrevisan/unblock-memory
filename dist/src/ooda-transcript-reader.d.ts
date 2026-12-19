@@ -2,11 +2,17 @@ import type { ActiveBranchSnapshot, CanonicalEvent, PublicOodaTranscriptReader }
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
 export type OodaBranch = Omit<ActiveBranchSnapshot, "events">;
 export declare class OodaTranscriptSource {
+    #private;
     readonly reader: PublicOodaTranscriptReader;
     private readonly dbPath;
     private constructor();
     static open({ moduleUrl, dbPath }: OodaTranscriptSourceDescriptor): Promise<OodaTranscriptSource>;
     listSessions(): import("@unblocklabs/ooda-sdk").SessionRecord[];
+    /**
+     * Session-level prefilter: returns every session_id that has at least one event with `occurred_at` in `[from, through)`.
+     * Strict superset of active-branch sessions in that window; returns `null` if preview DB is unavailable.
+     */
+    activeWindowSessionIds(from: number, through: number): Set<string> | null;
     branchMetadata(sessionId: string): OodaBranch | null;
     isCurrent(branch: OodaBranch, allowArchived?: boolean): boolean;
     /** Full active prefix, including tool calls and compactions omitted from readVisibleDelta. */
@@ -17,7 +23,7 @@ export declare class OodaTranscriptSource {
         afterSeq?: number;
         allowArchived?: boolean;
     }): "oversized" | "unreadable" | "stale" | "ready";
-    /** Exact owed activity without reading any payload, including archived branches. */
+    /** Exact owed activity without reading any payload, including archived branches. Returns `null` if preview DB is unavailable. */
     windowActivity(branch: OodaBranch, afterSeq: number, from: number, through: number): {
         latestSeq: number;
         earliestAt: number;

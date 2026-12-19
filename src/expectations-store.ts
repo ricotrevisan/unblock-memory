@@ -366,10 +366,25 @@ export function ensureExpectationsSchema(db: DatabaseSync): void {
     if (version !== undefined && version !== EXPECTATIONS_SCHEMA_VERSION) throw new Error("Unsupported expectations schema version");
     return version === EXPECTATIONS_SCHEMA_VERSION && columnExists(db, TABLE, "revision") &&
       columnExists(db, TABLE, "last_evidence_at_ms") &&
+      tableExists(db, "expectations_revision") &&
       db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?").get(RESOLVED_SOURCE_INDEX) !== undefined;
   };
   ensureSchemaUnderWriteLock(db, ready, () => {
     db.exec(EXPECTATIONS_SCHEMA);
+    db.exec(`CREATE TABLE IF NOT EXISTS expectations_revision (
+      id INTEGER PRIMARY KEY CHECK(id = 1),
+      rev INTEGER NOT NULL DEFAULT 0
+    ) STRICT;
+    INSERT OR IGNORE INTO expectations_revision (id, rev) VALUES (1, 0);
+    CREATE TRIGGER IF NOT EXISTS trg_expectations_rev_ins AFTER INSERT ON expectations BEGIN
+      UPDATE expectations_revision SET rev = rev + 1 WHERE id = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_expectations_rev_del AFTER DELETE ON expectations BEGIN
+      UPDATE expectations_revision SET rev = rev + 1 WHERE id = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_expectations_rev_upd AFTER UPDATE ON expectations BEGIN
+      UPDATE expectations_revision SET rev = rev + 1 WHERE id = 1;
+    END;`);
     if (!columnExists(db, TABLE, "revision")) db.exec("ALTER TABLE expectations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     if (!columnExists(db, TABLE, "last_evidence_at_ms")) db.exec("ALTER TABLE expectations ADD COLUMN last_evidence_at_ms INTEGER");
     db.prepare("INSERT INTO memory_schema VALUES (?,?) ON CONFLICT(component) DO UPDATE SET version=excluded.version")
@@ -704,6 +719,14 @@ function expireStaleExpectations(db: DatabaseSync, agentId: string, nowMs: numbe
 function syncPeopleTodos(db: DatabaseSync, agentId: string, nowMs: number, result: DeterministicSyncResult): void {
   result.peopleTodos.skipped = false;
   const hasPeople = tableExists(db, "people");
+  const injectableCache = new Map<string, boolean>();
+  const isInjectable = (personId: string): boolean => {
+    const cached = injectableCache.get(personId);
+    if (cached !== undefined) return cached;
+    const value = personInjectable(db, hasPeople, personId);
+    injectableCache.set(personId, value);
+    return value;
+  };
   for (const row of db.prepare(`SELECT t.id, t.kind, t.context_json, t.first_seen_at, t.last_seen_at, t.occurrence_count,
         e.id AS expectation_id, e.status AS expectation_status, e.resolution_evidence_json AS resolution_evidence
       FROM people_todos t LEFT JOIN expectations e ON e.agent_id=? AND e.dedup_key = '${PEOPLE_TODO_PREFIX}' || t.id
@@ -712,7 +735,7 @@ function syncPeopleTodos(db: DatabaseSync, agentId: string, nowMs: number, resul
     const fields = todoFields(kind, row.context_json);
     // Admin hygiene todos and todos about a soft-deleted / injection-disabled person never become expectations.
     const reason = isAdministrativePeopleTodo(kind) ? "administrative"
-      : fields.personId && !personInjectable(db, hasPeople, fields.personId) ? "person_not_injectable" : undefined;
+      : fields.personId && !isInjectable(fields.personId) ? "person_not_injectable" : undefined;
     if (reason) {
       if (row.expectation_status === "open" && resolveExpectation(db, {
         id: String(row.expectation_id), agentId, status: "dismissed", resolutionNote: `People todo suppressed (${reason})`,
@@ -737,8 +760,8 @@ function syncPeopleTodos(db: DatabaseSync, agentId: string, nowMs: number, resul
     else if (upsert.action !== "unchanged") result.peopleTodos.upserted++;
   }
   for (const row of db.prepare(`SELECT e.id AS id, t.id AS todo_id, t.resolved_at AS resolved_at, t.resolution_note AS note
-      FROM expectations e JOIN people_todos t ON e.dedup_key = '${PEOPLE_TODO_PREFIX}' || t.id
-      WHERE e.agent_id=? AND e.status='open' AND e.source_kind='people_todo' AND t.status='resolved'`).all(agentId)) {
+      FROM expectations e CROSS JOIN people_todos t ON t.id = substr(e.dedup_key, ${PEOPLE_TODO_PREFIX.length + 1})
+      WHERE e.agent_id=? AND e.status='open' AND e.source_kind='people_todo' AND e.dedup_key GLOB '${PEOPLE_TODO_PREFIX}*' AND t.status='resolved'`).all(agentId)) {
     const parsed = typeof row.resolved_at === "string" ? Date.parse(row.resolved_at) : Number.NaN;
     if (resolveExpectation(db, {
       id: String(row.id), agentId, status: "kept", surpriseScore: 0,

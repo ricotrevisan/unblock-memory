@@ -259,6 +259,21 @@ export declare class PeopleStore {
     getDossierBlurb(personId: string): string | undefined;
     softDeletePerson(personId: string): Person | undefined;
     restorePerson(personId: string): Person | undefined;
+    /** Run multiple store writes in a single transaction to avoid per-row `synchronous=FULL` fsyncs. */
+    inTransaction<T>(fn: () => T): T;
+    /**
+     * Read-only indexed lookup of active, injectable people who hold at least one active non-bot identity in the
+     * caller's exact `(provider, accountId)` scope (case-insensitive). Returns people in `last_seen_at DESC, id` order
+     * with their matching identities in `(provider, account_scope, external_id)` order so callers can apply JS
+     * Unicode-safe matching without N+1 `listIdentities(person.id)` queries.
+     */
+    iterateScopedPeople(origin: {
+        provider: string;
+        accountId: string;
+    }): Iterable<{
+        person: Person;
+        identities: PersonIdentity[];
+    }>;
     resolveTodoByKey(deduplicationKey: string, note?: string): PeopleTodo | undefined;
     upsertTodo(input: {
         deduplicationKey: string;

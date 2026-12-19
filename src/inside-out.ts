@@ -156,6 +156,7 @@ export function* interactions(source: InsideOutSource, budget: number, cached: (
   syntheticInput?: SyntheticInputFilterConfig, purged: (sessionId: string, messageId: string) => boolean = () => false,
   strip = stripOodaReasoning) {
   let history: Message[] = [], thread: string | undefined;
+  const messageCosts = new WeakMap<Message, number>();
   const classify = userTurnClassifier(syntheticInput, strip);
   const events = source.events.filter(e => e.type === "message" || e.type === "reset");
   // Queued humans may be persisted after a later assistant answer. Unknown times retain source order.
@@ -203,9 +204,14 @@ export function* interactions(source: InsideOutSource, budget: number, cached: (
       const oversized = size > budget;
       for (let i = history.length - 1; !oversized && i >= 0; i--) {
         if (i === assistant) continue;
-        const cost = estimateDecisionTokens(history[i]) + 2;
+        const item = history[i]!;
+        let cost = messageCosts.get(item);
+        if (cost === undefined) {
+          cost = estimateDecisionTokens(item) + 2;
+          messageCosts.set(item, cost);
+        }
         if (size + cost > budget) break;
-        selected.push({ message: history[i]!, position: i }); size += cost;
+        selected.push({ message: item, position: i }); size += cost;
       }
       const state = { history: selected.sort((a, b) => a.position - b.position).map(s => s.message), target: message };
       const targetAt = eventTimestamp(event);

@@ -191,7 +191,8 @@ const SYSTEM_PROMPT = `Distill recent eligible session activity into net-new dur
 /** Pure, structured-cloneable excerpt read: runs on the steward transcript worker (see `runStewardExcerptRead`). */
 export function readCaptainsLogExcerpts(input, ooda) {
     const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
-    return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true }, { excerpts: [] }, (windows, reader) => {
+    const skipSessionKey = (sessionKey) => AUTOMATION.test(sessionKey) || isCronSessionKey(sessionKey, input.syntheticInput);
+    return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true, skipSessionKey }, { excerpts: [] }, (windows, reader) => {
         const excerpts = [];
         let handle = 0, resumeAtMs = Infinity;
         const { maxSessions, maxCharsPerSession: maxChars } = input;

@@ -2128,6 +2128,55 @@ test("file-backed cluster reads use a drained worker and match inline policy, cu
   assert.equal(live.size, 0, "close waits for actual worker exit");
 });
 
+test("withClusterReader reuses one worker for its scope while overlapping outside fetchCluster calls succeed concurrently", async t => {
+  const f = await reviewFixture(t); t.after(f.close);
+  f.db.prepare("INSERT OR REPLACE INTO store_config(key,value) VALUES('embedding_chunk_strategy','semantic')").run();
+  const manager = new QmdMemoryManager({
+    dbPath: f.store.dbPath,
+    curationPath: f.curationPath,
+    workspaceDir: f.source.root,
+    sources: [f.source],
+  });
+  t.after(() => manager.close());
+  await manager.probeEmbeddingAvailability();
+  const note = await f.insert("cluster concurrency check");
+  const clusterId = f.cluster([note.hash]);
+  const params = { clusterId, sort: "date_asc" as const };
+  let spawned = 0;
+  const onWorker = () => { spawned++; };
+  process.on("worker", onWorker);
+  t.after(() => { process.off("worker", onWorker); });
+
+  // Inside one withClusterReader lease, sequential and overlapping calls share a single leased worker (serialized via FIFO queue).
+  await manager.withClusterReader(async () => {
+    const first = await manager.fetchCluster(params);
+    assert.deepEqual(first.members?.map(m => m.hash), [note.hash]);
+    const [a, b] = await Promise.all([manager.fetchCluster(params), manager.fetchCluster(params)]);
+    assert.deepEqual(a.members?.map(m => m.hash), [note.hash]);
+    assert.deepEqual(b.members?.map(m => m.hash), [note.hash]);
+  });
+  assert.equal(spawned, 1, "all calls within one withClusterReader scope must reuse one worker");
+
+  // Overlapping outside fetchCluster (outside the AsyncLocalStorage lease) must NOT collide with the active lease.
+  const defer = () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; };
+  const leaseEntered = defer();
+  const releaseLease = defer();
+  const leasedRun = manager.withClusterReader(async () => {
+    const first = await manager.fetchCluster(params);
+    leaseEntered.resolve();
+    const duringOverlap = await manager.fetchCluster(params);
+    await releaseLease.promise;
+    return { first, duringOverlap };
+  });
+  await leaseEntered.promise;
+  const outsideDetail = await manager.fetchCluster(params);
+  releaseLease.resolve();
+  const { first, duringOverlap } = await leasedRun;
+  assert.deepEqual(outsideDetail.members?.map(m => m.hash), [note.hash]);
+  assert.deepEqual(first.members?.map(m => m.hash), [note.hash]);
+  assert.deepEqual(duringOverlap.members?.map(m => m.hash), [note.hash]);
+});
+
 test("queues duplicate proposals only for the fetched page and excludes sessions", async t => {
   const root = await tempDir(t, "unblock-memory-duplicate-proposals-");
   const source = resolveSource(root, root);

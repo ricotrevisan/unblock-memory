@@ -311,6 +311,14 @@ export class WorkStore {
         return this.db.prepare("SELECT * FROM work_items WHERE (? IS NULL OR kind=?) ORDER BY kind, due_at, scope")
             .all(kind ?? null, kind ?? null).map(item);
     }
+    /** Indexed range scan over PK `(kind, scope)` for scopes sharing `prefix` (no LIKE wildcard traps). */
+    listByScopePrefix(kind, prefix) {
+        if (!prefix)
+            return this.list(kind);
+        const upper = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+        return this.db.prepare("SELECT * FROM work_items WHERE kind=? AND scope >= ? AND scope < ? ORDER BY due_at, scope")
+            .all(kind, prefix, upper).map(item);
+    }
     #requireFence(claim, action) {
         const live = this.db.prepare(`SELECT 1 FROM work_items WHERE kind=? AND scope=? AND attempt=? AND status='running'`)
             .get(claim.kind, claim.scope, claim.attempt);

@@ -134,6 +134,8 @@ export declare class WorkStore {
     requeue(kind: string, scope: string, dueAt?: number, now?: number): boolean;
     get(kind: string, scope: string): WorkItem | undefined;
     list(kind?: string): WorkItem[];
+    /** Indexed range scan over PK `(kind, scope)` for scopes sharing `prefix` (no LIKE wildcard traps). */
+    listByScopePrefix(kind: string, prefix: string): WorkItem[];
 }
 export type WorkHeartbeat = {
     stop(): void;

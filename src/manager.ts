@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
@@ -237,6 +238,9 @@ export function ignoredWatchPath(roots: readonly string[], path: string, isDirec
 function readSkillSource(source: ResolvedSource): SkillCatalogEntry[] {
   const entries: SkillCatalogEntry[] = [];
   const visitedDirectories = new Set<string>();
+  const matchPattern = picomatch(source.pattern, { dot: false });
+  // Conservative dot-dir check: preserve traversal for negated patterns or any segment/extglob/class/escape mentioning a leading dot.
+  const allowDotDirs = /^!|(?:^|[/{,(|\[\\])\.(?!\.(?:\/|$))/u.test(source.pattern);
   const visit = (directory: string) => {
     let canonicalDirectory: string;
     try {
@@ -263,12 +267,13 @@ function readSkillSource(source: ResolvedSource): SkillCatalogEntry[] {
         }
       }
       if (kind === "directory") {
+        if (!allowDotDirs && entry.name.startsWith(".")) continue;
         visit(path);
         continue;
       }
       const relativePath = relative(source.root, path).split(sep).join("/");
       if (kind !== "file" || basename(path).toLowerCase() !== "skill.md" ||
-        !picomatch.isMatch(relativePath, source.pattern, { dot: false })) continue;
+        !matchPattern(relativePath)) continue;
       entries.push(readSkillCatalogEntry(path));
     }
   };
@@ -624,6 +629,11 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   #queueHolder?: string;
   #queueTail?: string;
   readonly #clusterWorkers = createWorkerTracker();
+  readonly #clusterReaderLease = new AsyncLocalStorage<{
+    reader?: ReturnType<typeof openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>>;
+    queue: Promise<unknown>;
+    closed: boolean;
+  }>();
   /** Index mutations may not overlap session maintenance, but discovery doesn't wait on that maintenance. */
   #indexWriteChain?: Promise<void>;
   /** Serializes reclusters with each other only; the worker process itself never holds `#operationChain`. */
@@ -1038,6 +1048,11 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   /** No store creation, watcher, indexing, or model work: only committed counters from an existing DB. */
   async committedCollectionGenerations(corpora: readonly string[]): Promise<Record<string, number> | undefined> {
     if (this.#closed || !statSync(this.#dbPath, { throwIfNoEntry: false })?.isFile()) return;
+    const db = (this.#store as Partial<AnalysisStore> | undefined)?.internal?.db as ({ inTransaction?: boolean; isTransaction?: boolean } | undefined);
+    if (db && !(db.inTransaction ?? db.isTransaction)) {
+      const current = this.currentCollectionGenerations(corpora);
+      if (current) return current;
+    }
     const { openReadOnlySnapshot } = await import("@unblocklabs/qmd");
     if (this.#closed) return;
     const collections = this.#collectionNames(corpora);
@@ -1775,18 +1790,41 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     });
   }
 
+  /**
+   * Hold one caller-scoped warm `cluster-read-worker` across a multi-cluster pass (e.g. Steward Crystals) instead of
+   * spawning and tearing down a fresh worker thread on every `fetchCluster` page. Scoped via `AsyncLocalStorage` and
+   * FIFO-serialized so concurrent callers (such as agent cluster tools) never collide on the leased worker.
+   */
+  async withClusterReader<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.#clusterReaderLease.getStore()) return fn();
+    const lease: {
+      reader?: ReturnType<typeof openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>>;
+      queue: Promise<unknown>;
+      closed: boolean;
+    } = { queue: Promise.resolve(), closed: false };
+    try {
+      return await this.#clusterReaderLease.run(lease, fn);
+    } finally {
+      lease.closed = true;
+      await lease.queue.catch(() => {});
+      const reader = lease.reader;
+      lease.reader = undefined;
+      if (reader) await reader.close();
+    }
+  }
+
   #applyClusterInspection(
     params: { sort?: MemoryClusterSort },
     inspected: ReturnType<typeof inspectCluster>,
   ): MemoryClusterDetail {
     const { detail, duplicates, locations } = inspected;
-    for (const location of locations) this.#getCuration().updateAnnotationLocation(location);
+    const ambiguousTasks: Parameters<CurationStore["addTask"]>[0][] = [];
     if (params.sort === "date_asc" || params.sort === "date_desc") {
       for (const member of detail.members ?? []) {
         if (member.eventTime !== null) continue;
         const safe = parseSafeVirtualPath(member.eventTimeSource, this.#sources);
         if (!safe) continue;
-        this.#getCuration().addTask({
+        ambiguousTasks.push({
           type: "ambiguous_event_time",
           corpus: safe.source.corpus,
           collection: safe.source.collection,
@@ -1797,13 +1835,53 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         });
       }
     }
-    this.#addDuplicateTasks(duplicates);
+    const duplicateTasks: Parameters<CurationStore["addTask"]>[0][] = [];
+    for (const row of duplicates) {
+      const source = this.#sources.get(row.collection);
+      if (!source || source.kind === "sessions") continue;
+      duplicateTasks.push({
+        type: "exact_duplicate",
+        corpus: source.corpus,
+        collection: row.collection,
+        path: row.path,
+        reason: "exact chunk content repeats in this source document",
+        contentFingerprint: row.content_fingerprint,
+        detail: `${row.occurrence_count} exact duplicate occurrence${row.occurrence_count === 1 ? "" : "s"}. ` +
+          "Review the source and propose cleanup only if repetition is accidental.",
+      });
+    }
+    if (locations.length || ambiguousTasks.length || duplicateTasks.length) {
+      const curation = this.#getCuration();
+      curation.inTransaction(() => {
+        for (const location of locations) curation.updateAnnotationLocation(location);
+        for (const task of ambiguousTasks) curation.addTask(task);
+        for (const task of duplicateTasks) curation.addTask(task);
+      });
+    }
     return detail;
   }
 
   async #readClusterOnWorker(request: ClusterRead) {
     // Always snapshot annotations via node:sqlite here; never open unblock-memory.sqlite with better-sqlite3 in the worker.
     const annotations = this.#getCuration().annotations();
+    const lease = this.#clusterReaderLease.getStore();
+    if (lease && !lease.closed) {
+      const run = async () => {
+        const active = lease.reader ??= openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>(
+          resolveWorkerSpec(new URL("./cluster-read-worker.ts", import.meta.url)),
+          { workerData: { dbPath: this.#dbPath }, tracker: this.#clusterWorkers, closeOnFence: true });
+        try {
+          return await active.request({ ...request, annotations });
+        } catch (error) {
+          if (lease.reader === active) lease.reader = undefined;
+          await active.close().catch(() => {});
+          throw error;
+        }
+      };
+      const result = lease.queue.then(run, run);
+      lease.queue = result.then(() => undefined, () => undefined);
+      return result;
+    }
     const reader = openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>(
       resolveWorkerSpec(new URL("./cluster-read-worker.ts", import.meta.url)),
       { workerData: { dbPath: this.#dbPath }, tracker: this.#clusterWorkers, closeOnFence: true });
@@ -1865,23 +1943,6 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#assertOpen();
     this.#curation ??= new CurationStore(this.#curationPath);
     return this.#curation;
-  }
-
-  #addDuplicateTasks(rows: ReturnType<typeof inspectCluster>["duplicates"]): void {
-    for (const row of rows) {
-      const source = this.#sources.get(row.collection);
-      if (!source || source.kind === "sessions") continue;
-      this.#getCuration().addTask({
-        type: "exact_duplicate",
-        corpus: source.corpus,
-        collection: row.collection,
-        path: row.path,
-        reason: "exact chunk content repeats in this source document",
-        contentFingerprint: row.content_fingerprint,
-        detail: `${row.occurrence_count} exact duplicate occurrence${row.occurrence_count === 1 ? "" : "s"}. ` +
-          "Review the source and propose cleanup only if repetition is accidental.",
-      });
-    }
   }
 
   async #getAnalysisStore(): Promise<AnalysisStore> {

@@ -264,24 +264,36 @@ function normalizeEvidence(text) {
  * A quote is grounded only when its normalized words occur contiguously, on word boundaries, inside ONE returned
  * excerpt. Word overlap is not enough: "did approve" must never verify against "did not approve".
  */
-function quoteGrounded(quote, evidence) {
+function quoteGrounded(quote, evidence, normalizedCache) {
     const needle = normalizeEvidence(quote);
     if (!needle)
         return false;
-    return evidence.some(text => ` ${normalizeEvidence(text)} `.includes(` ${needle} `));
+    const padded = ` ${needle} `;
+    if (normalizedCache)
+        return normalizedCache.some(text => text.includes(padded));
+    return evidence.some(text => ` ${normalizeEvidence(text)} `.includes(padded));
 }
 /** Keep citations whose source a tool actually returned AND whose quote is grounded in that source's returned text. */
 function verifyCitations(citations, visited, maxQuoteChars) {
     const kept = [];
+    const normalizedBySource = new Map();
     let dropped = 0;
     for (const citation of citations) {
         const source = citation.source.trim();
-        const evidence = visited.get(source) ?? visited.get(citationKey(source));
-        if (evidence && quoteGrounded(citation.quote, evidence)) {
-            kept.push({ ...citation, source, quote: clip(citation.quote, maxQuoteChars) });
+        const key = visited.has(source) ? source : citationKey(source);
+        const evidence = visited.get(key);
+        if (evidence) {
+            let normalized = normalizedBySource.get(key);
+            if (!normalized) {
+                normalized = evidence.map(text => ` ${normalizeEvidence(text)} `);
+                normalizedBySource.set(key, normalized);
+            }
+            if (quoteGrounded(citation.quote, evidence, normalized)) {
+                kept.push({ ...citation, source, quote: clip(citation.quote, maxQuoteChars) });
+                continue;
+            }
         }
-        else
-            dropped += 1;
+        dropped += 1;
     }
     return { kept, dropped };
 }
@@ -521,45 +533,57 @@ function lookupPersonTool({ active, remember, recordToolCall }, people, origin, 
             const store = people.get(active.agentId);
             const now = Date.now();
             const matches = [];
-            for (let offset = 0; maxPeopleMatches <= 0 || matches.length < maxPeopleMatches; offset += PEOPLE_PAGE) {
-                const page = store.listActivePeople(PEOPLE_PAGE, offset, false);
-                for (const person of page) {
-                    // People excluded from injection stay invisible here too (matches the People prompt hooks).
-                    if (person.injectionEnabled === false)
-                        continue;
-                    // Strict account fence: only identities in the caller's exact provider + account are visible.
-                    const scoped = store.listIdentities(person.id).filter(identity => !identity.isDeactivated && identity.isBot !== true &&
-                        identity.provider.toLowerCase() === origin.provider && identity.accountScope.toLowerCase() === origin.accountId);
-                    if (!scoped.length || !personMatches(query, person, scoped))
-                        continue;
-                    const verified = store.getVerifiedDossier(person.id);
-                    const handle = `person:${person.id}`;
-                    const name = person.preferredName ?? person.displayName;
-                    const identities = scoped.map(identity => ({ provider: identity.provider, externalId: identity.externalId,
-                        handle: identity.handle, title: identity.title }));
-                    const sections = verified?.dossier.sections.map(section => ({
-                        category: section.category,
-                        claims: section.claims.filter(claim => isInteractionCategory(section.category) || claim.epistemicType === "agent_assessment"
-                            ? isRenderableInteractionClaim(claim, now, store.agentLessonMaxTtlMs)
-                            : !claim.expiresAt || Date.parse(claim.expiresAt) > now)
-                            .map(({ statement, epistemicType, confidence, scope, reviewedAt, expiresAt }) => ({ statement, epistemicType, confidence, scope, reviewedAt, expiresAt })),
-                    }));
-                    remember(handle, [name, person.displayName, ...identities.flatMap(i => [i.handle, i.title, i.externalId]),
-                        verified?.dossier.blurb, ...(sections ?? []).flatMap(section => section.claims.flatMap(c => [c.statement, c.scope]))]
-                        .filter((text) => typeof text === "string" && text.length > 0).join("\n"));
-                    matches.push({
-                        source: handle,
-                        name,
-                        status: person.status,
-                        identities,
-                        dossier: verified ? { reviewedAt: verified.reviewedAt, blurb: verified.dossier.blurb, sections } : null,
-                        dossierStatus: verified ? "verified" : "unverified_or_missing",
-                    });
+            const appendMatch = (person, scoped) => {
+                if (!scoped.length || !personMatches(query, person, scoped))
+                    return;
+                const verified = store.getVerifiedDossier(person.id);
+                const handle = `person:${person.id}`;
+                const name = person.preferredName ?? person.displayName;
+                const identities = scoped.map(identity => ({ provider: identity.provider, externalId: identity.externalId,
+                    handle: identity.handle, title: identity.title }));
+                const sections = verified?.dossier.sections.map(section => ({
+                    category: section.category,
+                    claims: section.claims.filter(claim => isInteractionCategory(section.category) || claim.epistemicType === "agent_assessment"
+                        ? isRenderableInteractionClaim(claim, now, store.agentLessonMaxTtlMs)
+                        : !claim.expiresAt || Date.parse(claim.expiresAt) > now)
+                        .map(({ statement, epistemicType, confidence, scope, reviewedAt, expiresAt }) => ({ statement, epistemicType, confidence, scope, reviewedAt, expiresAt })),
+                }));
+                remember(handle, [name, person.displayName, ...identities.flatMap(i => [i.handle, i.title, i.externalId]),
+                    verified?.dossier.blurb, ...(sections ?? []).flatMap(section => section.claims.flatMap(c => [c.statement, c.scope]))]
+                    .filter((text) => typeof text === "string" && text.length > 0).join("\n"));
+                matches.push({
+                    source: handle,
+                    name,
+                    status: person.status,
+                    identities,
+                    dossier: verified ? { reviewedAt: verified.reviewedAt, blurb: verified.dossier.blurb, sections } : null,
+                    dossierStatus: verified ? "verified" : "unverified_or_missing",
+                });
+            };
+            if (typeof store.iterateScopedPeople === "function" && origin.provider && origin.accountId) {
+                for (const { person, identities: scoped } of store.iterateScopedPeople({ provider: origin.provider, accountId: origin.accountId })) {
+                    appendMatch(person, scoped);
                     if (maxPeopleMatches > 0 && matches.length >= maxPeopleMatches)
                         break;
                 }
-                if (page.length < PEOPLE_PAGE)
-                    break;
+            }
+            else {
+                for (let offset = 0; maxPeopleMatches <= 0 || matches.length < maxPeopleMatches; offset += PEOPLE_PAGE) {
+                    const page = store.listActivePeople(PEOPLE_PAGE, offset, false);
+                    for (const person of page) {
+                        // People excluded from injection stay invisible here too (matches the People prompt hooks).
+                        if (person.injectionEnabled === false)
+                            continue;
+                        // Strict account fence: only identities in the caller's exact provider + account are visible.
+                        const scoped = store.listIdentities(person.id).filter(identity => !identity.isDeactivated && identity.isBot !== true &&
+                            identity.provider.toLowerCase() === origin.provider && identity.accountScope.toLowerCase() === origin.accountId);
+                        appendMatch(person, scoped);
+                        if (maxPeopleMatches > 0 && matches.length >= maxPeopleMatches)
+                            break;
+                    }
+                    if (page.length < PEOPLE_PAGE)
+                        break;
+                }
             }
             return { status: matches.length ? "ok" : "not_found", matches };
         },
@@ -619,10 +643,19 @@ async function executeDeepThoughtJob(admitted, job) {
             texts.push(text);
         visitedEvidence.set(source, texts);
     };
+    let progressFlushScheduled = false;
+    let executionSettled = false;
     const recordToolCall = (name) => {
         job.toolCallsUsed += 1;
         job.lastTool = name;
-        persistJob(store, job);
+        if (!progressFlushScheduled) {
+            progressFlushScheduled = true;
+            queueMicrotask(() => {
+                progressFlushScheduled = false;
+                if (!executionSettled && !job.outcome)
+                    persistJob(store, job);
+            });
+        }
     };
     /** Paths surfaced by search; when corpora are narrowed, reads are confined to these. */
     const surfacedPaths = new Set();
@@ -719,6 +752,7 @@ async function executeDeepThoughtJob(admitted, job) {
             ...(usage ? { usage } : {}) };
     }
     finally {
+        executionSettled = true;
         counter.active = Math.max(0, counter.active - 1);
     }
 }

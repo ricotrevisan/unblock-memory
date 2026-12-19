@@ -61,11 +61,19 @@ function buildSessionScope(sessionRecall, getConversation) {
     const chatAllowed = (chatType) => !allowedChatTypes || allowedChatTypes.has(chatType);
     const hasOverrides = [...overrides.values()].some(scope => scope !== undefined && scope !== defaultScope);
     return (callerId) => {
-        const caller = callerId && hasOverrides ? getConversation(callerId) : undefined;
+        const conversations = new Map();
+        const lookupConversation = (id) => {
+            if (conversations.has(id))
+                return conversations.get(id);
+            const found = getConversation(id);
+            conversations.set(id, found);
+            return found;
+        };
+        const caller = callerId && hasOverrides ? lookupConversation(callerId) : undefined;
         const scope = (caller && overrides.get(caller.chatType)) || defaultScope;
         if (scope === "all" && !allowedChatTypes)
             return;
-        const origin = scope === "audience" && callerId ? caller ?? getConversation(callerId) : undefined;
+        const origin = scope === "audience" && callerId ? caller ?? lookupConversation(callerId) : undefined;
         const key = origin ? oodaConversationAudience(origin) : undefined;
         const sameThread = (id) => callerId !== undefined && id === callerId;
         return {
@@ -78,7 +86,7 @@ function buildSessionScope(sessionRecall, getConversation) {
                     return true;
                 if (key === undefined || !target.conversationId)
                     return false;
-                const conversation = getConversation(target.conversationId);
+                const conversation = lookupConversation(target.conversationId);
                 return !!conversation && key === oodaConversationAudience(conversation);
             },
         };

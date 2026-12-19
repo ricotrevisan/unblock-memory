@@ -455,10 +455,13 @@ export function inventoryPeople(options: {
     for (const person of manifest.roster) if (result.participants.has(person.personId)) person.sessionIds.push(sessionId);
   };
   if (ooda) {
+    // Session-level prefilter only: never omit out-of-window rows inside a matching session (preserves export hashes & attribution).
+    const activeSessionIds = ooda.activeWindowSessionIds(window.since, window.until);
     for (const session of ooda.listSessions()) {
       options.checkAbort?.();
       if (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent") continue;
       const { sessionId } = session;
+      if (activeSessionIds !== null && !activeSessionIds.has(sessionId)) continue;
       const branch = ooda.branchMetadata(sessionId);
       if (!branch) { gap("Transcript source changed during inventory", sessionId); continue; }
       if (branch.conversation.chatType === "internal") continue;

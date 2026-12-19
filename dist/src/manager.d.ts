@@ -345,6 +345,12 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         offset?: number;
         sort?: MemoryClusterSort;
     }): Promise<MemoryClusterDetail>;
+    /**
+     * Hold one caller-scoped warm `cluster-read-worker` across a multi-cluster pass (e.g. Steward Crystals) instead of
+     * spawning and tearing down a fresh worker thread on every `fetchCluster` page. Scoped via `AsyncLocalStorage` and
+     * FIFO-serialized so concurrent callers (such as agent cluster tools) never collide on the leased worker.
+     */
+    withClusterReader<T>(fn: () => Promise<T>): Promise<T>;
     listMaintenanceTasks(params?: {
         status?: MaintenanceStatus;
         limit?: number;

@@ -85,7 +85,24 @@ CREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_status_tier ON memory_cryst
 CREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_audience ON memory_crystals(agent_id, status, audience_key);
 CREATE INDEX IF NOT EXISTS idx_memory_crystals_agent_digest ON memory_crystals(agent_id, input_digest);
 CREATE INDEX IF NOT EXISTS idx_core_memories_agent_time ON core_memories(agent_id, created_ms);
-CREATE INDEX IF NOT EXISTS idx_core_memories_agent_source ON core_memories(agent_id, corpus, source_path);`;
+CREATE INDEX IF NOT EXISTS idx_core_memories_agent_source ON core_memories(agent_id, corpus, source_path);
+
+CREATE TABLE IF NOT EXISTS memory_crystals_revision (
+  id INTEGER PRIMARY KEY CHECK(id = 1),
+  rev INTEGER NOT NULL DEFAULT 0
+) STRICT;
+INSERT OR IGNORE INTO memory_crystals_revision (id, rev) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS trg_memory_crystals_rev_ins AFTER INSERT ON memory_crystals BEGIN
+  UPDATE memory_crystals_revision SET rev = rev + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_memory_crystals_rev_del AFTER DELETE ON memory_crystals BEGIN
+  UPDATE memory_crystals_revision SET rev = rev + 1 WHERE id = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_memory_crystals_rev_upd
+AFTER UPDATE OF tier, revision, title, summary, audience_key, corpora_json, status, brightness, verified_ms, stale_after_ms, input_digest, recipe_hash
+ON memory_crystals BEGIN
+  UPDATE memory_crystals_revision SET rev = rev + 1 WHERE id = 1;
+END;`;
 const TABLES = ["memory_crystals", "memory_crystal_members", "core_memories"];
 export const CRYSTAL_TIERS = ["stm", "ltm"];
 export const CRYSTAL_STATUSES = ["active", "retired"];
@@ -216,7 +233,8 @@ export function ensureMemoryCrystalsSchema(db) {
         const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(MEMORY_CRYSTALS_COMPONENT)?.version;
         if (version !== undefined && version !== MEMORY_CRYSTALS_SCHEMA_VERSION)
             throw new Error("Unsupported memory_crystals schema version");
-        return version === MEMORY_CRYSTALS_SCHEMA_VERSION && hasTables(db) && tableExists(db, "memory_crystal_skips") && hasCitedColumn();
+        return version === MEMORY_CRYSTALS_SCHEMA_VERSION && hasTables(db) && tableExists(db, "memory_crystal_skips") &&
+            tableExists(db, "memory_crystals_revision") && hasCitedColumn();
     };
     // The lock-free `ready()` fast path avoids taking the write lock on every open.
     ensureSchemaUnderWriteLock(db, ready, () => {
@@ -645,9 +663,21 @@ function matchIn(db, resolved, candidates = readCrystalCandidates(db, resolved))
     }
     return limitedMatches;
 }
-/** Owned by one Memory Whisperer registration, not by the module or store. */
+function readCrystalsRevision(db) {
+    if (!tableExists(db, "memory_crystals_revision"))
+        return undefined;
+    const row = db.prepare("SELECT rev FROM memory_crystals_revision WHERE id=1").get();
+    return row === undefined ? undefined : Number(row.rev);
+}
+/**
+ * Owned by one Memory Whisperer registration, not by the module or store.
+ * Note: `memory_crystals_revision` intentionally excludes `hit_count` and `cluster_id` updates so per-turn hit
+ * recording never thrashes the lookup cache; callers needing live `hitCount` should read the table directly.
+ */
 export function createCrystalLookup() {
-    const readers = createMemoryReaders();
+    const readers = createMemoryReaders(undefined, {
+        domainRevision: readCrystalsRevision,
+    });
     return {
         start: readers.start, stop: readers.stop,
         find(path, query) {

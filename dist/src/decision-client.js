@@ -15,9 +15,17 @@ export function decisionModelScope(model = DEFAULT_DECISION_MODEL, endpoint = DE
 export const CODEX_ORIGIN = new URL(DEFAULT_DECISIONS_ENDPOINT).origin;
 /** A conservative estimate of serialized size, not a model-specific tokenizer. Non-ASCII is budgeted separately. */
 export function estimateDecisionTokens(value) {
+    const json = JSON.stringify(value);
     let n = 0;
-    for (const c of JSON.stringify(value))
-        n += c.codePointAt(0) < 128 ? 1 / 3 : 2;
+    for (let i = 0; i < json.length; i++) {
+        const code = json.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < json.length) {
+            const low = json.charCodeAt(i + 1);
+            if (low >= 0xdc00 && low <= 0xdfff)
+                i++;
+        }
+        n += code < 128 ? 1 / 3 : 2;
+    }
     return Math.ceil(n);
 }
 /** A decision-model deadline: the request's own timeout, or the caller's timed-out signal. */

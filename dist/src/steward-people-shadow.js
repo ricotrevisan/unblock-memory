@@ -150,10 +150,12 @@ function readRuns(db, agentId, ids) {
         return [];
     const rows = ids?.length
         ? ids.flatMap(id => { const row = db.prepare("SELECT id,manifest,receipt FROM people_learning_runs WHERE id=?").get(id); return row ? [row] : []; })
-        : db.prepare("SELECT id,manifest,receipt FROM people_learning_runs ORDER BY id DESC").all();
+        : db.prepare("SELECT id,manifest,receipt FROM people_learning_runs WHERE id NOT LIKE 'legacy:%' ORDER BY id DESC").iterate();
     const runs = [];
     const latestByKind = new Set();
     for (const row of rows) {
+        if (!ids?.length && String(row.id).startsWith("legacy:"))
+            continue;
         const manifest = parseManifest(row.manifest);
         if (manifest === undefined)
             continue;
@@ -161,11 +163,13 @@ function readRuns(db, agentId, ids) {
             continue;
         if (!ids?.length) {
             // Default: the latest inventoried manifest per scheduled kind; never legacy imports.
-            if (String(row.id).startsWith("legacy:") || latestByKind.has(manifest.kind))
+            if (latestByKind.has(manifest.kind))
                 continue;
             latestByKind.add(manifest.kind);
         }
         runs.push({ manifest, revision: manifestRevision(manifest), receipt: parseReceipt(row.receipt) });
+        if (!ids?.length && latestByKind.has("nightly") && latestByKind.has("weekly"))
+            break;
     }
     return runs;
 }
@@ -877,7 +881,7 @@ function checkpointManifest(input) {
     const assertionsById = new Map(manifest.assertions.map(a => [a.id, a]));
     const roster = new Map(manifest.roster.map(person => [person.personId, person]));
     const allExports = sessionExports(manifest);
-    const rows = input.workStore.list(PEOPLE_SHADOW_KIND).flatMap(row => {
+    const rows = input.workStore.listByScopePrefix(PEOPLE_SHADOW_KIND, `${manifest.id}:`).flatMap(row => {
         const parsed = parseScope(row.scope);
         const artifact = row.status === "completed" ? parseArtifact(row.artifactJson) : undefined;
         const assertion = artifact ? assertionsById.get(artifact.assertionId) : undefined;
@@ -893,7 +897,7 @@ function checkpointManifest(input) {
     /** Claims Steward interaction learning applied for this manifest, per person (any revision). */
     const stewardApplied = new Map();
     const exports = manifest.kind !== "nightly" ? undefined : allExports;
-    const learnedRows = !exports ? [] : input.workStore.list(PEOPLE_INTERACTIONS_KIND).flatMap(row => {
+    const learnedRows = !exports ? [] : input.workStore.listByScopePrefix(PEOPLE_INTERACTIONS_KIND, `${manifest.id}:`).flatMap(row => {
         const artifact = row.status === "completed" ? parseInteractionArtifact(row.artifactJson) : undefined;
         if (!artifact?.publication || artifact.mode !== "publish" || artifact.manifestId !== manifest.id ||
             row.scope !== interactionScope(manifest.id, artifact.personId))

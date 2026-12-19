@@ -61,6 +61,8 @@ export type CrystalsAnalysis = {
   listClusters(limit?: number, offset?: number): Promise<MemoryClusterList>;
   fetchCluster(params: { clusterId: string; memberLimit?: number; sort?: MemoryClusterSort; offset?: number }):
     Promise<Omit<MemoryClusterDetail, "members"> & { members?: CrystalAnalysisMember[] }>;
+  /** Optional pass-scoped lease keeping one warm cluster-read-worker open across many `fetchCluster` calls. */
+  withClusterReader?<T>(fn: () => Promise<T>): Promise<T>;
   /** Omit when analysis.executable is not configured. */
   recluster?(signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
 };
@@ -273,8 +275,9 @@ function existingCrystals(db: DatabaseSync, agentId: string): Map<string, Crysta
 }
 
 function sharedCount<T>(left: ReadonlySet<T>, right: ReadonlySet<T>): number {
+  const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
   let shared = 0;
-  for (const item of left) if (right.has(item)) shared++;
+  for (const item of smaller) if (larger.has(item)) shared++;
   return shared;
 }
 const overlapCoefficient = (left: ReadonlySet<string>, right: ReadonlySet<string>, shared = sharedCount(left, right)) =>
@@ -322,7 +325,8 @@ const evidenceTime = ({ excerpt }: Evidence) =>
 
 /** Collapse repeated recaps, preferring the newest then the highest native representative rank. */
 function distinctEvidence(members: readonly Evidence[]): Evidence[] {
-  const kept: { item: Evidence; tokens: Set<string>; qualifiers: string }[] = [];
+  const kept: Evidence[] = [];
+  const byQualifiers = new Map<string, Set<string>[]>();
   const exact = new Set<string>();
   const newestFirst = members.map(item => ({ item, time: evidenceTime(item) ?? -Infinity }))
     .sort((a, b) => b.time - a.time);
@@ -333,14 +337,22 @@ function distinctEvidence(members: readonly Evidence[]): Evidence[] {
     const tokens = derivedObservationTokens(normalized);
     // A changed number or negation can be the only difference in a concrete state change.
     const qualifiers = (normalized.match(/\b(?:no|not|never|without|\d+(?:\.\d+)?)\b|n['’]t\b/gu) ?? []).join(" ");
-    if (tokens.size >= 5 && kept.some(other => {
-      if (other.qualifiers !== qualifiers) return false;
-      const shared = sharedCount(tokens, other.tokens);
-      return shared >= 5 && jaccard(tokens, other.tokens, shared) >= 0.8;
+    const bucket = byQualifiers.get(qualifiers);
+    if (tokens.size >= 5 && bucket?.some(other => {
+      // Exact Jaccard upper bound: min(|A|,|B|) / max(|A|,|B|) < 0.8 can never reach Jaccard >= 0.8.
+      const minSize = Math.min(tokens.size, other.size);
+      const maxSize = Math.max(tokens.size, other.size);
+      if (minSize * 5 < maxSize * 4) return false;
+      const shared = sharedCount(tokens, other);
+      return shared >= 5 && jaccard(tokens, other, shared) >= 0.8;
     })) continue;
-    kept.push({ item, tokens, qualifiers });
+    kept.push(item);
+    if (tokens.size >= 5) {
+      if (bucket) bucket.push(tokens);
+      else byQualifiers.set(qualifiers, [tokens]);
+    }
   }
-  const distinct = new Set(kept.map(({ item }) => item));
+  const distinct = new Set(kept);
   return members.filter(item => distinct.has(item));
 }
 
@@ -527,16 +539,42 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
       };
       // Every member is audited, so reads page by `readPageSize` (`0` = one read); `maxMembersPerCluster` caps ranking only.
       const memberLimit = maxMembersPerCluster || Number.POSITIVE_INFINITY;
+      // Pass-local salience memo invalidated whenever external (`PRAGMA data_version`) or same-connection (`total_changes()`) writes occur.
+      const revisionStmt = workStore.db.prepare("SELECT (SELECT * FROM pragma_data_version) AS dv, total_changes() AS tc");
+      let salienceVersion: string | undefined = undefined;
+      const salienceCache = new Map<string, { salienceScore: number; highSalience: boolean } | undefined>();
+      const readSalience = (paths: readonly string[]): PathSalience => {
+        if (!prioritizeEmotionalSalience || !paths.length) return new Map();
+        const revRow = revisionStmt.get() as { dv?: unknown; tc?: unknown } | undefined;
+        const currentVersion = `${String(revRow?.dv)}:${String(revRow?.tc)}`;
+        if (currentVersion !== salienceVersion) {
+          salienceCache.clear();
+          salienceVersion = currentVersion;
+        }
+        const missing: string[] = [];
+        for (const path of paths) if (!salienceCache.has(path)) missing.push(path);
+        if (missing.length) {
+          const fresh = readPathSalience(workStore.db, agentId, missing,
+            { nowMs: startedAt, baselineMinInteractions: options.baselineMinInteractions });
+          for (const path of missing) salienceCache.set(path, fresh.get(path));
+        }
+        const out = new Map<string, { salienceScore: number; highSalience: boolean }>();
+        for (const path of paths) {
+          const signal = salienceCache.get(path);
+          if (signal) out.set(path, signal);
+        }
+        return out;
+      };
       const readRanked = async (clusterId: string, availableSize: number) => {
         const members = await readWorkspaceEvidence(options, clusterId, availableSize, runId, readPageSize, allowed, signal, minClusterSize);
         if (!members || members === "audience") return members;
         const distinct = distinctEvidence(members);
         if (distinct.length < minClusterSize || !hasDistinctSupport(distinct, minDistinctSources)) return undefined;
-        const salience = prioritizeEmotionalSalience ? readPathSalience(workStore.db, agentId, distinct.flatMap(member => member.paths),
-          { nowMs: startedAt, baselineMinInteractions: options.baselineMinInteractions }) : new Map();
+        const salience = readSalience(distinct.flatMap(member => member.paths));
         const ranked = rankCrystalEvidence(distinct, salience, memberLimit);
         return { ...ranked, legacyDigests: legacyEvidenceDigests(members, memberLimit, salience) };
       };
+      const processClusters = async () => {
       const ranked: { clusterId: string; availableSize: number; brightness: number; score: number; peak: number;
         inputDigest: string; legacyDigests: string[]; quotes: Set<string> }[] = [];
       for (const { clusterId, availableSize, size, meanProbability: brightness } of list.clusters) {
@@ -647,6 +685,9 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
           ?? `crystal:${agentId}:${inputDigest.slice(0, 32)}`;
         publish({ ...plan, id, synthesis: { title, summary, evidence, cited } });
       }
+      };
+      if (analysis.withClusterReader) await analysis.withClusterReader(processClusters);
+      else await processClusters();
     }
 
     signal.throwIfAborted();

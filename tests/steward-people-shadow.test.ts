@@ -1484,8 +1484,9 @@ test("people_shadow caches shared person evidence prefix, skips unchanged unreso
     includeInteractionLearning: false });
   assert.equal(seenRequests.length, 1, "only the 1 newly appended assertion runs; 4 unresolved assertions stay completed");
 
-  // Legacy upgrade path: a completed row still stamped with `input_revision = manifestRevision` migrates in-place with 0 model calls.
-  const migratedScope = store.list(PEOPLE_SHADOW_KIND).find(item => item.status === "completed")!.scope;
+  // Legacy upgrade path: an unresolved completed row still stamped with `input_revision = manifestRevision` migrates in-place with 0 model calls.
+  const migratedScope = store.list(PEOPLE_SHADOW_KIND).find(item =>
+    item.status === "completed" && (JSON.parse(item.artifactJson ?? "{}") as { proposal?: { disposition?: string } }).proposal?.disposition === "unresolved")!.scope;
   store.db.prepare("UPDATE work_items SET input_revision=?, artifact_json=json_remove(artifact_json,'$.inputRevision') WHERE kind=? AND scope=?")
     .run(expanded.manifestRevision, PEOPLE_SHADOW_KIND, migratedScope);
   seenRequests.length = 0;

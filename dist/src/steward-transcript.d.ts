@@ -27,6 +27,7 @@ export declare const PARTIAL_MESSAGE_SCHEMA: Type.TRecord<"^.*$", Type.TObject<{
 export declare function parseTranscriptMessage(eventJson: string, injectedContext: RegExp, syntheticInput: SyntheticInputFilterConfig | undefined, label: string): {
     role: TranscriptRole;
     input: ClassifiedInput;
+    eventId?: string;
 } | undefined;
 /** Opens the capture window no later than the watermark's last capture or missed-source resume point, never below epoch. */
 export declare function captureWindowStart(startedAt: number, lookbackMinutes: number, watermark: {
@@ -103,6 +104,8 @@ type WindowOptions = {
     to: number;
     identity?: boolean;
     cursor?: Readonly<Record<string, number>>;
+    /** Optional pass-specific key predicate skipped after recording `generations` and before probing `owed()`. */
+    skipSessionKey?: (sessionKey: string) => boolean;
 };
 export declare function readActiveSessionWindows<T>(options: WindowOptions, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T, missing?: T, ooda?: OodaTranscriptSource): T;
 export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "transcriptSource" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
@@ -174,6 +177,7 @@ export declare function isCronSessionKey(sessionKey: string, syntheticInput?: Sy
 export declare function visibleTranscriptMessage(parsed: unknown, injectedContext: RegExp, syntheticInput?: SyntheticInputFilterConfig): {
     role: TranscriptRole;
     input: ClassifiedInput;
+    eventId?: string;
 } | undefined;
 /** Compact and detached: never the decoded row (`eventJson`), whose image or tool payloads may dwarf the visible text. */
 export type SessionCandidate = {

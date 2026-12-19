@@ -188,7 +188,8 @@ export type ExpectationExcerptRead = {
  */
 export function readExpectationExcerpts(input: StewardExcerptInput, ooda?: import("./ooda-transcript-reader.js").OodaTranscriptSource): ExpectationExcerptRead {
   const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
-  return readActiveSessionWindows<ExpectationExcerptRead>({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true },
+  const skipSessionKey = (sessionKey: string) => AUTOMATION.test(sessionKey) || isCronSessionKey(sessionKey, input.syntheticInput);
+  return readActiveSessionWindows<ExpectationExcerptRead>({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true, skipSessionKey },
     { excerpts: [] }, (windows, reader) => {
       const excerpts: SessionExcerpt[] = [];
       const { maxSessions, maxCharsPerSession: maxChars } = input;

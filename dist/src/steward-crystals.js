@@ -197,9 +197,10 @@ function existingCrystals(db, agentId) {
     return crystals;
 }
 function sharedCount(left, right) {
+    const [smaller, larger] = left.size <= right.size ? [left, right] : [right, left];
     let shared = 0;
-    for (const item of left)
-        if (right.has(item))
+    for (const item of smaller)
+        if (larger.has(item))
             shared++;
     return shared;
 }
@@ -241,6 +242,7 @@ const evidenceTime = ({ excerpt }) => [excerpt.eventTime, excerpt.sourceModified
 /** Collapse repeated recaps, preferring the newest then the highest native representative rank. */
 function distinctEvidence(members) {
     const kept = [];
+    const byQualifiers = new Map();
     const exact = new Set();
     const newestFirst = members.map(item => ({ item, time: evidenceTime(item) ?? -Infinity }))
         .sort((a, b) => b.time - a.time);
@@ -252,16 +254,26 @@ function distinctEvidence(members) {
         const tokens = derivedObservationTokens(normalized);
         // A changed number or negation can be the only difference in a concrete state change.
         const qualifiers = (normalized.match(/\b(?:no|not|never|without|\d+(?:\.\d+)?)\b|n['’]t\b/gu) ?? []).join(" ");
-        if (tokens.size >= 5 && kept.some(other => {
-            if (other.qualifiers !== qualifiers)
+        const bucket = byQualifiers.get(qualifiers);
+        if (tokens.size >= 5 && bucket?.some(other => {
+            // Exact Jaccard upper bound: min(|A|,|B|) / max(|A|,|B|) < 0.8 can never reach Jaccard >= 0.8.
+            const minSize = Math.min(tokens.size, other.size);
+            const maxSize = Math.max(tokens.size, other.size);
+            if (minSize * 5 < maxSize * 4)
                 return false;
-            const shared = sharedCount(tokens, other.tokens);
-            return shared >= 5 && jaccard(tokens, other.tokens, shared) >= 0.8;
+            const shared = sharedCount(tokens, other);
+            return shared >= 5 && jaccard(tokens, other, shared) >= 0.8;
         }))
             continue;
-        kept.push({ item, tokens, qualifiers });
+        kept.push(item);
+        if (tokens.size >= 5) {
+            if (bucket)
+                bucket.push(tokens);
+            else
+                byQualifiers.set(qualifiers, [tokens]);
+        }
     }
-    const distinct = new Set(kept.map(({ item }) => item));
+    const distinct = new Set(kept);
     return members.filter(item => distinct.has(item));
 }
 function hasDistinctSupport(members, minDistinctSources) {
@@ -424,6 +436,36 @@ export async function runCrystalsPass(options) {
             };
             // Every member is audited, so reads page by `readPageSize` (`0` = one read); `maxMembersPerCluster` caps ranking only.
             const memberLimit = maxMembersPerCluster || Number.POSITIVE_INFINITY;
+            // Pass-local salience memo invalidated whenever external (`PRAGMA data_version`) or same-connection (`total_changes()`) writes occur.
+            const revisionStmt = workStore.db.prepare("SELECT (SELECT * FROM pragma_data_version) AS dv, total_changes() AS tc");
+            let salienceVersion = undefined;
+            const salienceCache = new Map();
+            const readSalience = (paths) => {
+                if (!prioritizeEmotionalSalience || !paths.length)
+                    return new Map();
+                const revRow = revisionStmt.get();
+                const currentVersion = `${String(revRow?.dv)}:${String(revRow?.tc)}`;
+                if (currentVersion !== salienceVersion) {
+                    salienceCache.clear();
+                    salienceVersion = currentVersion;
+                }
+                const missing = [];
+                for (const path of paths)
+                    if (!salienceCache.has(path))
+                        missing.push(path);
+                if (missing.length) {
+                    const fresh = readPathSalience(workStore.db, agentId, missing, { nowMs: startedAt, baselineMinInteractions: options.baselineMinInteractions });
+                    for (const path of missing)
+                        salienceCache.set(path, fresh.get(path));
+                }
+                const out = new Map();
+                for (const path of paths) {
+                    const signal = salienceCache.get(path);
+                    if (signal)
+                        out.set(path, signal);
+                }
+                return out;
+            };
             const readRanked = async (clusterId, availableSize) => {
                 const members = await readWorkspaceEvidence(options, clusterId, availableSize, runId, readPageSize, allowed, signal, minClusterSize);
                 if (!members || members === "audience")
@@ -431,157 +473,163 @@ export async function runCrystalsPass(options) {
                 const distinct = distinctEvidence(members);
                 if (distinct.length < minClusterSize || !hasDistinctSupport(distinct, minDistinctSources))
                     return undefined;
-                const salience = prioritizeEmotionalSalience ? readPathSalience(workStore.db, agentId, distinct.flatMap(member => member.paths), { nowMs: startedAt, baselineMinInteractions: options.baselineMinInteractions }) : new Map();
+                const salience = readSalience(distinct.flatMap(member => member.paths));
                 const ranked = rankCrystalEvidence(distinct, salience, memberLimit);
                 return { ...ranked, legacyDigests: legacyEvidenceDigests(members, memberLimit, salience) };
             };
-            const ranked = [];
-            for (const { clusterId, availableSize, size, meanProbability: brightness } of list.clusters) {
-                if (availableSize < minClusterSize)
-                    continue;
-                const discovered = await readRanked(clusterId, availableSize);
-                if (discovered === "audience") {
-                    counts.skippedAudience++;
-                    continue;
-                }
-                if (!discovered)
-                    continue;
-                const { evidence, peak, legacyDigests } = discovered;
-                ranked.push({ clusterId, availableSize, brightness, score: Math.log1p(size) + 0.1 * peak, peak,
-                    inputDigest: evidenceDigest(evidence), legacyDigests, quotes: new Set(evidence.map(item => item.quoteHash)) });
-            }
-            // Native analysis orders by size. The bounded boost can move close peers ahead, not swamp cluster size.
-            if (maxClustersPerRun > 0 && ranked.some(entry => entry.peak > 0))
-                ranked.sort((a, b) => b.score - a.score);
-            const publish = (plan) => {
-                signal.throwIfAborted();
-                const previousDigest = crystals.get(plan.id)?.inputDigest;
-                const published = workStore.withFence(held, db => {
-                    workStore.renew(held, leaseMs, now());
-                    return publishCrystal(db, agentId, plan, startedAt, stmStaleAfterMinutes * MINUTE_MS);
-                });
-                if (!published || published.action === "ignored_retired" || published.action === "ignored_audience")
-                    return;
-                if (published.action === "verified")
-                    counts.skippedUnchanged++;
-                if (published.action === "created" || published.action === "revised")
-                    counts[published.action]++;
-                // When a second cluster converges onto a crystal whose previous digest was already handled this pass,
-                // record the absorbed digest in `memory_crystal_skips` so the two clusters do not ping-pong every pass.
-                if (previousDigest && previousDigest !== plan.inputDigest && seenDigests.has(previousDigest)) {
-                    cacheSkip(previousDigest, "absorbed_by_crystal_update");
-                }
-                crystals.set(plan.id, indexedCrystal(published.crystal, published.crystal.members?.map(member => member.quoteSha256) ?? []));
-                seenDigests.add(plan.inputDigest);
-            };
-            // No further model calls after credential/provider-outage faults; unchanged crystals still re-verify for free.
-            let modelUnavailable = false;
-            let consecutiveProviderFailures = 0;
-            let gateAttempts = 0;
-            const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
-            const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
-            const passCacheKey = createHash("sha256").update(`steward:crystals:${agentId}:${startedAt}`).digest("hex").slice(0, 48);
-            // The cap counts synthesis attempts only: unchanged, private or ineligible clusters never consume the budget.
-            for (const { clusterId, availableSize, brightness, inputDigest, legacyDigests, quotes } of ranked) {
-                signal.throwIfAborted();
-                if (seenDigests.has(inputDigest))
-                    continue;
-                const prior = matchCrystal(crystals.values(), inputDigest, legacyDigests, quotes);
-                if (prior?.status === "retired")
-                    continue;
-                const plan = { inputDigest, clusterId, brightness };
-                if (prior?.inputDigest === inputDigest && prior.recipeHash === RECIPE_HASH) {
-                    publish({ ...plan, id: prior.id });
-                    continue;
-                }
-                if (cachedSkip.get(agentId, WORKSPACE_AUDIENCE, inputDigest, RECIPE_HASH)) {
-                    counts.skippedUnchanged++;
-                    continue;
-                }
-                if (modelUnavailable || (maxClustersPerRun > 0 && counts.synthesized >= maxClustersPerRun))
-                    continue;
-                if (maxPassMs > 0 && (counts.synthesized + gateAttempts) > 0 && now() - startedAt >= maxPassMs)
-                    continue;
-                // Discovery retained no excerpts. Re-read only what might be synthesized and recheck its audience and digest.
-                const hydrated = await readRanked(clusterId, availableSize);
-                if (hydrated === "audience") {
-                    counts.skippedAudience++;
-                    continue;
-                }
-                if (!hydrated || evidenceDigest(hydrated.evidence) !== inputDigest)
-                    continue;
-                const { evidence } = hydrated;
-                for (const member of evidence)
-                    member.excerpt.text = redactSecrets(member.excerpt.text);
-                if (options.clusterGate && minClusterWorthiness > 0) {
-                    gateAttempts++;
-                    const sample = evidence.length > 12 ? [...evidence.slice(0, 11), evidence.at(-1)] : evidence;
-                    const previews = sample.map(({ excerpt }) => ({ ...excerpt, text: excerpt.text.slice(0, 320) }));
-                    let score;
-                    try {
-                        score = await abortable(options.clusterGate(previews, signal), signal);
-                    }
-                    catch {
-                        signal.throwIfAborted();
-                    } // Offline or unavailable decisions do not block the Steward model.
-                    if (score !== undefined && Number.isFinite(score) && score >= 0 && score < minClusterWorthiness) {
-                        cacheSkip(inputDigest, "below_cluster_worthiness");
+            const processClusters = async () => {
+                const ranked = [];
+                for (const { clusterId, availableSize, size, meanProbability: brightness } of list.clusters) {
+                    if (availableSize < minClusterSize)
+                        continue;
+                    const discovered = await readRanked(clusterId, availableSize);
+                    if (discovered === "audience") {
+                        counts.skippedAudience++;
                         continue;
                     }
+                    if (!discovered)
+                        continue;
+                    const { evidence, peak, legacyDigests } = discovered;
+                    ranked.push({ clusterId, availableSize, brightness, score: Math.log1p(size) + 0.1 * peak, peak,
+                        inputDigest: evidenceDigest(evidence), legacyDigests, quotes: new Set(evidence.map(item => item.quoteHash)) });
                 }
-                const handles = new Map(evidence.map((member, index) => [`m${index + 1}`, member]));
-                const active = activeForPrompt();
-                const candidates = promptCrystals(active, quotes, evidence);
-                const existingCrystals = candidates.map(({ id, title, summary }) => ({ id, title, summary }));
-                const cachedPrefix = existingCrystals.length ? JSON.stringify({ existingCrystals }) : undefined;
-                const userPrompt = JSON.stringify({
-                    ...(existingCrystals.length ? {} : { existingCrystals }),
-                    members: [...handles].map(([handle, { excerpt }]) => ({ handle: `[${handle}]`, ...excerpt })),
-                });
-                const completion = await abortable(runner.complete({ purpose: CRYSTALS_KIND, schema: CRYSTAL_SYNTHESIS_SCHEMA,
-                    systemPrompt: SYSTEM_PROMPT, ...(cachedPrefix ? { cachedPrefix } : {}), userPrompt, promptCacheKey: passCacheKey, timeoutMs, signal }), signal);
-                usage = mergeCompletionUsage(usage, completion.usage);
-                counts.synthesized++;
-                if (!completion.ok) {
-                    // Cancellation and fence loss stop further writes; provider-wide faults trip the breaker.
+                // Native analysis orders by size. The bounded boost can move close peers ahead, not swamp cluster size.
+                if (maxClustersPerRun > 0 && ranked.some(entry => entry.peak > 0))
+                    ranked.sort((a, b) => b.score - a.score);
+                const publish = (plan) => {
                     signal.throwIfAborted();
-                    errors.push(`${clusterId}:${completion.code}`);
-                    if (completion.code === "missing_credentials" || completion.code === "auth_denied") {
-                        modelUnavailable = true;
+                    const previousDigest = crystals.get(plan.id)?.inputDigest;
+                    const published = workStore.withFence(held, db => {
+                        workStore.renew(held, leaseMs, now());
+                        return publishCrystal(db, agentId, plan, startedAt, stmStaleAfterMinutes * MINUTE_MS);
+                    });
+                    if (!published || published.action === "ignored_retired" || published.action === "ignored_audience")
+                        return;
+                    if (published.action === "verified")
+                        counts.skippedUnchanged++;
+                    if (published.action === "created" || published.action === "revised")
+                        counts[published.action]++;
+                    // When a second cluster converges onto a crystal whose previous digest was already handled this pass,
+                    // record the absorbed digest in `memory_crystal_skips` so the two clusters do not ping-pong every pass.
+                    if (previousDigest && previousDigest !== plan.inputDigest && seenDigests.has(previousDigest)) {
+                        cacheSkip(previousDigest, "absorbed_by_crystal_update");
                     }
-                    else if (isProviderWideFailure(completion.code, completion.error)) {
-                        consecutiveProviderFailures++;
-                        if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                    crystals.set(plan.id, indexedCrystal(published.crystal, published.crystal.members?.map(member => member.quoteSha256) ?? []));
+                    seenDigests.add(plan.inputDigest);
+                };
+                // No further model calls after credential/provider-outage faults; unchanged crystals still re-verify for free.
+                let modelUnavailable = false;
+                let consecutiveProviderFailures = 0;
+                let gateAttempts = 0;
+                const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
+                const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
+                const passCacheKey = createHash("sha256").update(`steward:crystals:${agentId}:${startedAt}`).digest("hex").slice(0, 48);
+                // The cap counts synthesis attempts only: unchanged, private or ineligible clusters never consume the budget.
+                for (const { clusterId, availableSize, brightness, inputDigest, legacyDigests, quotes } of ranked) {
+                    signal.throwIfAborted();
+                    if (seenDigests.has(inputDigest))
+                        continue;
+                    const prior = matchCrystal(crystals.values(), inputDigest, legacyDigests, quotes);
+                    if (prior?.status === "retired")
+                        continue;
+                    const plan = { inputDigest, clusterId, brightness };
+                    if (prior?.inputDigest === inputDigest && prior.recipeHash === RECIPE_HASH) {
+                        publish({ ...plan, id: prior.id });
+                        continue;
+                    }
+                    if (cachedSkip.get(agentId, WORKSPACE_AUDIENCE, inputDigest, RECIPE_HASH)) {
+                        counts.skippedUnchanged++;
+                        continue;
+                    }
+                    if (modelUnavailable || (maxClustersPerRun > 0 && counts.synthesized >= maxClustersPerRun))
+                        continue;
+                    if (maxPassMs > 0 && (counts.synthesized + gateAttempts) > 0 && now() - startedAt >= maxPassMs)
+                        continue;
+                    // Discovery retained no excerpts. Re-read only what might be synthesized and recheck its audience and digest.
+                    const hydrated = await readRanked(clusterId, availableSize);
+                    if (hydrated === "audience") {
+                        counts.skippedAudience++;
+                        continue;
+                    }
+                    if (!hydrated || evidenceDigest(hydrated.evidence) !== inputDigest)
+                        continue;
+                    const { evidence } = hydrated;
+                    for (const member of evidence)
+                        member.excerpt.text = redactSecrets(member.excerpt.text);
+                    if (options.clusterGate && minClusterWorthiness > 0) {
+                        gateAttempts++;
+                        const sample = evidence.length > 12 ? [...evidence.slice(0, 11), evidence.at(-1)] : evidence;
+                        const previews = sample.map(({ excerpt }) => ({ ...excerpt, text: excerpt.text.slice(0, 320) }));
+                        let score;
+                        try {
+                            score = await abortable(options.clusterGate(previews, signal), signal);
+                        }
+                        catch {
+                            signal.throwIfAborted();
+                        } // Offline or unavailable decisions do not block the Steward model.
+                        if (score !== undefined && Number.isFinite(score) && score >= 0 && score < minClusterWorthiness) {
+                            cacheSkip(inputDigest, "below_cluster_worthiness");
+                            continue;
+                        }
+                    }
+                    const handles = new Map(evidence.map((member, index) => [`m${index + 1}`, member]));
+                    const active = activeForPrompt();
+                    const candidates = promptCrystals(active, quotes, evidence);
+                    const existingCrystals = candidates.map(({ id, title, summary }) => ({ id, title, summary }));
+                    const cachedPrefix = existingCrystals.length ? JSON.stringify({ existingCrystals }) : undefined;
+                    const userPrompt = JSON.stringify({
+                        ...(existingCrystals.length ? {} : { existingCrystals }),
+                        members: [...handles].map(([handle, { excerpt }]) => ({ handle: `[${handle}]`, ...excerpt })),
+                    });
+                    const completion = await abortable(runner.complete({ purpose: CRYSTALS_KIND, schema: CRYSTAL_SYNTHESIS_SCHEMA,
+                        systemPrompt: SYSTEM_PROMPT, ...(cachedPrefix ? { cachedPrefix } : {}), userPrompt, promptCacheKey: passCacheKey, timeoutMs, signal }), signal);
+                    usage = mergeCompletionUsage(usage, completion.usage);
+                    counts.synthesized++;
+                    if (!completion.ok) {
+                        // Cancellation and fence loss stop further writes; provider-wide faults trip the breaker.
+                        signal.throwIfAborted();
+                        errors.push(`${clusterId}:${completion.code}`);
+                        if (completion.code === "missing_credentials" || completion.code === "auth_denied") {
                             modelUnavailable = true;
+                        }
+                        else if (isProviderWideFailure(completion.code, completion.error)) {
+                            consecutiveProviderFailures++;
+                            if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                                modelUnavailable = true;
+                        }
+                        else {
+                            consecutiveProviderFailures = 0;
+                        }
+                        continue;
                     }
-                    else {
-                        consecutiveProviderFailures = 0;
+                    consecutiveProviderFailures = 0;
+                    const { action, targetCrystalId, skipReason, citedHandles = [] } = completion.data;
+                    if (action === "skip") {
+                        cacheSkip(inputDigest, skipReason);
+                        continue;
                     }
-                    continue;
+                    const target = action === "update" ? candidates.find(crystal => crystal.id === targetCrystalId) : undefined;
+                    if (action === "update" && !target) {
+                        errors.push(`${clusterId}:invalid_update_target`);
+                        cacheSkip(inputDigest, "invalid_update_target");
+                        continue;
+                    }
+                    const cited = new Set(citedHandles.map(handle => handles.get(handle.replace(/^\[(m[1-9]\d*)\]$/u, "$1")))
+                        .filter(member => member !== undefined));
+                    const title = redactSecrets(completion.data.title ?? "").trim(), summary = redactSecrets(completion.data.summary ?? "").trim();
+                    if (!cited.size || !title || !summary) {
+                        cacheSkip(inputDigest, "empty_synthesis");
+                        continue;
+                    }
+                    const id = target?.id ?? prior?.id ?? overlappingCrystal(active, title, summary)?.id
+                        ?? `crystal:${agentId}:${inputDigest.slice(0, 32)}`;
+                    publish({ ...plan, id, synthesis: { title, summary, evidence, cited } });
                 }
-                consecutiveProviderFailures = 0;
-                const { action, targetCrystalId, skipReason, citedHandles = [] } = completion.data;
-                if (action === "skip") {
-                    cacheSkip(inputDigest, skipReason);
-                    continue;
-                }
-                const target = action === "update" ? candidates.find(crystal => crystal.id === targetCrystalId) : undefined;
-                if (action === "update" && !target) {
-                    errors.push(`${clusterId}:invalid_update_target`);
-                    cacheSkip(inputDigest, "invalid_update_target");
-                    continue;
-                }
-                const cited = new Set(citedHandles.map(handle => handles.get(handle.replace(/^\[(m[1-9]\d*)\]$/u, "$1")))
-                    .filter(member => member !== undefined));
-                const title = redactSecrets(completion.data.title ?? "").trim(), summary = redactSecrets(completion.data.summary ?? "").trim();
-                if (!cited.size || !title || !summary) {
-                    cacheSkip(inputDigest, "empty_synthesis");
-                    continue;
-                }
-                const id = target?.id ?? prior?.id ?? overlappingCrystal(active, title, summary)?.id
-                    ?? `crystal:${agentId}:${inputDigest.slice(0, 32)}`;
-                publish({ ...plan, id, synthesis: { title, summary, evidence, cited } });
-            }
+            };
+            if (analysis.withClusterReader)
+                await analysis.withClusterReader(processClusters);
+            else
+                await processClusters();
         }
         signal.throwIfAborted();
         const committed = workStore.commitWithDomain(held, { nextDueAt: targetDueAt, keepArtifact: true,

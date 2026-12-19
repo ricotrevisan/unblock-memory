@@ -51,10 +51,10 @@ function strings(value) {
 function normalizedChannel(value) {
     return nonBlank(nonBlank(value)?.replace(/^#/u, ""))?.toLowerCase();
 }
-function hasKeyword(prompt, keyword) {
+const WORD_CHAR = "[\\p{L}\\p{N}\\p{M}\\p{Pc}]";
+function compileKeyword(keyword) {
     const literal = keyword.trim().replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-    const word = "[\\p{L}\\p{N}\\p{M}\\p{Pc}]";
-    return !!literal && new RegExp(`(?<!${word})${literal}(?!${word})`, "iu").test(prompt);
+    return literal ? new RegExp(`(?<!${WORD_CHAR})${literal}(?!${WORD_CHAR})`, "iu") : undefined;
 }
 function priority(item) {
     if (item.status === "overdue")
@@ -91,7 +91,14 @@ function loadTriggers(db, query, selectedIds) {
       OR (chat_type = ? AND audience_key = ?)
     )`}
   `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]), ...(allAudiences ? [] : [query.chatType ?? null, scopedAudience(query)]));
-    return rows.map(row => ({ row, trigger: record(JSON.parse(row.trigger_spec_json)) }));
+    return rows.map(row => {
+        const trigger = record(JSON.parse(row.trigger_spec_json));
+        const keywordRegexes = strings(trigger?.keywords).flatMap(keyword => {
+            const compiled = compileKeyword(keyword);
+            return compiled ? [compiled] : [];
+        });
+        return { row, trigger, keywordRegexes };
+    });
 }
 function matchTriggers(db, query, rows) {
     if (!rows.length)
@@ -107,7 +114,7 @@ function matchTriggers(db, query, rows) {
     const isWidened = widened(query);
     const audience = isWidened ? scopedAudience(query) : null;
     const triggered = [];
-    for (const { row, trigger } of rows) {
+    for (const { row, trigger, keywordRegexes } of rows) {
         // People-derived rows (people todos, any row about a person) only surface for an active, injectable person.
         if (row.subject_person_id !== null && !injectable(row.subject_person_id))
             continue;
@@ -124,7 +131,7 @@ function matchTriggers(db, query, rows) {
         const activeBlocker = row.kind === "blocker" &&
             (channelMatch || (row.chat_type === "workspace" ? workspaceBlockers
                 : !isWidened || row.audience_key === audience));
-        const keywordMatch = !!prompt && strings(trigger?.keywords).some(keyword => hasKeyword(prompt, keyword));
+        const keywordMatch = !!prompt && keywordRegexes.some(regex => regex.test(prompt));
         const reasons = [];
         if (channelMatch)
             reasons.push("channel_match");
@@ -199,7 +206,15 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
     const busyTimeoutMs = config.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS;
     if (!enabled)
         return () => undefined;
-    const readers = createMemoryReaders(busyTimeoutMs);
+    const readExpectationsRevision = (db) => {
+        if (!tableExists(db, "expectations_revision"))
+            return undefined;
+        const row = db.prepare("SELECT rev FROM expectations_revision WHERE id=1").get();
+        return row === undefined ? undefined : Number(row.rev);
+    };
+    const readers = createMemoryReaders(busyTimeoutMs, {
+        domainRevision: readExpectationsRevision,
+    });
     api.on("gateway_start", () => readers.start());
     const sessions = new WhispererAdmissionTracker({
         maxSessions: DEFAULTS.memoryWhisperer.maxTrackedSessions,
@@ -240,7 +255,9 @@ export function createExpectationsWhisperer(api, dbPathForAgent, config = {}) {
             // Session recall scope `all` widens only the operator's own DM, never a shared turn or another person's DM.
             allAudiences: context.ooda?.principal.trustTier === "trusted_operator" && config.allAudiences?.(context.ooda.conversationId),
         };
-        const readItems = (selectedIds) => readers.read(agentId, dbPathForAgent(agentId), JSON.stringify([widened(query), query.chatType, scopedAudience(query)]), db => loadTriggers(db, query), (rows, db) => matchTriggers(db, { ...query, nowMs: Date.now() }, selectedIds === undefined ? rows : loadTriggers(db, query, selectedIds)), []);
+        const readItems = (selectedIds) => selectedIds !== undefined
+            ? readers.readDirect(agentId, dbPathForAgent(agentId), db => matchTriggers(db, { ...query, nowMs: Date.now() }, loadTriggers(db, query, selectedIds)), [])
+            : readers.read(agentId, dbPathForAgent(agentId), JSON.stringify([widened(query), query.chatType, scopedAudience(query)]), db => loadTriggers(db, query), (rows, db) => matchTriggers(db, { ...query, nowMs: Date.now() }, rows), []);
         const selected = new Map();
         let chars = PREFIX.length + SUFFIX.length;
         for (const item of readItems()) {

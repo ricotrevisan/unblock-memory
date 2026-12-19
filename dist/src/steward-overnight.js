@@ -447,16 +447,15 @@ async function voltaireDriftPhase(ctx, limits) {
     const { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes } = limits;
     const shifts = [];
     const candidates = new Map();
+    const headByKey = new Map();
+    let hasHeadSnapshot = false;
     // 1. Observations whose underlying knowledge actually moved (the fresh head, or latest stale row, decides).
     if (options.getCollectionGenerations && tableExists(db, "derived_observations")) {
+        hasHeadSnapshot = true;
         const seen = new Set();
         const rows = db.prepare(`SELECT * FROM derived_observations WHERE agent_id=? AND status IN ('fresh','stale')
       ORDER BY status='fresh' DESC, created_at DESC, id`).all(agentId);
         for (const row of rows) {
-            // A stored question that still carries runtime framing is never re-investigated: only its human text could
-            // be asked again, and that is a different investigation (the hash check below would reject it anyway).
-            if (humanEvidenceText(String(row.question), options.syntheticInput) !== String(row.question))
-                continue;
             let corpora;
             try {
                 corpora = canonicalCorpora(JSON.parse(String(row.corpora_json)));
@@ -465,11 +464,17 @@ async function voltaireDriftPhase(ctx, limits) {
                 continue;
             }
             const audienceKey = String(row.audience_key), questionHash = String(row.question_hash);
+            const key = candidateKey(questionHash, audienceKey, corpora);
+            if (corpora.length && !headByKey.has(key))
+                headByKey.set(key, row);
+            // A stored question that still carries runtime framing is never re-investigated: only its human text could
+            // be asked again, and that is a different investigation (the hash check below would reject it anyway).
+            if (humanEvidenceText(String(row.question), options.syntheticInput) !== String(row.question))
+                continue;
             // A focused investigation's hash folds in its focus, which a re-investigation cannot reproduce: re-asking the
             // bare question would compare two different investigations and record a false shift every run.
             if (questionHash !== deepThoughtQuestionHash(String(row.question)))
                 continue;
-            const key = candidateKey(questionHash, audienceKey, corpora);
             if (seen.has(key) || !corpora.length)
                 continue;
             seen.add(key);
@@ -496,7 +501,10 @@ async function voltaireDriftPhase(ctx, limits) {
         if (group.rows.length < minRecurrence || candidates.has(key))
             continue;
         const latest = group.rows[group.rows.length - 1];
-        const prior = priorFromRow(headObservationRow(db, agentId, latest.questionHash, latest.audienceKey, latest.corpora));
+        const headRow = hasHeadSnapshot
+            ? headByKey.get(key)
+            : headObservationRow(db, agentId, latest.questionHash, latest.audienceKey, latest.corpora);
+        const prior = priorFromRow(headRow);
         candidates.set(key, { question: latest.question, questionHash: latest.questionHash, audienceKey: latest.audienceKey,
             corpora: latest.corpora, key, ...(prior ? { prior } : {}),
             shared: workspaceVisible(latest.audienceKey, latest.corpora), origin: "recurring",

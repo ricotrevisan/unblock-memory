@@ -45,6 +45,8 @@ export type TranscriptReadLimits = {
     maxSeq?: number;
     /** Per-event bound on stored compressed and declared decoded bytes. */
     maxCompressedEventBytes?: number;
+    /** Internal Steward-only role pushdown when `maxEvents`/`maxBytes` are unlimited and `message_role` is present. */
+    stewardSeenSeq?: number;
 };
 export type TranscriptWindowLimits = TranscriptReadLimits & {
     /** Zero-based host active positions, independent of durable event sequence. */

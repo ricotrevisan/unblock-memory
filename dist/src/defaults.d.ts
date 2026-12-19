@@ -181,6 +181,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         learningStartupRetryLimit: number;
         learningNightlyTimeoutSec: number;
         learningWeeklyTimeoutSec: number;
+        primerCacheMaxRows: number;
     };
     responseAudit: {
         deadlineMs: number;
@@ -206,6 +207,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxSessionsPerPass: number;
         defaultIntervalMinutes: number;
         episodeConcurrency: number;
+        reviewRefreshLimit: number;
     };
     insideOut: {
         retryFloorMs: number;
@@ -227,6 +229,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         watchDebounceMs: number;
         watchRetryMs: number;
         flushReserveTokensFloor: number;
+        readerCacheMaxEntries: number;
     };
     manager: {
         watchRetries: number;
@@ -296,6 +299,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         heartbeatMs: number;
         maxConcurrentWorkers: number;
         maxWakeDeferralMs: number;
+        unchangedBatchSize: number;
     };
     startup: {
         jitterMaxMs: number;

@@ -99,6 +99,7 @@ export function reconcilePeopleTodos(options) {
     let sawOverflow = false;
     try {
         const todos = store.listTodos(limit, 0);
+        const pendingResolutions = [];
         for (const todo of todos) {
             if (options.signal?.aborted)
                 break;
@@ -110,10 +111,21 @@ export function reconcilePeopleTodos(options) {
             const reason = resolveReasonForTodo(options.db, todo, nowMs, options);
             if (!reason)
                 continue;
-            if (store.resolveTodoByKey(todo.deduplicationKey, reason)) {
-                resolved += 1;
-                byKind[todo.kind] = (byKind[todo.kind] ?? 0) + 1;
-            }
+            pendingResolutions.push({ deduplicationKey: todo.deduplicationKey, kind: todo.kind, reason });
+        }
+        if (pendingResolutions.length && !options.signal?.aborted) {
+            const applyBatch = () => {
+                for (const item of pendingResolutions) {
+                    if (store.resolveTodoByKey(item.deduplicationKey, item.reason)) {
+                        resolved += 1;
+                        byKind[item.kind] = (byKind[item.kind] ?? 0) + 1;
+                    }
+                }
+            };
+            if (typeof store.inTransaction === "function")
+                store.inTransaction(applyBatch);
+            else
+                applyBatch();
         }
         if (!options.signal?.aborted) {
             if (!sawOverflow) {

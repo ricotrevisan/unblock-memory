@@ -58,7 +58,7 @@ type ProjectionDiagnostics = NonNullable<SessionProjectionInput["diagnostics"]>;
  * `documentPath` is the resolved path: the window's previously indexed path when it is still collision-free (so issued
  * `qmd://` citations survive path-scheme upgrades), else the current {@link sessionDocumentPath}.
  */
-type SnapshotWindow = {
+export type SnapshotWindow = {
     row: WindowRow;
     sourceFingerprint: string;
     documentPath: string;
@@ -171,7 +171,7 @@ export type SnapshotRequest = SnapshotOptions & ManifestInput & ({
  * the window's projector and are discarded at once, so even a ~100 MB transcript needs only its compact projection
  * resident. Runs on the `session-sync-worker` thread (see {@link streamSnapshot}).
  */
-export declare function readSnapshot(params: ResolvedSnapshot, consume: (window: SnapshotWindow) => void): void | Promise<void>;
+export declare function readSnapshot(params: ResolvedSnapshot, consume: (window: SnapshotWindow) => boolean | void): void | Promise<void>;
 /** One runtime's session-sync worker threads, each tracked from spawn until its thread has actually exited. */
 export type SessionSyncWorkerTracker = WorkerTracker;
 export declare const createSessionSyncWorkerTracker: typeof createWorkerTracker;
@@ -189,7 +189,7 @@ export type SnapshotWorkerData = {
     request: SnapshotRequest;
     control: SharedArrayBuffer;
 };
-export declare function runWorkerSnapshot(request: SnapshotRequest, consume: (window: SnapshotWindow) => void): Promise<{
+export declare function runWorkerSnapshot(request: SnapshotRequest, consume: (window: SnapshotWindow) => boolean | void): Promise<{
     scanned: number;
     lastSuccessfulSyncAt: number;
     lastIndexedAt: number | undefined;

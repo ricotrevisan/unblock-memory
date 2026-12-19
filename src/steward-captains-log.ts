@@ -300,7 +300,8 @@ export type CaptainsLogExcerptRead = {
 /** Pure, structured-cloneable excerpt read: runs on the steward transcript worker (see `runStewardExcerptRead`). */
 export function readCaptainsLogExcerpts(input: StewardExcerptInput, ooda?: import("./ooda-transcript-reader.js").OodaTranscriptSource): CaptainsLogExcerptRead {
   const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
-  return readActiveSessionWindows<CaptainsLogExcerptRead>({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true }, { excerpts: [] }, (windows, reader) => {
+  const skipSessionKey = (sessionKey: string) => AUTOMATION.test(sessionKey) || isCronSessionKey(sessionKey, input.syntheticInput);
+  return readActiveSessionWindows<CaptainsLogExcerptRead>({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true, skipSessionKey }, { excerpts: [] }, (windows, reader) => {
     const excerpts: CaptainsLogExcerpt[] = [];
     let handle = 0, resumeAtMs = Infinity;
     const { maxSessions, maxCharsPerSession: maxChars } = input;

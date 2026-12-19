@@ -422,14 +422,37 @@ export function hasMemoryTable(path, table, legacyPath) {
         db.close();
     }
 }
-/** Per-owner hot-path readers. Cache only one query scope per agent, invalidated by identity or an external commit. */
-export function createMemoryReaders(busyTimeoutMs = HOT_PATH_BUSY_TIMEOUT_MS) {
+/** Per-owner hot-path readers. Cache scoped query slices per agent, invalidated by file identity and DB/domain revision. */
+export function createMemoryReaders(busyTimeoutMs = HOT_PATH_BUSY_TIMEOUT_MS, options = {}) {
     const open = new Map();
     let stopped = false;
     const close = (agentId) => {
         const reader = open.get(agentId);
         open.delete(agentId);
         reader?.db.close();
+    };
+    const openReader = (agentId, path) => {
+        const stat = lstatSync(path, { throwIfNoEntry: false, bigint: true });
+        if (!stat?.isFile()) {
+            close(agentId);
+            return undefined;
+        }
+        const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+        let reader = open.get(agentId);
+        if (!reader || reader.path !== path || reader.identity !== identity) {
+            close(agentId);
+            const db = new DatabaseSync(path, { readOnly: true });
+            try {
+                db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
+                reader = { path, identity, db, revision: db.prepare("PRAGMA data_version"), cache: new Map() };
+                open.set(agentId, reader);
+            }
+            catch (error) {
+                db.close();
+                throw error;
+            }
+        }
+        return reader;
     };
     return {
         start() { stopped = false; },
@@ -442,33 +465,57 @@ export function createMemoryReaders(busyTimeoutMs = HOT_PATH_BUSY_TIMEOUT_MS) {
             if (stopped)
                 return fallback;
             try {
-                const stat = lstatSync(path, { throwIfNoEntry: false, bigint: true });
-                if (!stat?.isFile()) {
-                    close(agentId);
+                const reader = openReader(agentId, path);
+                if (!reader)
                     return fallback;
-                }
-                const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-                let reader = open.get(agentId);
-                if (!reader || reader.path !== path || reader.identity !== identity) {
-                    close(agentId);
-                    const db = new DatabaseSync(path, { readOnly: true });
-                    try {
-                        db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${Math.max(0, Math.trunc(busyTimeoutMs))}`);
-                        reader = { path, identity, db, revision: db.prepare("PRAGMA data_version") };
-                        open.set(agentId, reader);
-                    }
-                    catch (error) {
-                        db.close();
-                        throw error;
-                    }
-                }
                 const version = reader.revision.get();
-                if (reader.version?.data_version !== version?.data_version)
-                    reader.cache = undefined;
-                reader.version = version;
-                if (reader.cache?.key !== key)
-                    reader.cache = { key, data: load(reader.db) };
-                return use(reader.cache.data, reader.db);
+                if (reader.version?.data_version !== version?.data_version) {
+                    if (options.domainRevision) {
+                        const nextRev = options.domainRevision(reader.db);
+                        if (nextRev === undefined || reader.domainRev === undefined || nextRev !== reader.domainRev) {
+                            reader.cache.clear();
+                            reader.domainRev = nextRev;
+                        }
+                    }
+                    else {
+                        reader.cache.clear();
+                    }
+                    reader.version = version;
+                }
+                const limit = options.maxEntries ?? DEFAULTS.sqlite.readerCacheMaxEntries;
+                let data;
+                if (reader.cache.has(key)) {
+                    data = reader.cache.get(key);
+                    if (limit > 0 && reader.cache.size > 1) {
+                        reader.cache.delete(key);
+                        reader.cache.set(key, data);
+                    }
+                }
+                else {
+                    data = load(reader.db);
+                    if (limit > 0 && reader.cache.size >= limit) {
+                        const oldest = reader.cache.keys().next().value;
+                        if (oldest !== undefined)
+                            reader.cache.delete(oldest);
+                    }
+                    reader.cache.set(key, data);
+                }
+                return use(data, reader.db);
+            }
+            catch {
+                close(agentId);
+                return fallback;
+            }
+        },
+        /** Reuse the open read-only connection without invoking or mutating the general cache loader. */
+        readDirect(agentId, path, use, fallback) {
+            if (stopped)
+                return fallback;
+            try {
+                const reader = openReader(agentId, path);
+                if (!reader)
+                    return fallback;
+                return use(reader.db);
             }
             catch {
                 close(agentId);

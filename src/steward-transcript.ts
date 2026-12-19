@@ -158,6 +158,8 @@ type WindowReader = Pick<AgentTranscriptReader, "forEachActiveEvent">;
 type WindowOptions = {
   databasePath: string; agentId: string; excludeChatTypes?: readonly ChatType[]; from: number; to: number; identity?: boolean;
   cursor?: Readonly<Record<string, number>>;
+  /** Optional pass-specific key predicate skipped after recording `generations` and before probing `owed()`. */
+  skipSessionKey?: (sessionKey: string) => boolean;
 };
 export function readActiveSessionWindows<T>(options: WindowOptions, empty: T,
   read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T,
@@ -201,6 +203,7 @@ export function readActiveSessionWindows<T>(options: WindowOptions, empty: T,
     for (const { rewriteGeneration, ...session } of sessions) {
       const sessionId = String(session.sessionId);
       generations.set(sessionId, String(rewriteGeneration));
+      if (options.skipSessionKey?.(String(session.sessionKey ?? ""))) continue;
       const cursorSeq = cursor.get(sessionId);
       const seen = typeof cursorSeq === "number" && Number.isFinite(cursorSeq) ? cursorSeq : UNSEEN_SEQUENCE;
       const activity = owed(sessionId, seen, options.from, options.to);
@@ -384,7 +387,7 @@ export function isCronSessionKey(sessionKey: string, syntheticInput?: SyntheticI
  * `undefined` for anything else, empty text, or text opening with `injectedContext`.
  */
 export function visibleTranscriptMessage(parsed: unknown, injectedContext: RegExp, syntheticInput?: SyntheticInputFilterConfig):
-  { role: TranscriptRole; input: ClassifiedInput } | undefined {
+  { role: TranscriptRole; input: ClassifiedInput; eventId?: string } | undefined {
   const event = record(parsed);
   const message = event?.type === "message" ? record(event.message) : undefined;
   if (message?.role !== "user" && message?.role !== "assistant") return undefined;
@@ -402,7 +405,7 @@ export function visibleTranscriptMessage(parsed: unknown, injectedContext: RegEx
     inputProvenance: message.inputProvenance ?? message.provenance ?? event?.inputProvenance,
     display: message.display ?? event?.display,
   }, syntheticInput);
-  return { role: message.role, input };
+  return { role: message.role, input, ...(typeof event?.id === "string" && event.id ? { eventId: event.id } : {}) };
 }
 
 /**
@@ -465,7 +468,7 @@ export function readSessionCandidates(reader: WindowReader, sessionId: string, o
   const read = reader.forEachActiveEvent(sessionId, row => {
     const classified = options.classify(row.eventJson);
     if (!classified) return;
-    const { role, input } = classified;
+    const { role, input, eventId } = classified;
     if (unattendedTurn(role, input) || isSyntheticEvidence(input)) {
       if (role === "user" && options.automation.test(input.text)) { automated = true; return false; }
       return;
@@ -473,13 +476,13 @@ export function readSessionCandidates(reader: WindowReader, sessionId: string, o
     if (row.seq <= seenSeq || row.createdAt < from || row.createdAt > to || options.routinePing.test(input.text)) return;
     if (capped) { overflowAt = Math.min(overflowAt ?? Infinity, row.createdAt); return; }
     candidates.push({ role, text: detachString(input.text), seq: row.seq, createdAt: row.createdAt,
-      ...(options.messageIds ? { messageId: detachString(liveTranscriptMessageId(row)) } : {}) });
+      ...(options.messageIds ? { messageId: detachString(eventId ?? liveTranscriptMessageId(row)) } : {}) });
     if (maxChars > 0) {
       const redacted = redactSecrets(input.text);
       chars += redacted.length - resumeOffset(resume, row.seq, redacted);
       if (chars > maxChars) capped = true;
     }
-  });
+  }, { stewardSeenSeq: seenSeq });
   if (read.kind !== "ready") return { kind: "unavailable" };
   if (automated) return { kind: "automated" };
   return { kind: "ready", candidates, ...(overflowAt !== undefined ? { overflowAt } : {}) };

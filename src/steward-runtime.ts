@@ -96,6 +96,7 @@ export function activeBackgroundStewards(): number {
 type StewardMemoryManager = {
   listClusters(limit?: number, offset?: number): Promise<MemoryClusterList>;
   fetchCluster(params: { clusterId: string; topK?: number; offset?: number; sort?: MemoryClusterSort }): Promise<MemoryClusterDetail>;
+  withClusterReader?<T>(fn: () => Promise<T>): Promise<T>;
   recluster(options?: undefined, signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
   getCollectionGenerations(corpora?: readonly string[]): Promise<Record<string, number>>;
   currentCollectionGenerations?(corpora: readonly string[]): Record<string, number> | undefined;
@@ -207,6 +208,7 @@ function crystalsAnalysis(manager: StewardMemoryManager, analysisExecutable: boo
       clusterId, ...(memberLimit !== undefined ? { topK: memberLimit } : {}), ...(sort ? { sort } : {}),
       ...(offset !== undefined ? { offset } : {}),
     }),
+    ...(manager.withClusterReader ? { withClusterReader: <T>(fn: () => Promise<T>) => manager.withClusterReader!(fn) } : {}),
     ...(analysisExecutable ? { recluster: (signal?: AbortSignal) => manager.recluster(undefined, signal) } : {}),
   };
 }

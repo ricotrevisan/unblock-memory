@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { immediateTransaction, openMemoryDatabase } from "./memory-database.js";
+import { immediateTransaction, inTransaction, openMemoryDatabase } from "./memory-database.js";
 const TEMPORAL_BASES = ["path", "frontmatter", "session", "agent_verified"];
 const MAINTENANCE_TASK_TYPES = ["ambiguous_event_time", "exact_duplicate", "quality_review"];
 const MAINTENANCE_STATUSES = ["pending", "resolved", "deferred", "irrelevant"];
@@ -119,6 +119,9 @@ export class CurationStore {
     cacheQualityJudgment(key, judgment) {
         this.#db.prepare("INSERT OR REPLACE INTO quality_judgments(cache_key, noise, evidence) VALUES (?, ?, ?)")
             .run(key, judgment.noise, judgment.evidence);
+    }
+    inTransaction(fn) {
+        return inTransaction(this.#db, fn);
     }
     annotations() {
         return this.#db.prepare(`

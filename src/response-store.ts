@@ -1,7 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { immediateTransaction, openMemoryDatabase, withBusyTimeout } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
 import type { ResponseEpisode } from "./response-episodes.js";
 import { validateCachedStage, type ResponseJudgment, type ResponseStageContracts, type ResponseStages, type judgeMemoryOpportunity, type judgeResponseFollowup } from "./response-judge.js";
 import { responseOutcome, RESPONSE_REPORT_VERSION } from "./response-outcome.js";
@@ -56,7 +56,21 @@ export class ResponseAuditStore {
     this.#db = typeof path === "string" ? openMemoryDatabase(path) : path;
     if (!this.#owned) { this.reviews = new ResponseReviews(this.#db, true); return; }
     try {
-      this.reviews = immediateTransaction(this.#db, () => {
+      const requiredTables = [
+        "response_lease", "response_results", "response_scans", "response_checkpoints",
+        "response_cursors", "response_schedule", "response_stages", "response_stage_links",
+        "response_review_tasks", "response_review_evidence", "response_review_decisions",
+        "response_review_versions", "response_annotations",
+      ];
+      const requiredIndexes = ["response_results_time", "response_results_session"];
+      const ready = () => {
+        const version = this.#db.prepare("SELECT version FROM memory_schema WHERE component='responses'").get()?.version;
+        if (version !== undefined && version !== 1) throw new Error("Unsupported response audit schema version");
+        return version === 1 && requiredTables.every(name => tableExists(this.#db, name)) &&
+          requiredIndexes.every(name => this.#db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(name) !== undefined);
+      };
+      let reviews: ResponseReviews | undefined;
+      ensureSchemaUnderWriteLock(this.#db, ready, () => {
         const version = this.#db.prepare("SELECT version FROM memory_schema WHERE component='responses'").get()?.version;
         if (version !== undefined && version !== 1) throw new Error("Unsupported response audit schema version");
         this.#db.exec(`
@@ -81,10 +95,10 @@ export class ResponseAuditStore {
           CREATE TABLE IF NOT EXISTS response_stage_links (
             cohort TEXT NOT NULL, episode_id TEXT NOT NULL, input_hash TEXT NOT NULL, stage TEXT NOT NULL, key TEXT NOT NULL,
             PRIMARY KEY(cohort,episode_id,stage));`);
-        const reviews = new ResponseReviews(this.#db);
+        reviews = new ResponseReviews(this.#db);
         this.#db.exec("INSERT OR IGNORE INTO memory_schema VALUES ('responses',1)");
-        return reviews;
       });
+      this.reviews = reviews ?? new ResponseReviews(this.#db, true);
     } catch (error) { this.#db.close(); throw error; }
   }
   /** Claim one bounded scheduled attempt, never replay every missed interval. */
@@ -330,56 +344,69 @@ export class ResponseAuditStore {
       ["$.human.senderId", options.senderId], ["$.human.accountScope", options.accountScope], ["$.human.personId", options.personId],
       ["$.quality.taskType.choice", options.taskType], ["$.agentModel", options.agentModel],
     ].filter((pair): pair is [string, string] => pair[1] !== undefined);
-    const rows = this.#db.prepare(`SELECT id,episode_at,assessed_at,status,result${maxRows
-      ? ", COUNT(*) OVER () AS stored, SUM(status!='ok') OVER () AS failed" : ""} FROM response_results
-      WHERE cohort=? AND active=1 AND episode_at>=? AND episode_at<? ${id ? "AND id=?" : ""}
-      ${filters.map(() => "AND json_extract(result,?)=?").join(" ")}
-      ORDER BY episode_at DESC,id LIMIT ?`).iterate(cohort, since, until, ...(id ? [id] : []), ...filters.flat(), maxRows || -1);
-    const scan = this.#db.prepare("SELECT observed_at,coverage FROM response_scans WHERE cohort=?").get(cohort);
-    const groups = new Map<string, ReportGroup>();
-    const examples: { id: string; episodeAt: number; assessedAt: number; signals: string[]; outcome: ReturnType<typeof responseOutcome> }[] = [];
-    let stored = 0, failedOrPending = 0;
-    let episode;
-    for (const { stored: population, failed, ...row } of rows) {
-      stored = maxRows ? Number(population) : stored + 1;
-      failedOrPending = maxRows ? Number(failed) : failedOrPending + Number(row.status !== "ok");
-      if (id) episode = { ...row, result: row.result ? JSON.parse(String(row.result)) : null };
-      if (row.status !== "ok" || typeof row.result !== "string") continue;
-      const r = JSON.parse(row.result) as ResponseResult;
-      const date = new Date(Number(row.episode_at));
-      if (bucket === "week") date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
-      const week = date.toISOString().slice(0, 10);
-      const taskType = r.quality.taskType.confidence >= DEFAULTS.responseAudit.scoreHigh ? r.quality.taskType.choice : "uncertain";
-      const human = r.human ?? null;
-      const key = JSON.stringify([week, taskType, r.agentModel, human?.key ?? null]);
-      const g = groups.get(key) ?? createReportGroup(week, human, taskType, r.agentModel);
-      const { signals, outcome } = recordEpisodeInGroup(g, r);
-      groups.set(key, g);
-      if (signals.length && examples.length < 20) examples.push({ id: String(row.id), episodeAt: Number(row.episode_at), assessedAt: Number(row.assessed_at), signals, outcome });
+    const whereSql = `WHERE cohort=? AND active=1 AND episode_at>=? AND episode_at<? ${id ? "AND id=?" : ""}
+      ${filters.map(() => "AND json_extract(result,?)=?").join(" ")}`;
+    const whereParams = [cohort, since, until, ...(id ? [id] : []), ...filters.flat()];
+    const inSnapshot = !this.#db.isTransaction;
+    if (inSnapshot) this.#db.exec("BEGIN");
+    try {
+      const totals = maxRows
+        ? this.#db.prepare(`SELECT COUNT(*) AS stored, COALESCE(SUM(status!='ok'), 0) AS failed FROM response_results ${whereSql}`)
+          .get(...whereParams) as { stored: number; failed: number } | undefined
+        : undefined;
+      const rows = this.#db.prepare(`SELECT id,episode_at,assessed_at,status,result FROM response_results
+        ${whereSql} ORDER BY episode_at DESC,id LIMIT ?`).iterate(...whereParams, maxRows || -1);
+      const scan = this.#db.prepare("SELECT observed_at,coverage FROM response_scans WHERE cohort=?").get(cohort);
+      const groups = new Map<string, ReportGroup>();
+      const examples: { id: string; episodeAt: number; assessedAt: number; signals: string[]; outcome: ReturnType<typeof responseOutcome> }[] = [];
+      let stored = totals ? Number(totals.stored) : 0;
+      let failedOrPending = totals ? Number(totals.failed) : 0;
+      let episode;
+      for (const row of rows) {
+        if (!maxRows) {
+          stored += 1;
+          failedOrPending += Number(row.status !== "ok");
+        }
+        if (id) episode = { ...row, result: row.result ? JSON.parse(String(row.result)) : null };
+        if (row.status !== "ok" || typeof row.result !== "string") continue;
+        const r = JSON.parse(row.result) as ResponseResult;
+        const date = new Date(Number(row.episode_at));
+        if (bucket === "week") date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+        const week = date.toISOString().slice(0, 10);
+        const taskType = r.quality.taskType.confidence >= DEFAULTS.responseAudit.scoreHigh ? r.quality.taskType.choice : "uncertain";
+        const human = r.human ?? null;
+        const key = JSON.stringify([week, taskType, r.agentModel, human?.key ?? null]);
+        const g = groups.get(key) ?? createReportGroup(week, human, taskType, r.agentModel);
+        const { signals, outcome } = recordEpisodeInGroup(g, r);
+        groups.set(key, g);
+        if (signals.length && examples.length < 20) examples.push({ id: String(row.id), episodeAt: Number(row.episode_at), assessedAt: Number(row.assessed_at), signals, outcome });
+      }
+      const summaries = [...groups.values()].map(summarizeGroup);
+      const trends = computeTrends(summaries);
+      const stages = this.#db.prepare(`SELECT s.stage,s.status,COUNT(*) count,
+        SUM(CASE WHEN s.status!='ok' AND s.attempts>=? THEN 1 ELSE 0 END) exhausted
+        FROM response_stage_links l JOIN response_stages s ON s.key=l.key JOIN response_results r
+        ON r.cohort=l.cohort AND r.id=l.episode_id AND r.input_hash=l.input_hash
+        WHERE r.cohort=? AND r.active=1 AND r.episode_at>=? AND r.episode_at<? GROUP BY s.stage,s.status`).all(MAX_RETRY_ATTEMPTS, cohort, since, until);
+      return { cohort, reportVersion: RESPONSE_REPORT_VERSION, reviewPolicy: RESPONSE_REVIEW_POLICY, bucket, since, until,
+        annotations: this.reviews.annotations(since, until), stages, stageCountsScope: "cohort_and_date_range_before_person_filters",
+        rubricScope: "Responded-to exchanges only; observational, not factual verification or causal performance attribution.",
+        coverage: scan ? { observedAt: scan.observed_at, ...JSON.parse(String(scan.coverage)) } : null,
+        stored, reportCapped: maxRows > 0 && stored > maxRows, failedOrPending,
+        groups: summaries, trends, examples,
+        ...(id ? { episode: episode ?? null } : {}),
+        limitations: ["Confidence cutoffs are provisional and need human calibration.", "Unseen artifacts and external correctness are not scored as verified.",
+          "Sentiment is expressed reaction, not verified agent fault. Annoyance and frustration may overlap. Intensity is not confidence or failure severity.",
+          "Sentiment rates are confident positive signals among sentiment-assessed exchanges (mixed includes dissatisfaction). Read unknown counts/rates alongside them; disabled or legacy-missing fields are not neutral. Emotion rates have their own assessed and uncertain counts.",
+          "Observed success is acknowledgment among known outcomes, not all responses or verified task success. Unknowns are excluded; changes in coverage can change this rate. Reasons can overlap.",
+          "Week buckets can be partial and repeated exchanges in a session are not independent. Intervals are descriptive, not calibrated uncertainty about the agent's overall performance.",
+          "Score deltas require 20 confident samples per dimension in both periods and unchanged scored coverage. Rate deltas require 20 evaluated exchanges per period; acknowledgment, shortfall and unknown rates share that denominator and must be read together.",
+          "Coverage flags and fixed rubric/report versions do not eliminate judge threshold variability or selection bias. Deltas are descriptive, not statistical change-point or causal evidence.",
+          "No feedback is not success. Compare like task types and judge versions; score movement alone is not proof of improvement.",
+          "Evidence references describe the assessed snapshot; transcript rewrites are reconciled on the next in-scope scan."] };
+    } finally {
+      if (inSnapshot) { try { this.#db.exec("ROLLBACK"); } catch {} }
     }
-    const summaries = [...groups.values()].map(summarizeGroup);
-    const trends = computeTrends(summaries);
-    const stages = this.#db.prepare(`SELECT s.stage,s.status,COUNT(*) count,
-      SUM(CASE WHEN s.status!='ok' AND s.attempts>=? THEN 1 ELSE 0 END) exhausted
-      FROM response_stage_links l JOIN response_stages s ON s.key=l.key JOIN response_results r
-      ON r.cohort=l.cohort AND r.id=l.episode_id AND r.input_hash=l.input_hash
-      WHERE r.cohort=? AND r.active=1 AND r.episode_at>=? AND r.episode_at<? GROUP BY s.stage,s.status`).all(MAX_RETRY_ATTEMPTS, cohort, since, until);
-    return { cohort, reportVersion: RESPONSE_REPORT_VERSION, reviewPolicy: RESPONSE_REVIEW_POLICY, bucket, since, until,
-      annotations: this.reviews.annotations(since, until), stages, stageCountsScope: "cohort_and_date_range_before_person_filters",
-      rubricScope: "Responded-to exchanges only; observational, not factual verification or causal performance attribution.",
-      coverage: scan ? { observedAt: scan.observed_at, ...JSON.parse(String(scan.coverage)) } : null,
-      stored, reportCapped: maxRows > 0 && stored > maxRows, failedOrPending,
-      groups: summaries, trends, examples,
-      ...(id ? { episode: episode ?? null } : {}),
-      limitations: ["Confidence cutoffs are provisional and need human calibration.", "Unseen artifacts and external correctness are not scored as verified.",
-        "Sentiment is expressed reaction, not verified agent fault. Annoyance and frustration may overlap. Intensity is not confidence or failure severity.",
-        "Sentiment rates are confident positive signals among sentiment-assessed exchanges (mixed includes dissatisfaction). Read unknown counts/rates alongside them; disabled or legacy-missing fields are not neutral. Emotion rates have their own assessed and uncertain counts.",
-        "Observed success is acknowledgment among known outcomes, not all responses or verified task success. Unknowns are excluded; changes in coverage can change this rate. Reasons can overlap.",
-        "Week buckets can be partial and repeated exchanges in a session are not independent. Intervals are descriptive, not calibrated uncertainty about the agent's overall performance.",
-        "Score deltas require 20 confident samples per dimension in both periods and unchanged scored coverage. Rate deltas require 20 evaluated exchanges per period; acknowledgment, shortfall and unknown rates share that denominator and must be read together.",
-        "Coverage flags and fixed rubric/report versions do not eliminate judge threshold variability or selection bias. Deltas are descriptive, not statistical change-point or causal evidence.",
-        "No feedback is not success. Compare like task types and judge versions; score movement alone is not proof of improvement.",
-        "Evidence references describe the assessed snapshot; transcript rewrites are reconciled on the next in-scope scan."] };
   }
   close() { if (this.#owned) this.#db.close(); }
 }

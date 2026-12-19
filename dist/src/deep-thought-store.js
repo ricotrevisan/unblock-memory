@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { extractedRevisionGenerationKey, readExtractedRevision } from "./extraction-store.js";
-import { fleetCitationsActive } from "./fleet-commons.js";
+import { createFleetCitationChecker, fleetCitationsActive } from "./fleet-commons.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 // Loaded by plain-Node workers and offline tools (Voltaire Drift, whisper prefetch): keep this module free of `openclaw`.
@@ -258,10 +258,90 @@ function scoreCandidates(db, query, nowMs, stale) {
         return [];
     const queryHash = deepThoughtQuestionHash(query.queryText);
     const queryTokens = derivedObservationTokens(query.queryText);
+    const revision = allowed.has("extracted") ? readExtractedRevision(db) : undefined;
+    const checkFleet = createFleetCitationChecker(db, nowMs);
+    const matches = [];
+    if (stale === undefined) {
+        // Read-only hot path: project lightweight matching columns first and hydrate full blobs + Fleet checks only on hits,
+        // inside one snapshot transaction so narrow scan and hydration see a consistent DB state.
+        const ownSnapshot = !db.isTransaction;
+        if (ownSnapshot)
+            db.exec("BEGIN");
+        try {
+            const narrowRows = db.prepare(`SELECT id, agent_id, question, question_hash, audience_key, corpora_json, collection_generations_json, created_at
+        FROM derived_observations WHERE agent_id=? AND audience_key=? AND status='fresh'
+        ORDER BY created_at DESC, id`).all(query.agentId, query.audienceKey);
+            if (!narrowRows.length)
+                return [];
+            const hydrate = db.prepare("SELECT * FROM derived_observations WHERE id=? AND status='fresh'");
+            for (const row of narrowRows) {
+                const id = String(row.id);
+                if (String(row.audience_key) !== query.audienceKey || String(row.agent_id) !== query.agentId)
+                    continue;
+                let corpora;
+                let collectionGenerations;
+                try {
+                    corpora = JSON.parse(String(row.corpora_json));
+                    collectionGenerations = JSON.parse(String(row.collection_generations_json));
+                }
+                catch {
+                    continue;
+                }
+                if (!Array.isArray(corpora) || !corpora.length || !corpora.every(corpus => allowed.has(corpus)))
+                    continue;
+                if (corpora.includes("extracted") && (revision === undefined || collectionGenerations[extractedRevisionGenerationKey(revision)] !== 0))
+                    continue;
+                let score;
+                let kind;
+                let sharedTokens;
+                if (String(row.question_hash) === queryHash) {
+                    score = 1;
+                    kind = "exact";
+                    sharedTokens = queryTokens.size;
+                }
+                else {
+                    const stored = derivedObservationTokens(String(row.question));
+                    if (!stored.size)
+                        continue;
+                    let shared = 0;
+                    for (const token of stored)
+                        if (queryTokens.has(token))
+                            shared += 1;
+                    if (shared < minShared)
+                        continue;
+                    score = Math.min(shared / stored.size, 0.999);
+                    if (score < minOverlap)
+                        continue;
+                    kind = "overlap";
+                    sharedTokens = shared;
+                }
+                const fullRow = hydrate.get(id);
+                if (!fullRow)
+                    continue;
+                let found;
+                try {
+                    found = observation(fullRow);
+                }
+                catch {
+                    continue;
+                }
+                if (!extractionRevisionMatches(found, revision) || !citedFleetActiveWith(checkFleet, found))
+                    continue;
+                matches.push({ observation: found, score, kind, sharedTokens });
+            }
+            return matches.sort((a, b) => b.score - a.score || b.observation.createdAt - a.observation.createdAt);
+        }
+        finally {
+            if (ownSnapshot) {
+                try {
+                    db.exec("ROLLBACK");
+                }
+                catch { }
+            }
+        }
+    }
     const rows = db.prepare(`SELECT * FROM derived_observations WHERE agent_id=? AND audience_key=? AND status='fresh'
     ORDER BY created_at DESC, id`).all(query.agentId, query.audienceKey);
-    const matches = [];
-    const revision = allowed.has("extracted") ? readExtractedRevision(db) : undefined;
     for (const row of rows) {
         let found;
         try {
@@ -274,8 +354,8 @@ function scoreCandidates(db, query, nowMs, stale) {
             continue;
         if (!Array.isArray(found.corpora) || !found.corpora.length || !found.corpora.every(corpus => allowed.has(corpus)))
             continue;
-        if (!extractionRevisionMatches(found, revision) || !citedFleetActive(db, found, nowMs)) {
-            stale?.push(found.id);
+        if (!extractionRevisionMatches(found, revision) || !citedFleetActiveWith(checkFleet, found)) {
+            stale.push(found.id);
             continue;
         }
         if (found.questionHash === queryHash) {
@@ -297,6 +377,9 @@ function scoreCandidates(db, query, nowMs, stale) {
         matches.push({ observation: found, score, kind: "overlap", sharedTokens: shared });
     }
     return matches.sort((a, b) => b.score - a.score || b.observation.createdAt - a.observation.createdAt);
+}
+function citedFleetActiveWith(check, found) {
+    return !Array.isArray(found.citations) || check(found.citations.flatMap(citation => typeof citation?.source === "string" ? [citation.source] : []));
 }
 /**
  * Fleet Commons expiry never moves a collection generation, so a synthesis citing a lapsed entry is checked directly.

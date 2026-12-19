@@ -52,6 +52,8 @@ export type CrystalsAnalysis = {
     }): Promise<Omit<MemoryClusterDetail, "members"> & {
         members?: CrystalAnalysisMember[];
     }>;
+    /** Optional pass-scoped lease keeping one warm cluster-read-worker open across many `fetchCluster` calls. */
+    withClusterReader?<T>(fn: () => Promise<T>): Promise<T>;
     /** Omit when analysis.executable is not configured. */
     recluster?(signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
 };

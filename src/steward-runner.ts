@@ -192,6 +192,8 @@ async function readSseEnvelope(reader: ReadableStreamDefaultReader<Uint8Array>, 
   const decoder = new TextDecoder("utf-8");
   let retainedBytes = 0;
   let buffer = "";
+  let bufferBytes = 0;
+  let heldCr = false;
   let terminal: JsonObject | undefined;
   let streamError: JsonObject | undefined;
   const doneItems: JsonObject[] = [];
@@ -221,32 +223,40 @@ async function readSseEnvelope(reader: ReadableStreamDefaultReader<Uint8Array>, 
       streamError = record(event.error) ?? event;
     }
   };
-  const drain = (flush: boolean) => {
-    const holdCr = !flush && buffer.endsWith("\r");
-    const work = holdCr ? buffer.slice(0, -1) : buffer;
-    buffer = work.replace(/\r\n/gu, "\n").replace(/\r/gu, "\n") + (holdCr ? "\r" : "");
+  const drain = (chunk: string, flush: boolean) => {
+    const combined = (heldCr ? "\r" : "") + chunk;
+    heldCr = !flush && combined.endsWith("\r");
+    const piece = heldCr ? combined.slice(0, -1) : combined;
+    const normalized = piece.replace(/\r\n/gu, "\n").replace(/\r/gu, "\n");
+    const prevLen = buffer.length;
+    if (normalized) {
+      buffer += normalized;
+      bufferBytes += Buffer.byteLength(normalized, "utf8");
+    }
+    let scanFrom = Math.max(0, prevLen - 1);
     for (;;) {
-      const split = buffer.indexOf("\n\n");
+      const split = buffer.indexOf("\n\n", scanFrom);
       if (split === -1) break;
       const frame = buffer.slice(0, split);
       buffer = buffer.slice(split + 2);
+      bufferBytes -= Buffer.byteLength(frame, "utf8") + 2;
+      scanFrom = 0;
       consumeFrame(frame);
     }
     if (flush && buffer.trim()) {
       consumeFrame(buffer);
       buffer = "";
+      bufferBytes = 0;
     }
-    if (maxBytes > 0 && Buffer.byteLength(buffer, "utf8") > maxBytes) throw invalid("Provider response exceeds byte limit");
+    if (maxBytes > 0 && bufferBytes + (heldCr ? 1 : 0) > maxBytes) throw invalid("Provider response exceeds byte limit");
   };
   try {
     for (;;) {
       const { done, value } = await abortable(reader.read(), signal);
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      drain(false);
+      drain(decoder.decode(value, { stream: true }), false);
     }
-    buffer += decoder.decode();
-    drain(true);
+    drain(decoder.decode(), true);
   } finally {
     void reader.cancel().catch(() => {});
     reader.releaseLock();

@@ -23,7 +23,8 @@ import { PeopleStore } from "../src/people-database.js";
 import { upsertSkillProposal } from "../src/skill-proposals-store.js";
 import { shiftDate } from "../src/people-learning-time.js";
 import type { CaptainsLogExcerptRead } from "../src/steward-captains-log.js";
-import { runStewardExcerptRead } from "../src/steward-transcript.js";
+import { runStewardExcerptRead, readActiveSessionWindows } from "../src/steward-transcript.js";
+import { OodaTranscriptSource } from "../src/ooda-transcript-reader.js";
 import type { OutcomeTranscriptRequest, OutcomeTranscriptResult } from "../src/outcome-transcript-worker.js";
 import { openWorkerReader, resolveWorkerSpec } from "../src/worker-threads.js";
 
@@ -1064,4 +1065,39 @@ test("RPC abort and config reload drain an extraction lease; opted-in Steward sc
   assert.equal(h.listeners.size, 0);
   using db = new DatabaseSync(dbPath, { readOnly: true });
   assert.equal(db.prepare("SELECT count(*) n FROM work_items WHERE status='running'").get()?.n, 0);
+});
+
+test("OodaTranscriptSource.windowActivity returns null on unreadable preview DB so Steward holds capture window", async t => {
+  const h = await oodaMemory(t);
+  const receipt = h.commit("slack:channel:C123", h.main.context.principal, "Please ship the quarterly report.");
+  using source = await OodaTranscriptSource.open({
+    kind: "ooda",
+    agentId: "bill",
+    moduleUrl: h.host.transcripts.readerModuleUrl,
+    dbPath: h.host.transcripts.dbPath,
+  });
+  const branch = source.branchMetadata(receipt.event.sessionId);
+  assert.ok(branch);
+  const now = Date.now() + 60_000;
+  // Normal WAL preview returns activity, and an out-of-range window returns undefined (distinct from null).
+  const active = source.windowActivity(branch, 0, 0, now);
+  assert.ok(active && active.latestSeq >= 1);
+  assert.strictEqual(source.windowActivity(branch, 0, now + 10_000, now + 20_000), undefined);
+
+  // Simulate an unreadable rollback hot journal: preview must fail closed with null so readActiveSessionWindows returns missing.
+  const journalPath = `${h.host.transcripts.dbPath}-journal`;
+  writeFileSync(journalPath, "hot-journal");
+  try {
+    assert.strictEqual(source.windowActivity(branch, 0, 0, now), null);
+    const result = readActiveSessionWindows(
+      { databasePath: h.host.transcripts.dbPath, agentId: "bill", excludeChatTypes: [], from: 0, to: now },
+      "empty",
+      () => "read",
+      "missing",
+      source,
+    );
+    assert.equal(result, "missing");
+  } finally {
+    if (existsSync(journalPath)) unlinkSync(journalPath);
+  }
 });

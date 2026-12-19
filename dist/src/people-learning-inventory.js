@@ -424,11 +424,15 @@ export function inventoryPeople(options, ooda) {
                 person.sessionIds.push(sessionId);
     };
     if (ooda) {
+        // Session-level prefilter only: never omit out-of-window rows inside a matching session (preserves export hashes & attribution).
+        const activeSessionIds = ooda.activeWindowSessionIds(window.since, window.until);
         for (const session of ooda.listSessions()) {
             options.checkAbort?.();
             if (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent")
                 continue;
             const { sessionId } = session;
+            if (activeSessionIds !== null && !activeSessionIds.has(sessionId))
+                continue;
             const branch = ooda.branchMetadata(sessionId);
             if (!branch) {
                 gap("Transcript source changed during inventory", sessionId);

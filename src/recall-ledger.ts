@@ -981,48 +981,75 @@ function purgeRecallPersonInDb(
     // The person's own identity-matched queries are erased now (their scopes and linked fallback rows were captured above),
     // so every recall query still left in the session below belongs to someone not proven to be this person.
     if (hasQueries) result.queries = Number(db.prepare(`DELETE FROM recall_queries WHERE ${match}`).run(...args).changes);
-    const inSession = "((:session IS NOT NULL AND session_id = :session) OR (:sessionKey IS NOT NULL AND session_key = :sessionKey))";
+    // Deduplicate Pass-2 scopes by `(agent_id, session_id, session_key)` — Pass 1 already captured every `run_id`.
+    const pass2Scopes = new Map<string, { agent_id: string; session_id: string | null; session_key: string | null }>();
+    for (const scope of scopes) {
+      const session = scope.session_id ?? null, sessionKey = scope.session_key ?? null;
+      if (session === null && sessionKey === null) continue;
+      pass2Scopes.set(JSON.stringify([scope.agent_id, session, sessionKey]), { agent_id: scope.agent_id, session_id: session, session_key: sessionKey });
+    }
+    if (pass2Scopes.size === 0) return;
     // Foreign evidence: ANY non-null attribution column conflicting with the person (another provider, account or
     // sender), even with `sender_id IS NULL` (e.g. `('discord', NULL, NULL)` or `('slack', 'other-acct', NULL)`). The
     // exact negation of Pass 1's consistent-attribution predicate, so no row is ever both erasable and foreign.
     const other = `NOT (${consistent})`;
+    const prepareBySession = (sqlForColumn: (column: "session_id" | "session_key") => string) => ({
+      bySession: db.prepare(sqlForColumn("session_id")),
+      bySessionKey: db.prepare(sqlForColumn("session_key")),
+    });
     const otherSenders = [
-      ...hasQueries ? [db.prepare(`SELECT 1 FROM recall_queries WHERE agent_id = :agent AND ${inSession} AND ${other} LIMIT 1`)] : [],
-      ...attributed.map(table => db.prepare(`SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${inSession} AND ${other} LIMIT 1`)),
+      ...hasQueries ? [prepareBySession(col => `SELECT 1 FROM recall_queries WHERE agent_id = :agent AND ${col} = :val AND ${other} LIMIT 1`)] : [],
+      ...attributed.map(table => prepareBySession(col => `SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${col} = :val AND ${other} LIMIT 1`)),
     ];
     // Any remaining run-bound row survived Pass 1 only because it conflicts with the person or sits on a run that is not
     // identity-matched to them, so it may belong to another sender in a shared session (e.g. `agent:main:main`): never
     // treat that session as solo.
-    const foreignRuns = runBound.map(table => db.prepare(`SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${inSession} AND
-      run_id IS NOT NULL LIMIT 1`));
+    const foreignRuns = runBound.map(table => prepareBySession(col =>
+      `SELECT 1 FROM ${table} WHERE agent_id = :agent AND ${col} = :val AND run_id IS NOT NULL LIMIT 1`));
     // Recall queries are not run-bound-erased in Pass 1, so ANY query left in the session (e.g. run B's `(slack, NULL, UA)`
     // when purging `(slack, acct-a, UA)`: consistent, yet not identity-matched to the person) marks it shared, unless it
     // sits on one of the person's own identity-matched runs.
     const remainingQueries = hasQueries
-      ? db.prepare(`SELECT DISTINCT run_id FROM recall_queries WHERE agent_id = :agent AND ${inSession}`)
+      ? prepareBySession(col => `SELECT DISTINCT run_id FROM recall_queries WHERE agent_id = :agent AND ${col} = :val`)
       : undefined;
     const identity = { provider, sender: senderId, ...accountId ? { account: accountId } : {} };
-    const isSharedWithOther = (agent: string, session: string | null, sessionKey: string | null) => {
-      const params = { agent, session, sessionKey };
-      return otherSenders.some(statement => statement.get({ ...params, ...identity }))
-        || foreignRuns.some(statement => statement.get(params))
-        || (remainingQueries?.all(params) as { run_id: string | null }[] | undefined ?? [])
+    // Memoized strictly AFTER Pass 1 and `DELETE recall_queries` above: Pass 2 only deletes consistent run-less rows,
+    // which can never change `otherSenders`, `foreignRuns`, or `remainingQueries`.
+    const sharedMemo = new Map<string, boolean>();
+    const isSharedForColumn = (agent: string, kind: "bySession" | "bySessionKey", val: string): boolean => {
+      const key = `${kind}\0${agent}\0${val}`;
+      const cached = sharedMemo.get(key);
+      if (cached !== undefined) return cached;
+      const base = { agent, val };
+      const shared = otherSenders.some(stmts => stmts[kind].get({ ...base, ...identity }))
+        || foreignRuns.some(stmts => stmts[kind].get(base))
+        || (remainingQueries?.[kind].all(base) as { run_id: string | null }[] | undefined ?? [])
           .some(({ run_id }) => !run_id || !runs.get(agent)?.has(run_id));
+      sharedMemo.set(key, shared);
+      return shared;
     };
+    const isSharedWithOther = (agent: string, session: string | null, sessionKey: string | null) =>
+      (session !== null && isSharedForColumn(agent, "bySession", session))
+      || (sessionKey !== null && isSharedForColumn(agent, "bySessionKey", sessionKey));
     // Pass 2 (run-less rows only): erase a run-less row in the person's unshared session only when ALL of its non-null
     // attribution columns are consistent with the person (the same predicate as Pass 1), so a run-less row carrying a
     // conflicting provider, account or sender is never erased. Check BOTH the triggering scope and each candidate row's
     // own `(session_id, session_key)` for foreign evidence before deleting it. Never adopt foreign `run_id`s.
     const deleteRunlessIfUnshared = (table: PurgeTable) => {
-      const select = db.prepare(`SELECT rowid AS id, session_id, session_key FROM ${table} WHERE agent_id = :agent AND
-        ${identityOf[table] ? consistent : "1 = 1"} AND run_id IS NULL AND ${inSession}`);
+      const select = prepareBySession(col => `SELECT rowid AS id, session_id, session_key FROM ${table} WHERE agent_id = :agent AND
+        ${identityOf[table] ? consistent : "1 = 1"} AND run_id IS NULL AND ${col} = :val`);
       const remove = db.prepare(`DELETE FROM ${table} WHERE rowid = ?`);
       const seen = new Set<number>();
-      for (const scope of scopes) {
-        if (isSharedWithOther(scope.agent_id, scope.session_id ?? null, scope.session_key ?? null)) continue;
-        const params = { agent: scope.agent_id, session: scope.session_id ?? null, sessionKey: scope.session_key ?? null,
-          ...identityOf[table] ? identity : {} };
-        for (const row of select.all(params) as { id: number; session_id: string | null; session_key: string | null }[]) {
+      for (const scope of pass2Scopes.values()) {
+        if (isSharedWithOther(scope.agent_id, scope.session_id, scope.session_key)) continue;
+        const candidates: { id: number; session_id: string | null; session_key: string | null }[] = [];
+        if (scope.session_id !== null) {
+          candidates.push(...select.bySession.all({ agent: scope.agent_id, val: scope.session_id, ...identityOf[table] ? identity : {} }) as typeof candidates);
+        }
+        if (scope.session_key !== null) {
+          candidates.push(...select.bySessionKey.all({ agent: scope.agent_id, val: scope.session_key, ...identityOf[table] ? identity : {} }) as typeof candidates);
+        }
+        for (const row of candidates) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
           if (isSharedWithOther(scope.agent_id, row.session_id ?? null, row.session_key ?? null)) continue;

@@ -84,7 +84,8 @@ const hash = (text) => createHash("sha256").update(text).digest("hex");
  */
 export function readExpectationExcerpts(input, ooda) {
     const { databasePath, agentId, excludeChatTypes, from, to, cursor } = input;
-    return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true }, { excerpts: [] }, (windows, reader) => {
+    const skipSessionKey = (sessionKey) => AUTOMATION.test(sessionKey) || isCronSessionKey(sessionKey, input.syntheticInput);
+    return readActiveSessionWindows({ databasePath, agentId, excludeChatTypes, from, to, cursor, identity: true, skipSessionKey }, { excerpts: [] }, (windows, reader) => {
         const excerpts = [];
         const { maxSessions, maxCharsPerSession: maxChars } = input;
         let resumeAtMs = Infinity, unattributedUnread = false;

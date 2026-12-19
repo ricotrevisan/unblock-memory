@@ -143,6 +143,8 @@ export function readActiveSessionWindows(options, empty, read, missing = empty, 
         for (const { rewriteGeneration, ...session } of sessions) {
             const sessionId = String(session.sessionId);
             generations.set(sessionId, String(rewriteGeneration));
+            if (options.skipSessionKey?.(String(session.sessionKey ?? "")))
+                continue;
             const cursorSeq = cursor.get(sessionId);
             const seen = typeof cursorSeq === "number" && Number.isFinite(cursorSeq) ? cursorSeq : UNSEEN_SEQUENCE;
             const activity = owed(sessionId, seen, options.from, options.to);
@@ -347,7 +349,7 @@ export function visibleTranscriptMessage(parsed, injectedContext, syntheticInput
         inputProvenance: message.inputProvenance ?? message.provenance ?? event?.inputProvenance,
         display: message.display ?? event?.display,
     }, syntheticInput);
-    return { role: message.role, input };
+    return { role: message.role, input, ...(typeof event?.id === "string" && event.id ? { eventId: event.id } : {}) };
 }
 /**
  * Per-session unattended-turn tracking, fed every visible message in active order. A cron wrapper or a non-alias
@@ -394,7 +396,7 @@ export function readSessionCandidates(reader, sessionId, options) {
         const classified = options.classify(row.eventJson);
         if (!classified)
             return;
-        const { role, input } = classified;
+        const { role, input, eventId } = classified;
         if (unattendedTurn(role, input) || isSyntheticEvidence(input)) {
             if (role === "user" && options.automation.test(input.text)) {
                 automated = true;
@@ -409,14 +411,14 @@ export function readSessionCandidates(reader, sessionId, options) {
             return;
         }
         candidates.push({ role, text: detachString(input.text), seq: row.seq, createdAt: row.createdAt,
-            ...(options.messageIds ? { messageId: detachString(liveTranscriptMessageId(row)) } : {}) });
+            ...(options.messageIds ? { messageId: detachString(eventId ?? liveTranscriptMessageId(row)) } : {}) });
         if (maxChars > 0) {
             const redacted = redactSecrets(input.text);
             chars += redacted.length - resumeOffset(resume, row.seq, redacted);
             if (chars > maxChars)
                 capped = true;
         }
-    });
+    }, { stewardSeenSeq: seenSeq });
     if (read.kind !== "ready")
         return { kind: "unavailable" };
     if (automated)

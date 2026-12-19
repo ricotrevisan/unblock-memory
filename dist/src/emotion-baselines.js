@@ -304,10 +304,17 @@ function createGradeAssessor(db, queue, options, personGenerationMatches, onComp
     const { now, minimum, recompare } = options;
     const prior = db.prepare(`SELECT id,result_json,json_extract(result_json,'$.status') status FROM inside_out_deviations
     WHERE interaction_id=? AND rubric=? AND grade_signature=? ORDER BY assessed_at DESC,rowid DESC LIMIT 1`);
+    const priorBatch = db.prepare(`SELECT interaction_id,grade_signature,id,result_json,json_extract(result_json,'$.status') status
+    FROM inside_out_deviations
+    WHERE rubric=? AND interaction_id IN (SELECT value FROM json_each(?))
+    ORDER BY assessed_at DESC,rowid DESC`);
     const save = db.prepare("INSERT OR IGNORE INTO inside_out_deviations VALUES (?,?,?,?,?,?,?,?)");
     const grade = db.prepare(`SELECT ${GRADE} FROM inside_out WHERE interaction_id=? AND rubric=?`);
-    return (row, signature, decide, fence, population) => {
-        const previous = prior.get(row.interaction_id, row.rubric, signature);
+    let cachedBatch;
+    const assess = (row, signature, decide, fence, population) => {
+        const previous = cachedBatch
+            ? cachedBatch.get(`${String(row.interaction_id)}\0${signature}`)
+            : prior.get(row.interaction_id, row.rubric, signature);
         // An existing assessment stands for its grade, except future_time: that only described the clock.
         if (!recompare && previous && previous.status !== "future_time")
             return;
@@ -334,11 +341,29 @@ function createGradeAssessor(db, queue, options, personGenerationMatches, onComp
             onComparison(Number(save.run(id, row.interaction_id, row.rubric, signature, now, result.baselineId, result.personId, json).changes));
         }, population);
     };
+    return Object.assign(assess, {
+        prefetchPage(rubric, rows) {
+            if (!rows.length) {
+                cachedBatch = undefined;
+                return;
+            }
+            const map = new Map();
+            const ids = JSON.stringify(rows.map(r => String(r.interaction_id)));
+            for (const hit of priorBatch.all(rubric, ids)) {
+                const key = `${String(hit.interaction_id)}\0${String(hit.grade_signature)}`;
+                if (!map.has(key))
+                    map.set(key, hit);
+            }
+            cachedBatch = map;
+        },
+        clearPrefetch() { cachedBatch = undefined; },
+    });
 }
-function* iterateComparableGrades(page, person, rubric, model, now) {
+function* iterateComparableGrades(page, person, rubric, model, now, onPage) {
     let last;
     for (;;) {
         const batch = page.all(person, rubric, model, now, now, last?.target_at ?? null, last?.target_at ?? null, last?.target_at ?? null, last?.interaction_id ?? null, PAGE);
+        onPage?.(batch);
         yield* batch;
         if (batch.length < PAGE)
             return;
@@ -352,7 +377,7 @@ function refreshPopulation(queue, assess, statements, group, options, personGene
     /** Whether this population's committed grades up to `end` still hash to what this pass read. */
     const prefixMatches = (tx, end, expected) => populationPrefixDigest(tx.populationDigests.get(populationKey(group)), end) === expected;
     const existing = new Map(statements.stored.all(person, rubric, model).map(row => [Number(row.week_start), String(row.id)]));
-    const source = iterateComparableGrades(statements.page, person, rubric, model, now);
+    const source = iterateComparableGrades(statements.page, person, rubric, model, now, batch => assess.prefetchPage(rubric, batch));
     let next = source.next(), previous;
     const cumulative = histograms(), current = new Set();
     const seenDigest = createHash("sha256");
@@ -405,6 +430,7 @@ function refreshPopulation(queue, assess, statements, group, options, personGene
         }
         previous = { id, end, weekly, expectedPrefix };
     }
+    assess.clearPrefetch();
     const expectedFull = seenDigest.digest("hex");
     // Weeks no longer backed by linked grades are replaced, not retained as revisions.
     for (const [start, id] of existing) {

@@ -548,8 +548,13 @@ test("purgeRecallPerson never creates tables in an uninitialized DB", async () =
   try {
     const emptyDb = join(root, "empty.sqlite");
     const dbInit = openMemoryDatabase(emptyDb);
+    const beforeSchema = dbInit.prepare("SELECT type, name FROM sqlite_schema ORDER BY type, name").all();
     dbInit.close();
     assert.deepEqual(purgeRecallPerson(emptyDb, { provider: "slack", senderId: "U123" }), { queries: 0, skillEvents: 0, turns: 0, fallbackSearches: 0 });
+    const dbAfter = openMemoryDatabase(emptyDb);
+    const afterSchema = dbAfter.prepare("SELECT type, name FROM sqlite_schema ORDER BY type, name").all();
+    dbAfter.close();
+    assert.deepEqual(afterSchema, beforeSchema, "purgeRecallPerson must never create tables or indexes on an uninitialized DB");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

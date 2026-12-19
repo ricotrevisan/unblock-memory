@@ -738,6 +738,31 @@ test("SSE streaming decodes response.completed, response.failed, error, and prem
   assert.ok(ds.ok);
   assert.deepEqual(ds.data, { answer: "streamed" });
 
+  // SSE chunk boundaries: CR|LF split across chunks, lone-CR delimiters, \n|\n split across chunks, and oversized frame rejection.
+  const splitBoundaries = scriptedWith(instant, sse([
+    `data: {"type":"response.output_text.delta","delta":"a"}\r`,
+    `\n\r`,
+    `\ndata: ${completedBody}\r\r`,
+  ]));
+  const sb = await splitBoundaries.runner.complete(complete);
+  assert.ok(sb.ok);
+  assert.deepEqual(sb.data, { answer: "streamed" });
+
+  const splitLf = scriptedWith(instant, sse([
+    `data: {"type":"response.output_text.delta","delta":"b"}\n`,
+    `\ndata: ${completedBody}\n`,
+    `\n`,
+  ]));
+  const sl = await splitLf.runner.complete(complete);
+  assert.ok(sl.ok);
+  assert.deepEqual(sl.data, { answer: "streamed" });
+
+  const hugeFrame = scriptedWith(smallCap, sse([`data: {"type":"response.output_text.delta","delta":"${"z".repeat(600)}"}`]));
+  const hf = await hugeFrame.runner.complete(complete);
+  assert.ok(!hf.ok);
+  assert.equal(hf.code, "invalid_output");
+  assert.match(hf.error, /byte limit/u);
+
   // Explicit provider.stream=false sends non-streaming wire flag.
   const nonStream = scriptedWith({ ...deps, config: resolveStewardConfig({ provider: { stream: false } }) },
     collected(message('{"answer":"buffered"}')));

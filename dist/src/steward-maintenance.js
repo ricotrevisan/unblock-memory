@@ -232,6 +232,8 @@ export async function runStewardMaintenancePass(options) {
                     irrelevant += 1;
                 continue;
             }
+            if (!runner || modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs))
+                continue;
             const detailMeta = task.type === "quality_review" ? parseQualityDetail(task.detail) : {};
             const virtualPath = `qmd://${task.collection}/${task.path}`;
             const fromLine = detailMeta.from ? Math.max(1, detailMeta.from - 15) : 1;
@@ -258,8 +260,6 @@ export async function runStewardMaintenancePass(options) {
                 errors.push(`read_not_found:${task.id}`);
                 continue;
             }
-            if (!runner || modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs))
-                continue;
             const excerpt = clipText(readResult.text || detailMeta.excerpt || "", maxContextChars);
             const taskHeader = [
                 `Task ID: ${task.id}`,

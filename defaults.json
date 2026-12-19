@@ -173,7 +173,8 @@
     "learningReconcileRetryMs": 60000,
     "learningStartupRetryLimit": 8,
     "learningNightlyTimeoutSec": 2700,
-    "learningWeeklyTimeoutSec": 3600
+    "learningWeeklyTimeoutSec": 3600,
+    "primerCacheMaxRows": 2000
   },
   "responseAudit": {
     "deadlineMs": 120000,
@@ -198,7 +199,8 @@
     "defaultMaxEpisodes": 20,
     "maxSessionsPerPass": 0,
     "defaultIntervalMinutes": 60,
-    "episodeConcurrency": 1
+    "episodeConcurrency": 1,
+    "reviewRefreshLimit": 1000
   },
   "insideOut": {
     "retryFloorMs": 3600000,
@@ -219,7 +221,8 @@
     "readerBusyTimeoutMs": 1000,
     "watchDebounceMs": 250,
     "watchRetryMs": 1000,
-    "flushReserveTokensFloor": 20000
+    "flushReserveTokensFloor": 20000,
+    "readerCacheMaxEntries": 64
   },
   "manager": {
     "watchRetries": 1,
@@ -286,7 +289,8 @@
     "leaseMs": 120000,
     "heartbeatMs": 20000,
     "maxConcurrentWorkers": 2,
-    "maxWakeDeferralMs": 30000
+    "maxWakeDeferralMs": 30000,
+    "unchangedBatchSize": 256
   },
   "startup": {
     "jitterMaxMs": 15000

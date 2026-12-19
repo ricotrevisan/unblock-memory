@@ -140,6 +140,7 @@ function crystalsAnalysis(manager, analysisExecutable) {
             clusterId, ...(memberLimit !== undefined ? { topK: memberLimit } : {}), ...(sort ? { sort } : {}),
             ...(offset !== undefined ? { offset } : {}),
         }),
+        ...(manager.withClusterReader ? { withClusterReader: (fn) => manager.withClusterReader(fn) } : {}),
         ...(analysisExecutable ? { recluster: (signal) => manager.recluster(undefined, signal) } : {}),
     };
 }

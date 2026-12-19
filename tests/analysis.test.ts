@@ -795,11 +795,27 @@ test("duplicate groups look up canonical occurrences through the canonical index
     const db = store.internal.db;
     ensureMemoryAnalysisSchema(db);
     ensureMemoryAnalysisSchema(db);
-    const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT duplicate_hash FROM memory_analysis_duplicate_occurrences duplicates
-      WHERE duplicates.run_id = ? AND ((duplicates.canonical_hash = ? AND duplicates.canonical_seq = ?)
-        OR (duplicates.duplicate_hash = ? AND duplicates.duplicate_seq = ?))`)
-      .all<{ detail: string }>("run", "h", 0, "h", 0).map((row) => row.detail).join("\n");
-    assert.match(plan, /idx_memory_analysis_dup_canonical/, plan);
+    const pageJson = JSON.stringify(Array.from({ length: 50 }, (_, i) => [`h${i}`, i]));
+    const plan = db.prepare(`EXPLAIN QUERY PLAN
+      WITH page(hash, seq) AS MATERIALIZED (
+        SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+      ),
+      matched_ids AS (
+        SELECT d.rowid AS rid FROM page p CROSS JOIN memory_analysis_duplicate_occurrences d
+        WHERE d.run_id = ? AND d.canonical_hash = p.hash AND d.canonical_seq = p.seq
+        UNION
+        SELECT d.rowid AS rid FROM page p CROSS JOIN memory_analysis_duplicate_occurrences d
+        WHERE d.run_id = ? AND d.duplicate_hash = p.hash AND d.duplicate_seq = p.seq
+      )
+      SELECT duplicate_document.collection, duplicate_document.path, duplicates.content_fingerprint, COUNT(*) AS occurrence_count
+      FROM matched_ids m
+      JOIN memory_analysis_duplicate_occurrences duplicates ON duplicates.rowid = m.rid
+      JOIN documents duplicate_document ON duplicate_document.hash = duplicates.duplicate_hash AND duplicate_document.active = 1
+      WHERE EXISTS (SELECT 1 FROM documents cd WHERE cd.hash = duplicates.canonical_hash AND cd.active = 1)
+      GROUP BY duplicate_document.collection, duplicate_document.path, duplicates.content_fingerprint`)
+      .all<{ detail: string }>(pageJson, "run", "run").map((row) => row.detail).join("\n");
+    assert.match(plan, /idx_memory_analysis_dup_canonical \(run_id=\? AND canonical_hash=\? AND canonical_seq=\?\)/, plan);
+    assert.doesNotMatch(plan, /SCAN documents/, plan);
   } finally {
     await store.close();
   }

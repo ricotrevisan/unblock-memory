@@ -1,56 +1,7 @@
-var __addDisposableResource = (this && this.__addDisposableResource) || function (env, value, async) {
-    if (value !== null && value !== void 0) {
-        if (typeof value !== "object" && typeof value !== "function") throw new TypeError("Object expected.");
-        var dispose, inner;
-        if (async) {
-            if (!Symbol.asyncDispose) throw new TypeError("Symbol.asyncDispose is not defined.");
-            dispose = value[Symbol.asyncDispose];
-        }
-        if (dispose === void 0) {
-            if (!Symbol.dispose) throw new TypeError("Symbol.dispose is not defined.");
-            dispose = value[Symbol.dispose];
-            if (async) inner = dispose;
-        }
-        if (typeof dispose !== "function") throw new TypeError("Object not disposable.");
-        if (inner) dispose = function() { try { inner.call(this); } catch (e) { return Promise.reject(e); } };
-        env.stack.push({ value: value, dispose: dispose, async: async });
-    }
-    else if (async) {
-        env.stack.push({ async: true });
-    }
-    return value;
-};
-var __disposeResources = (this && this.__disposeResources) || (function (SuppressedError) {
-    return function (env) {
-        function fail(e) {
-            env.error = env.hasError ? new SuppressedError(e, env.error, "An error was suppressed during disposal.") : e;
-            env.hasError = true;
-        }
-        var r, s = 0;
-        function next() {
-            while (r = env.stack.pop()) {
-                try {
-                    if (!r.async && s === 1) return s = 0, env.stack.push(r), Promise.resolve().then(next);
-                    if (r.dispose) {
-                        var result = r.dispose.call(r.value);
-                        if (r.async) return s |= 2, Promise.resolve(result).then(next, function(e) { fail(e); return next(); });
-                    }
-                    else s |= 1;
-                }
-                catch (e) {
-                    fail(e);
-                }
-            }
-            if (s === 1) return env.hasError ? Promise.reject(env.error) : Promise.resolve();
-            if (env.hasError) throw env.error;
-        }
-        return next();
-    };
-})(typeof SuppressedError === "function" ? SuppressedError : function (error, suppressed, message) {
-    var e = new Error(message);
-    return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
-});
+import { lstatSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { DEFAULTS } from "./defaults.js";
 import { record } from "./guards.js";
 import { openMemoryPreview } from "./memory-database.js";
@@ -65,9 +16,24 @@ const activeMetadata = `WITH RECURSIVE branch(event_id, parent_event_id, seq, oc
   FROM branch b JOIN events e ON e.event_id=b.parent_event_id
   WHERE e.seq < b.seq AND e.seq > ?
 )`;
+const EVENT_ROW_SQL = `SELECT event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id,
+  sender_name, trust_tier, visibility_json, payload_json, occurred_at, observed_at, idempotency_key FROM events WHERE event_id=?`;
+function decodeOodaEventRow(row) {
+    return {
+        eventId: String(row.event_id), sessionId: String(row.session_id), seq: Number(row.seq),
+        parentEventId: row.parent_event_id == null ? null : String(row.parent_event_id),
+        runId: row.run_id == null ? null : String(row.run_id), kind: row.kind,
+        role: row.role, senderId: row.sender_id == null ? null : String(row.sender_id),
+        senderName: row.sender_name == null ? null : String(row.sender_name), trustTier: row.trust_tier,
+        visibility: JSON.parse(String(row.visibility_json)), payload: JSON.parse(String(row.payload_json)),
+        occurredAt: Number(row.occurred_at), observedAt: Number(row.observed_at),
+        idempotencyKey: row.idempotency_key == null ? null : String(row.idempotency_key),
+    };
+}
 export class OodaTranscriptSource {
     reader;
     dbPath;
+    #preview;
     constructor(reader, dbPath) {
         this.reader = reader;
         this.dbPath = dbPath;
@@ -76,7 +42,120 @@ export class OodaTranscriptSource {
         const module = await import(moduleUrl);
         return new OodaTranscriptSource(module.openOodaTranscriptReader({ dbPath }), dbPath);
     }
+    /**
+     * Run one synchronous read-only snapshot against the OODA SQLite DB. Reuses a `readonly_shm=1` (WAL) handle
+     * across calls (never caching an `immutable=1` handle), and ALWAYS rolls back its read transaction in `finally`
+     * so OODA WAL checkpointing is never pinned. Returns `{ ok: false }` when the preview DB cannot be safely opened,
+     * distinguishing "unreadable/missing" from a callback returning `undefined` ("no activity").
+     */
+    #withPreviewSnapshot(fn, signal) {
+        const file = lstatSync(this.dbPath, { throwIfNoEntry: false, bigint: true });
+        if (!file?.isFile())
+            return { ok: false };
+        const wal = lstatSync(`${this.dbPath}-wal`, { throwIfNoEntry: false });
+        const shm = lstatSync(`${this.dbPath}-shm`, { throwIfNoEntry: false });
+        const journal = lstatSync(`${this.dbPath}-journal`, { throwIfNoEntry: false });
+        const identity = `${file.dev}:${file.ino}`;
+        const reusableWal = Boolean(wal && shm && !journal);
+        let db;
+        let owned = false;
+        if (reusableWal) {
+            if (this.#preview && this.#preview.identity !== identity) {
+                try {
+                    this.#preview.db.close();
+                }
+                catch { }
+                this.#preview = undefined;
+            }
+            if (!this.#preview) {
+                const url = pathToFileURL(this.dbPath);
+                url.search = "readonly_shm=1";
+                let opened;
+                try {
+                    opened = new DatabaseSync(url.href, { readOnly: true });
+                }
+                catch {
+                    return { ok: false };
+                }
+                try {
+                    opened.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.mainBusyTimeoutMs}`);
+                    opened.prepare("PRAGMA schema_version").get();
+                    this.#preview = { db: opened, identity };
+                }
+                catch {
+                    try {
+                        opened.close();
+                    }
+                    catch { }
+                    return { ok: false };
+                }
+            }
+            db = this.#preview.db;
+        }
+        else {
+            if (this.#preview) {
+                try {
+                    this.#preview.db.close();
+                }
+                catch { }
+                this.#preview = undefined;
+            }
+            try {
+                db = openMemoryPreview(this.dbPath);
+            }
+            catch {
+                return { ok: false };
+            }
+            if (!db)
+                return { ok: false };
+            owned = true;
+        }
+        try {
+            db.exec("BEGIN");
+            try {
+                return { ok: true, value: fn(db) };
+            }
+            finally {
+                try {
+                    db.exec("ROLLBACK");
+                }
+                catch { }
+            }
+        }
+        catch (error) {
+            if (!owned && this.#preview?.db === db) {
+                try {
+                    db.close();
+                }
+                catch { }
+                this.#preview = undefined;
+            }
+            if (signal?.aborted)
+                throw error;
+            return { ok: false };
+        }
+        finally {
+            if (owned) {
+                try {
+                    db.close();
+                }
+                catch { }
+            }
+        }
+    }
     listSessions() { return this.reader.listSessions({ limit: 0 }); }
+    /**
+     * Session-level prefilter: returns every session_id that has at least one event with `occurred_at` in `[from, through)`.
+     * Strict superset of active-branch sessions in that window; returns `null` if preview DB is unavailable.
+     */
+    activeWindowSessionIds(from, through) {
+        const snap = this.#withPreviewSnapshot(db => {
+            const rows = db.prepare("SELECT DISTINCT session_id FROM events WHERE occurred_at >= ? AND occurred_at < ?")
+                .all(from, through);
+            return new Set(rows.map(row => String(row.session_id)));
+        });
+        return snap.ok ? snap.value : null;
+    }
     branchMetadata(sessionId) {
         // Public readBranch is the only worker API that includes the conversation.
         return this.reader.readBranch(sessionId, { fromSeq: Number.MAX_SAFE_INTEGER, limit: 1 });
@@ -88,7 +167,49 @@ export class OodaTranscriptSource {
     }
     /** Full active prefix, including tool calls and compactions omitted from readVisibleDelta. */
     scanBranch(branch, visit, { maxBytes = 0, maxEvents = 0, signal, afterSeq = 0, allowArchived = false } = {}) {
-        let seq = Math.max(0, afterSeq), count = 0, bytes = 0;
+        const floorSeq = Math.max(0, afterSeq);
+        if (floorSeq >= branch.maxSeq)
+            return this.isCurrent(branch, allowArchived) ? "ready" : "stale";
+        let emitted = false;
+        const fastSnap = branch.session.activeLeafEventId
+            ? this.#withPreviewSnapshot(db => {
+                const live = db.prepare("SELECT status, rewrite_generation FROM sessions WHERE session_id=?")
+                    .get(branch.session.sessionId);
+                if (!live || (!allowArchived && live.status === "archived") || String(live.rewrite_generation) !== branch.rewriteGeneration) {
+                    return "stale";
+                }
+                const payload = db.prepare(EVENT_ROW_SQL);
+                const entries = db.prepare(`${activeMetadata}
+          SELECT b.event_id, b.seq FROM branch b WHERE b.seq <= ? ORDER BY b.seq`)
+                    .iterate(branch.session.sessionId, branch.session.activeLeafEventId, floorSeq, branch.maxSeq);
+                let count = 0, bytes = 0, lastSeq = floorSeq;
+                for (const entry of entries) {
+                    signal?.throwIfAborted();
+                    const seq = Number(entry.seq);
+                    if (seq <= lastSeq || typeof entry.event_id !== "string")
+                        return "unreadable";
+                    lastSeq = seq;
+                    const row = payload.get(entry.event_id);
+                    if (!row)
+                        return "unreadable";
+                    const event = decodeOodaEventRow(row);
+                    if ((maxEvents && ++count > maxEvents) || (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes))
+                        return "oversized";
+                    emitted = true;
+                    if (visit(event) === false)
+                        break;
+                }
+                return "ready";
+            }, signal)
+            : { ok: false };
+        if (fastSnap.ok) {
+            if (fastSnap.value !== "ready")
+                return fastSnap.value;
+            return this.isCurrent(branch, allowArchived) ? "ready" : "stale";
+        }
+        if (emitted)
+            return "unreadable";
+        let seq = floorSeq, count = 0, bytes = 0;
         scan: while (seq < branch.maxSeq) {
             signal?.throwIfAborted();
             const remaining = maxEvents ? Math.min(Number.MAX_SAFE_INTEGER, maxEvents - count + 1) : 0;
@@ -115,43 +236,28 @@ export class OodaTranscriptSource {
         }
         return this.isCurrent(branch, allowArchived) ? "ready" : "stale";
     }
-    /** Exact owed activity without reading any payload, including archived branches. */
+    /** Exact owed activity without reading any payload, including archived branches. Returns `null` if preview DB is unavailable. */
     windowActivity(branch, afterSeq, from, through) {
-        const env_1 = { stack: [], error: void 0, hasError: false };
-        try {
-            const db = __addDisposableResource(env_1, openMemoryPreview(this.dbPath), false);
-            if (!db)
-                return null;
+        const snap = this.#withPreviewSnapshot(db => {
             const row = db.prepare(`${activeMetadata}
-      SELECT MAX(seq) latestSeq, MIN(occurred_at) earliestAt, MAX(occurred_at) latestAt
-      FROM branch WHERE seq > ? AND occurred_at BETWEEN ? AND ?`)
+        SELECT MAX(seq) latestSeq, MIN(occurred_at) earliestAt, MAX(occurred_at) latestAt
+        FROM branch WHERE seq > ? AND occurred_at BETWEEN ? AND ?`)
                 .get(branch.session.sessionId, branch.session.activeLeafEventId, afterSeq, afterSeq, from, through);
             if (typeof row?.latestSeq === "number")
                 return {
                     latestSeq: row.latestSeq, earliestAt: Number(row.earliestAt), latestAt: Number(row.latestAt),
                 };
-        }
-        catch (e_1) {
-            env_1.error = e_1;
-            env_1.hasError = true;
-        }
-        finally {
-            __disposeResources(env_1);
-        }
+            return undefined;
+        });
+        return snap.ok ? snap.value : null;
     }
     /** One active metadata traversal; hydrate one matching event at a time (including an oversized single event). */
     scanWindow(branch, visit, { from, through, maxSeq = branch.maxSeq, keepUserContext = false, maxBytes = 0, maxEvents = 0, signal }) {
-        const env_2 = { stack: [], error: void 0, hasError: false };
-        try {
-            const db = __addDisposableResource(env_2, openMemoryPreview(this.dbPath), false);
-            if (!db)
-                return "unreadable";
-            db.exec("BEGIN");
-            const payload = db.prepare(`SELECT event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id,
-      sender_name, trust_tier, visibility_json, payload_json, occurred_at, observed_at, idempotency_key FROM events WHERE event_id=?`);
+        const snap = this.#withPreviewSnapshot(db => {
+            const payload = db.prepare(EVENT_ROW_SQL);
             const entries = db.prepare(`${activeMetadata}
-      SELECT b.event_id FROM branch b WHERE b.seq <= ? AND (b.occurred_at BETWEEN ? AND ?
-        ${keepUserContext ? "OR EXISTS (SELECT 1 FROM events e WHERE e.event_id=b.event_id AND e.role='user')" : ""}) ORDER BY b.seq`)
+        SELECT b.event_id FROM branch b WHERE b.seq <= ? AND (b.occurred_at BETWEEN ? AND ?
+          ${keepUserContext ? "OR EXISTS (SELECT 1 FROM events e WHERE e.event_id=b.event_id AND e.role='user')" : ""}) ORDER BY b.seq`)
                 .iterate(branch.session.sessionId, branch.session.activeLeafEventId, 0, maxSeq, from, through);
             let count = 0, bytes = 0;
             for (const { event_id } of entries) {
@@ -163,34 +269,76 @@ export class OodaTranscriptSource {
                 const row = payload.get(event_id);
                 if (!row)
                     return "unreadable";
-                const event = {
-                    eventId: String(row.event_id), sessionId: String(row.session_id), seq: Number(row.seq),
-                    parentEventId: row.parent_event_id == null ? null : String(row.parent_event_id),
-                    runId: row.run_id == null ? null : String(row.run_id), kind: row.kind,
-                    role: row.role, senderId: row.sender_id == null ? null : String(row.sender_id),
-                    senderName: row.sender_name == null ? null : String(row.sender_name), trustTier: row.trust_tier,
-                    visibility: JSON.parse(String(row.visibility_json)), payload: JSON.parse(String(row.payload_json)),
-                    occurredAt: Number(row.occurred_at), observedAt: Number(row.observed_at),
-                    idempotencyKey: row.idempotency_key == null ? null : String(row.idempotency_key),
-                };
+                const event = decodeOodaEventRow(row);
                 if (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes)
                     return "oversized";
                 if (visit(event) === false)
                     break;
             }
-            return this.isCurrent(branch) ? "ready" : "stale";
-        }
-        catch (e_2) {
-            env_2.error = e_2;
-            env_2.hasError = true;
-        }
-        finally {
-            __disposeResources(env_2);
-        }
+            return "ready";
+        }, signal);
+        if (!snap.ok)
+            return "unreadable";
+        if (snap.value !== "ready")
+            return snap.value;
+        return this.isCurrent(branch) ? "ready" : "stale";
     }
     /** Stream only visible messages within the captured prefix. A forward append does not invalidate that prefix. */
     async scanVisible(branch, visit, { maxBytes = 0, maxEvents = 0, signal } = {}) {
         const sessionId = branch.session.sessionId;
+        if (branch.maxSeq <= 0)
+            return this.isCurrent(branch) ? "ready" : "stale";
+        if (branch.session.activeLeafEventId) {
+            const idsSnap = this.#withPreviewSnapshot(db => {
+                const live = db.prepare("SELECT status, rewrite_generation FROM sessions WHERE session_id=?")
+                    .get(sessionId);
+                if (!live || live.status === "archived" || String(live.rewrite_generation) !== branch.rewriteGeneration) {
+                    return { status: "stale" };
+                }
+                const rows = db.prepare(`${activeMetadata}
+          SELECT b.event_id FROM branch b JOIN events e ON e.event_id=b.event_id
+          WHERE b.seq <= ? AND e.kind IN ('user', 'assistant')
+            AND coalesce(json_extract(e.visibility_json, '$.isHidden'), 0) = 0
+            AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
+            AND coalesce(json_extract(e.visibility_json, '$.deliveryMirror'), 0) = 0
+          ORDER BY b.seq`)
+                    .all(sessionId, branch.session.activeLeafEventId, 0, branch.maxSeq);
+                return { status: "ok", ids: rows.map(row => String(row.event_id)) };
+            });
+            if (idsSnap.ok) {
+                if (idsSnap.value.status === "stale")
+                    return "stale";
+                let events = 0, bytes = 0;
+                const chunkSize = Math.max(1, pages.oodaPageEvents);
+                for (let offset = 0; offset < idsSnap.value.ids.length; offset += chunkSize) {
+                    signal?.throwIfAborted();
+                    const slice = idsSnap.value.ids.slice(offset, offset + chunkSize);
+                    const chunkSnap = this.#withPreviewSnapshot(db => {
+                        const payload = db.prepare(EVENT_ROW_SQL);
+                        for (const id of slice) {
+                            signal?.throwIfAborted();
+                            const row = payload.get(id);
+                            if (!row)
+                                return "unreadable";
+                            const event = decodeOodaEventRow(row);
+                            if ((maxEvents && events >= maxEvents) || (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes)) {
+                                return "oversized";
+                            }
+                            events++;
+                            visit(event);
+                        }
+                        return "ok";
+                    }, signal);
+                    if (!chunkSnap.ok)
+                        return "unreadable";
+                    if (chunkSnap.value !== "ok")
+                        return chunkSnap.value;
+                    if (offset + chunkSize < idsSnap.value.ids.length)
+                        await nextTurn(undefined, { signal });
+                }
+                return this.isCurrent(branch) ? "ready" : "stale";
+            }
+        }
         let cursor = null;
         let events = 0, bytes = 0;
         while (branch.maxSeq > 0) {
@@ -240,7 +388,16 @@ export class OodaTranscriptSource {
         }
         return this.isCurrent(branch) ? "ready" : "stale";
     }
-    [Symbol.dispose]() { this.reader.close(); }
+    [Symbol.dispose]() {
+        if (this.#preview) {
+            try {
+                this.#preview.db.close();
+            }
+            catch { }
+            this.#preview = undefined;
+        }
+        this.reader.close();
+    }
 }
 export function visibleOodaEvent(event) {
     const visibility = event.visibility;

@@ -242,12 +242,14 @@ export function readSnapshot(params, consume) {
             ? `CASE WHEN json_valid(n.entry_json) THEN json_extract(n.entry_json,'$.heartbeatIsolatedBaseSessionKey') END` : "NULL");
         if (!includeAutomation)
             db.function("standalone_automation", { deterministic: true }, (key, via, base, spawn) => Number(isStandaloneAutomationSession(key, via, base, spawn)));
-        const clocks = ["w.started_at", "w.ended_at", "(SELECT MAX(e.created_at) FROM transcript_events e WHERE e.session_id=w.session_id)",
+        const headerClocks = ["w.started_at", "w.ended_at",
             ...["updated_at", "transcript_updated_at"].filter(col => windowColumns.has(col)).map(col => `w.${col}`),
             ...["last_activity_at", "last_interaction_at"].filter(col => joinNodes && nodeColumns.has(col))
                 .map(col => `CASE WHEN ${currentNode} THEN n.${col} END`)];
-        const activity = `MAX(w.created_at,${clocks.map(clock => `COALESCE(${clock},w.created_at)`).join(",")})`;
+        const headerActivity = `MAX(w.created_at,${headerClocks.map(clock => `COALESCE(${clock},w.created_at)`).join(",")})`;
+        const activityFilter = `w.created_at IS NOT NULL AND (${headerActivity} >= ? OR EXISTS (SELECT 1 FROM transcript_events e WHERE e.session_id=w.session_id AND e.created_at >= ?))`;
         const placeholders = params.chatTypes.map(() => "?").join(", ");
+        const cutoff = maxAgeDays ? (params.retentionAsOfMs ?? Date.now()) - maxAgeDays * 86_400_000 : 0;
         const windows = db.prepare(`
       SELECT
         w.session_id AS sessionId,
@@ -272,10 +274,10 @@ export function readSnapshot(params, consume) {
       AND (c.kind IS NULL OR c.kind=w.chat_type)
       ${windowColumns.has("session_scope") ? "AND (w.session_scope IS NOT 'shared-main' OR w.chat_type='direct')" : ""}
       ${includeAutomation ? "" : `AND NOT standalone_automation(w.session_key,${createdVia},${heartbeatBase},${spawnedBy})`}
-      ${maxAgeDays ? `AND ${activity} >= ?` : ""}
+      ${maxAgeDays ? `AND ${activityFilter}` : ""}
       GROUP BY w.session_id
       ORDER BY w.created_at, w.session_id
-    `).all(...params.chatTypes, ...(maxAgeDays ? [(params.retentionAsOfMs ?? Date.now()) - maxAgeDays * 86_400_000] : []));
+    `).all(...params.chatTypes, ...(maxAgeDays ? [cutoff, cutoff] : []));
         const documentPaths = resolveDocumentPaths(windows, params.previousManifest);
         const { projection: options } = params;
         const read = (window) => {
@@ -331,8 +333,10 @@ export function readSnapshot(params, consume) {
             }
             return entry({ state: "ready", events, projection, diagnostics });
         };
-        for (const window of windows)
-            consume(read(window));
+        for (const window of windows) {
+            if (consume(read(window)) === false)
+                break;
+        }
         db.exec("COMMIT");
     }
     catch (error) {
@@ -407,7 +411,8 @@ async function readOodaSnapshot(source, params, consume) {
             const documentPath = paths.get(row.sessionId);
             const sourceFingerprint = JSON.stringify(row);
             const transcript = snapshotUnchanged(params, row, documentPath, sourceFingerprint) ? { state: "unchanged" } : await read(row);
-            consume({ row, documentPath, sourceFingerprint, transcript });
+            if (consume({ row, documentPath, sourceFingerprint, transcript }) === false)
+                break;
         }
     }
     catch (e_1) {
@@ -465,8 +470,10 @@ export async function runWorkerSnapshot(request, consume) {
     let changed = false;
     await readSnapshot(snapshot, window => {
         ids.add(window.row.sessionId);
-        if (window.transcript.state !== "unchanged")
+        if (window.transcript.state !== "unchanged") {
             changed = true;
+            return false;
+        }
     });
     if (changed || [manifest.sessions, manifest.ignoredSessions, manifest.coldSessions, manifest.preservedSessionPaths]
         .some(entries => entries && Object.keys(entries).some(id => !ids.has(id))))
@@ -509,7 +516,7 @@ async function streamSnapshot(prepare, consume, signal, workers) {
     void exited.then(releaseWorkerSlot);
     const acknowledge = (value) => { Atomics.store(control, 0, value); Atomics.notify(control, 0); };
     return new Promise((resolve, reject) => {
-        let settled = false, online = false, received = 0;
+        let settled = false, online = false, receivedWindows = 0, acknowledgedMessages = 0;
         const finish = (settle) => {
             if (settled)
                 return;
@@ -532,13 +539,26 @@ async function streamSnapshot(prepare, consume, signal, workers) {
                     finish(() => reject(error));
                     return;
                 }
-                acknowledge(received += 1);
+                receivedWindows += 1;
+                acknowledge(acknowledgedMessages += 1);
+            }
+            else if (message.type === "windows") {
+                try {
+                    for (const window of message.windows)
+                        consume(window);
+                }
+                catch (error) {
+                    finish(() => reject(error));
+                    return;
+                }
+                receivedWindows += message.windows.length;
+                acknowledge(acknowledgedMessages += 1);
             }
             else if (message.type === "done") {
-                if (message.count === received)
+                if (message.count === receivedWindows)
                     finish(() => resolve(undefined));
                 else
-                    finish(() => reject(new Error(`Session sync worker posted ${message.count} windows; ${received} arrived`)));
+                    finish(() => reject(new Error(`Session sync worker posted ${message.count} windows; ${receivedWindows} arrived`)));
             }
             else if (message.type === "unchanged")
                 finish(() => resolve(message.result));

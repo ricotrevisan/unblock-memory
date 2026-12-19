@@ -45,6 +45,7 @@ export declare class CurationStore {
     close(): void;
     qualityJudgment(key: string): QualityJudgment | undefined;
     cacheQualityJudgment(key: string, judgment: QualityJudgment): void;
+    inTransaction<T>(fn: () => T): T;
     annotations(): TemporalAnnotation[];
     addTask(candidate: {
         type: MaintenanceTaskType;

@@ -90,6 +90,13 @@ type DeepThoughtPeopleSource = {
         readonly agentLessonMaxTtlMs?: number;
         listActivePeople(limit?: number, offset?: number, includeInactive?: boolean): PersonLike[];
         listIdentities(personId: string): IdentityLike[];
+        iterateScopedPeople?(origin: {
+            provider: string;
+            accountId: string;
+        }): Iterable<{
+            person: PersonLike;
+            identities: IdentityLike[];
+        }>;
         getVerifiedDossier(personId: string): {
             dossier: DossierLike;
             reviewedAt: string;
