@@ -156,6 +156,7 @@ function crystalsPassOptions(stewardConfig, base, runner, manager, analysisExecu
         ...tuning,
         maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
         maxPassMinutes: stewardConfig.maxPassMinutes,
+        ...(stewardConfig.model ? { modelId: stewardConfig.model } : {}),
         analysis: crystalsAnalysis(manager, analysisExecutable),
         corpusForCollection: collection => manager.corpusForCollection(collection),
         // Without a runner nothing can be synthesized, so never pay for a recluster; decay and promotion still run.
@@ -539,6 +540,7 @@ export function createStewardRuntime(api, options) {
                     auditMaxPagesPerRun: maintenance.auditMaxPagesPerRun,
                     maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
                     maxPassMinutes: options.config.maxPassMinutes,
+                    ...(options.config.model ? { modelId: options.config.model } : {}),
                 }));
             }
         }
@@ -1372,6 +1374,7 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                         auditMaxPagesPerRun: options.config.maintenance.auditMaxPagesPerRun,
                         maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
                         maxPassMinutes: options.config.maxPassMinutes,
+                        ...(options.config.model ? { modelId: options.config.model } : {}),
                     });
                     console.log(JSON.stringify(result, null, 2));
                     if (result.status === "failed")

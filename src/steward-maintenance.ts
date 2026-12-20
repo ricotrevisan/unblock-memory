@@ -40,6 +40,7 @@ const WATERMARK = Type.Object({
     documentId: Type.Integer({ minimum: 0 }),
     seq: Type.Integer({ minimum: 0 }),
   }, { additionalProperties: false })),
+  systemicInvalidSignature: Type.Optional(Type.String()),
 }, { additionalProperties: false });
 type MaintenanceWatermark = Static<typeof WATERMARK>;
 
@@ -118,6 +119,8 @@ export type StewardMaintenancePassOptions = {
   maxTaskAttempts?: number;
   maxContextChars?: number;
   timeoutMs?: number;
+  /** Optional model fingerprint included in failure inputRevision so switching models resets failure counts. */
+  modelId?: string;
   /** Stop model calls after this many provider failures or timeouts without a success (`0` = unlimited). */
   maxConsecutiveFailures?: number;
   /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
@@ -286,8 +289,10 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     fence.startHeartbeat(held);
 
     const prior: unknown = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
-    let auditCursor: QualityCursor | undefined =
-      prior !== undefined && Value.Check(WATERMARK, prior) ? prior.auditCursor : undefined;
+    const priorWatermark = prior !== undefined && Value.Check(WATERMARK, prior) ? prior : undefined;
+    let auditCursor: QualityCursor | undefined = priorWatermark?.auditCursor;
+    const priorSystemicInvalidSignature = priorWatermark?.systemicInvalidSignature;
+    let nextSystemicInvalidSignature: string | undefined;
 
     // Phase 1: Incremental quality_audit discovery (when enabled and decision credentials exist).
     if (autoAuditQuality && manager.auditQuality && qualityAudit?.enabled && qualityAudit.apiKey) {
@@ -329,7 +334,19 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     let breakerTrip: StewardErrorCode | undefined;
     let breakerStrikeable = false;
     let consecutiveProviderFailures = 0;
+    let consecutiveInvalidOutput = 0;
+    let succeededCalls = 0;
     let strikeableStreak = false;
+    const pendingInvalidFailures: Array<{ id: string; inputRevision: string; note: string }> = [];
+    const flushInvalidFailures = () => {
+      for (const item of pendingInvalidFailures) {
+        const failure = manager.recordMaintenanceTaskFailure?.({
+          id: item.id, inputRevision: item.inputRevision, maxAttempts: maxTaskAttempts, note: item.note,
+        });
+        if (failure?.deferred) deferred += 1;
+      }
+      pendingInvalidFailures.length = 0;
+    };
     const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
     const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
 
@@ -408,14 +425,47 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
       if (!completion.ok) {
         const { code } = completion;
         errors.push(`${task.type}:${task.id}:${code}`);
+        if (code === "aborted") {
+          breakerTrip = code;
+          breakerStrikeable = false;
+          continue;
+        }
         if (code === "invalid_output" || code === "context_overflow" || code === "budget_exhausted") {
-          // Hash the exact bounded prompt and schema so rediscovery timestamps never restart the allowance.
+          // Hash the bounded prompt, schema, and model so rediscovery never restarts the allowance,
+          // while switching to a fixed model automatically resets per-task failure counts.
           const inputRevision = createHash("sha256")
-            .update(JSON.stringify([task.contentFingerprint, systemPrompt, schema, taskHeader])).digest("hex");
-          const failure = manager.recordMaintenanceTaskFailure?.({
-            id: task.id, inputRevision, maxAttempts: maxTaskAttempts, note: code,
-          });
-          if (failure?.deferred) deferred += 1;
+            .update(JSON.stringify([
+              task.contentFingerprint, systemPrompt, schema, taskHeader,
+              options.modelId ?? "",
+            ])).digest("hex");
+          if (code === "invalid_output") {
+            consecutiveInvalidOutput += 1;
+            pendingInvalidFailures.push({ id: task.id, inputRevision, note: code });
+            // Systemic invalid_output (every call in the pass failing with 0 successes):
+            // 1st trip on this head signature spares the queue and records the signature in the run artifact;
+            // 2nd identical trip confirms persistent poison and flushes item failures so healthy tasks leapfrog ahead.
+            if (succeededCalls === 0 && maxConsecutiveFailures > 0 && consecutiveInvalidOutput >= maxConsecutiveFailures) {
+              const signature = pendingInvalidFailures
+                .map(item => `${item.id}:${item.inputRevision}`)
+                .sort()
+                .join("|");
+              if (priorSystemicInvalidSignature === signature) {
+                flushInvalidFailures();
+                nextSystemicInvalidSignature = undefined;
+              } else {
+                pendingInvalidFailures.length = 0;
+                nextSystemicInvalidSignature = signature;
+              }
+              breakerTrip = code;
+              breakerStrikeable = true;
+              continue;
+            }
+          } else {
+            const failure = manager.recordMaintenanceTaskFailure?.({
+              id: task.id, inputRevision, maxAttempts: maxTaskAttempts, note: code,
+            });
+            if (failure?.deferred) deferred += 1;
+          }
         } else if (code === "missing_credentials" || code === "auth_denied") {
           breakerTrip = code;
           breakerStrikeable = false;
@@ -429,8 +479,11 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
         }
         continue;
       }
+      succeededCalls += 1;
       consecutiveProviderFailures = 0;
+      consecutiveInvalidOutput = 0;
       strikeableStreak = false;
+      flushInvalidFailures();
       const v = completion.data;
       const note = sanitizeNote(v.note, "auto-triaged by Steward maintenance consumer");
       if (task.type === "ambiguous_event_time" && v.decision === "resolve") {
@@ -469,6 +522,7 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
       else if (nextStatus === "irrelevant") irrelevant += 1;
       else deferred += 1;
     }
+    flushInvalidFailures();
 
     signal.throwIfAborted();
     const committedAt = now();
@@ -477,18 +531,20 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     const dueAt = strikes > priorStrikes
       ? Math.max(targetDueAt, scheduledRetryDueAt(committedAt, intervalMs, priorStrikes, Math.max(6 * 60 * MINUTE_MS, intervalMs * 4)))
       : targetDueAt;
+    const hasWatermark = Boolean(auditCursor || nextSystemicInvalidSignature);
     const watermark: MaintenanceWatermark = {
       schemaVersion: 1,
       ...(auditCursor ? { auditCursor } : {}),
+      ...(nextSystemicInvalidSignature ? { systemicInvalidSignature: nextSystemicInvalidSignature } : {}),
     };
     workStore.commitWithDomain(held, {
       nextDueAt: dueAt,
       strikes,
-      keepArtifact: Boolean(auditCursor),
+      keepArtifact: hasWatermark,
       usageJson: usage && JSON.stringify(usage),
       now: committedAt,
     }, () => {
-      if (auditCursor) {
+      if (hasWatermark) {
         workStore.stageArtifact(held, { stage: "cursor", artifactJson: JSON.stringify(watermark), now: committedAt });
       }
     });

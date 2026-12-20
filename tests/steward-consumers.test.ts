@@ -454,9 +454,14 @@ function maintenanceFixture(t: TestContext) {
     recordMaintenanceTaskFailure: params => curation.recordTaskFailure(params),
     async readFile({ relPath }) { return { text: "unchanged", path: relPath }; },
   };
-  const add = (path: string) => curation.addTask({
-    type: "exact_duplicate", corpus: "memory", collection: "mem", path, reason: "duplicate",
-  });
+  let nextCreatedAt = Date.now() - 10_000;
+  const add = (path: string) => {
+    const task = curation.addTask({
+      type: "exact_duplicate", corpus: "memory", collection: "mem", path, reason: "duplicate",
+    });
+    workStore.db.prepare("UPDATE maintenance_tasks SET created_at=? WHERE id=?").run(nextCreatedAt++, task.id);
+    return task;
+  };
   const options = { agentId: "main", owner: "test", workStore, manager, ignoreDueAt: true };
   return { curation, add, options, work: () => workStore.get(MAINTENANCE_KIND, "main")! };
 }
@@ -582,4 +587,81 @@ test("maintenance breaker strikes regardless of gateway_timeout vs transient_pro
     assert.equal(work().strikes, 2, `pass 2 strikes for ${sequence.join("->")}`);
     assert.equal(r2.nextDueAt, now + interval * 2);
   }
+});
+
+test("maintenance spares queue on 1st systemic invalid_output, unblocks poison head on repeat, resets on modelId change, and stops on aborted", async t => {
+  // 1) Poison head (2 tasks) + healthy tail (1 task) + stale not_present_in_index task:
+  //    Pass 1 spares queue AND still runs free not_present_in_index cleanup;
+  //    Pass 2 confirms persistent poison on the same head signature and records failed_attempts=1 so healthy tail leapfrogs;
+  //    Pass 3 resolves healthy tail and defers both poison tasks; Pass 4 makes 0 model calls.
+  const { curation, add, options, work } = maintenanceFixture(t);
+  const p1 = add("poison-a.md");
+  const p2 = add("poison-b.md");
+  const healthy = add("healthy-c.md");
+  const stale = add("gone.md");
+  const managerWithStale = {
+    ...options.manager,
+    async listMaintenanceTasks(params?: { status?: "pending" | "resolved" | "irrelevant" | "deferred"; limit?: number; offset?: number }) {
+      const list = await options.manager.listMaintenanceTasks(params);
+      return list.map(task => task.id === stale.id ? { ...task, indexPresence: "not_present_in_index" as const } : task);
+    },
+  };
+  let calls = 0;
+  const selectiveRunner = {
+    async complete<T>(req: { userPrompt: string }) {
+      calls += 1;
+      if (req.userPrompt.includes("poison-")) {
+        return { ok: false as const, code: "invalid_output" as const, error: "bad json", retryable: false, usage: { requests: 1 } };
+      }
+      return { ok: true as const, data: { decision: "resolve", note: "healthy resolved" } as T, usage: { requests: 1 }, backend: "host_llm" as const };
+    },
+  };
+  const passOpts = { ...options, manager: managerWithStale, maxConsecutiveFailures: 2, maxTaskAttempts: 2, runner: selectiveRunner };
+
+  const r1 = await runStewardMaintenancePass(passOpts);
+  assert.equal(r1.status, "failed");
+  assert.equal(r1.reason, "invalid_output");
+  assert.equal(r1.modelCalls, 2);
+  assert.equal(r1.deferred, 0, "pass 1 spares the queue on first systemic trip");
+  assert.equal(r1.irrelevant, 1, "free not_present_in_index cleanup still runs after systemic breaker trip");
+  assert.equal(work().strikes, 1);
+  assert.deepEqual(curation.listTasks({ status: "pending" }).map(task => task.failedAttempts), [0, 0, 0]);
+
+  const r2 = await runStewardMaintenancePass(passOpts);
+  assert.equal(r2.status, "failed");
+  assert.equal(r2.reason, "invalid_output");
+  assert.equal(r2.modelCalls, 2);
+  assert.equal(curation.listTasks({ status: "pending" }).find(t => t.id === p1.id)?.failedAttempts, 1);
+  assert.equal(curation.listTasks({ status: "pending" }).find(t => t.id === p2.id)?.failedAttempts, 1);
+  assert.equal(curation.listTasks({ status: "pending" }).find(t => t.id === healthy.id)?.failedAttempts, 0);
+
+  const r3 = await runStewardMaintenancePass(passOpts);
+  assert.equal(r3.status, "ok", "healthy tail leapfrogs failed head and resolves while poison head defers");
+  assert.equal(r3.resolved, 1);
+  assert.equal(r3.deferred, 2);
+  assert.deepEqual(curation.listTasks({ status: "pending" }), []);
+
+  const beforePass4 = calls;
+  const r4 = await runStewardMaintenancePass(passOpts);
+  assert.equal(r4.status, "ok");
+  assert.equal(calls, beforePass4, "pass 4 converges to 0 model calls");
+
+  // 2) Switching modelId resets a task's deterministic failure count.
+  const f2 = maintenanceFixture(t);
+  f2.add("one.md");
+  await runStewardMaintenancePass({ ...f2.options, modelId: "model-a", maxTaskAttempts: 3, runner: failingRunner("invalid_output") });
+  await runStewardMaintenancePass({ ...f2.options, modelId: "model-a", maxTaskAttempts: 3, runner: failingRunner("invalid_output") });
+  assert.equal(f2.curation.listTasks()[0].failedAttempts, 2);
+  await runStewardMaintenancePass({ ...f2.options, modelId: "model-b", maxTaskAttempts: 3, runner: failingRunner("invalid_output") });
+  assert.equal(f2.curation.listTasks()[0].failedAttempts, 1, "new modelId resets failed_attempts to 1");
+
+  // 3) Host-LLM aborted without AbortSignal stops immediately with 0 strikes and 0 task failures.
+  const f3 = maintenanceFixture(t);
+  f3.add("x.md"); f3.add("y.md");
+  const aborted = await runStewardMaintenancePass({ ...f3.options, runner: failingRunner("aborted") });
+  assert.equal(aborted.status, "failed");
+  assert.equal(aborted.reason, "aborted");
+  assert.equal(aborted.modelCalls, 1);
+  assert.equal(f3.work().strikes, 0);
+  assert.deepEqual(f3.curation.listTasks().map(task => task.failedAttempts), [0, 0]);
 });

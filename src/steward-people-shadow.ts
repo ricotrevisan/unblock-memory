@@ -840,9 +840,10 @@ function publishInTransaction(db: DatabaseSync, input: {
     return publication;
   };
   if (proposal.disposition === "unresolved") return done("unresolved", proposal.reason);
-  // The manifest may have been refreshed (reopened) since this proposal was staged: never publish a stale edit.
+  // The manifest may have been refreshed (reopened) since this proposal was staged: never publish a stale edit
+  // and never complete the row under its per-assertion inputRevision (which would close it forever).
   if (storedManifestRevision(db, artifact.manifestId) !== artifact.manifestRevision) {
-    return done("skipped", "Manifest was refreshed since this proposal; re-adjudicate against the current revision");
+    throw new StaleContextError("stale_manifest");
   }
   // Defense in depth: verifyProposal already required ≥1 minted handle for every non-unresolved disposition.
   if (!sourceRefs.length) return done("skipped", "No verified handle source refs; never publish uncited evidence");
@@ -1656,6 +1657,13 @@ async function runAssertionTask(ctx: PassContext, task: AssertionTask): Promise<
     return "next";
   }
 
+  // Re-check stored manifest revision before spending tokens so a mid-pass refresh doesn't pay for doomed calls.
+  if (ctx.people && storedManifestRevision(workStore.db, task.manifest.id) !== task.revision) {
+    tryFail(workStore, claim, STALE_CONTEXT_MESSAGES.stale_manifest, false, options.maxStrikes);
+    result.items.push({ scope: task.scope, outcome: "staged", detail: "stale_manifest" });
+    return "next";
+  }
+
   const evidencePrefix = buildEvidencePrefix(task.manifest, task.assertion.personId, evidence);
   const called = await callModel<PeopleShadowProposal>(ctx, task, claim, priorUsage, {
     purpose: "people_shadow", systemPrompt: SYSTEM_PROMPTS[mode],
@@ -1744,6 +1752,11 @@ async function runInteractionTask(ctx: PassContext, task: InteractionTask): Prom
   }
 
   if (releaseIfPaused()) return "next";
+  if (ctx.people && storedManifestRevision(options.workStore.db, task.manifest.id) !== task.revision) {
+    tryFail(options.workStore, claim, STALE_CONTEXT_MESSAGES.stale_manifest, false, options.maxStrikes);
+    result.items.push({ scope: task.scope, outcome: "staged", detail: "stale_manifest" });
+    return "next";
+  }
   const called = await callModel<PeopleInteractionResult>(ctx, task, claim, priorUsage, {
     purpose: "people_interactions", systemPrompt: INTERACTION_SYSTEM_PROMPTS[mode],
     userPrompt: buildInteractionPrompt(task.manifest, task.personId, dossierNow.dossier, packet.evidence),

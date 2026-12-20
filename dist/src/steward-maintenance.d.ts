@@ -87,6 +87,8 @@ export type StewardMaintenancePassOptions = {
     maxTaskAttempts?: number;
     maxContextChars?: number;
     timeoutMs?: number;
+    /** Optional model fingerprint included in failure inputRevision so switching models resets failure counts. */
+    modelId?: string;
     /** Stop model calls after this many provider failures or timeouts without a success (`0` = unlimited). */
     maxConsecutiveFailures?: number;
     /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */

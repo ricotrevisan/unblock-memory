@@ -2,8 +2,6 @@ import { DatabaseSync } from "node:sqlite";
 import { Type } from "typebox";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
-import { isSqliteBusy } from "./sqlite-busy.js";
-export { isSqliteBusy };
 import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
@@ -108,24 +106,6 @@ type WindowOptions = {
     skipSessionKey?: (sessionKey: string) => boolean;
 };
 export declare function readActiveSessionWindows<T>(options: WindowOptions, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T, missing?: T, ooda?: OodaTranscriptSource): T;
-export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "transcriptSource" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
-    generations: ReadonlyMap<string, string>;
-    consumed: Readonly<Record<string, number>>;
-    automation: RegExp;
-};
-type FileIdentity = {
-    ino: bigint;
-    dev: bigint;
-};
-export declare function sameSweepFile(path: string, file: FileIdentity): boolean;
-/** Pin the observer BEFORE the worker opens its snapshot. data_version is connection-local: never compare across
- * handles or hold a read transaction on the observer (which would hide WAL commits). The caller owns a successful
- * guard until publication; all unsuccessful paths close the observer here. */
-export declare function verifySweepSnapshotUnchanged(input: SweepSnapshotInput, signal?: AbortSignal): Promise<{
-    changed: Set<string>;
-    close: () => void;
-    stillCurrent: () => boolean;
-} | undefined>;
 /** Plain, structured-cloneable inputs of a pass's excerpt read (no runner, store or signal). */
 export type StewardExcerptInput = {
     databasePath: string;
@@ -148,10 +128,6 @@ export type StewardExcerptPass = "captains-log" | "expectations";
 export type TranscriptWorkerJob = {
     pass: StewardExcerptPass;
     input: StewardExcerptInput;
-} | {
-    pass: "sweep-snapshot";
-    input: SweepSnapshotInput;
-    file: FileIdentity;
 };
 /**
  * Resolves once every transcript worker spawned so far, including ones still terminating after an abort, has exited.
@@ -263,3 +239,4 @@ export declare function budgetSequencePrefix<T extends {
 };
 /** A redacted, human-readable channel label (`#name` when present); never for DMs or opaque native ids. */
 export declare function humanChannelLabel(chatType: ChatType, rawLabel: string | null | undefined): string | undefined;
+export {};

@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 import { openMemoryDatabase } from "../src/memory-database.js";
 import { WorkFenceLostError, WorkStore, isSqliteBusy, startWorkHeartbeat, type WorkClaim } from "../src/work-store.js";
+import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
 
 const KIND = "people_shadow";
@@ -48,21 +47,20 @@ test("work store registers schema v1 with a STRICT, JSON-checked work_items tabl
   assert.throws(() => new WorkStore(db), /Unsupported work store schema version/);
 });
 
-test("work-store.ts and its local imports stay free of openclaw so plain-Node workers can load it", async () => {
-  const root = resolve(dirname(fileURLToPath(import.meta.url)), "../src");
-  const seen = new Set<string>();
-  const visit = async (file: string) => {
-    if (seen.has(file)) return;
-    seen.add(file);
-    const source = await readFile(file, "utf8");
-    for (const [, specifier] of source.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;]*?\bfrom\s+["']([^"']+)["']/g)) {
-      assert.ok(!specifier!.startsWith("openclaw"), `${file} imports ${specifier}`);
-      if (specifier!.startsWith(".")) await visit(resolve(dirname(file), specifier!.replace(/\.js$/, ".ts")));
+test("compiled WorkStore loads and operates in plain Node without openclaw or tsx", async t => {
+  const dbPath = await storePath(t);
+  const workStoreUrl = compiledModule(new URL("../src/work-store.ts", import.meta.url));
+  runPlainNode(`
+    const { WorkStore } = await import(${JSON.stringify(workStoreUrl)});
+    const store = new WorkStore(${JSON.stringify(dbPath)});
+    try {
+      store.enqueue({ kind: "plain_node_check", scope: "s1", mode: "item", inputRevision: "r1", now: 1 });
+      const items = store.list("plain_node_check");
+      if (items.length !== 1 || items[0].scope !== "s1") throw new Error("unexpected items: " + JSON.stringify(items));
+    } finally {
+      store.close();
     }
-    assert.ok(!/import\(\s*["']openclaw/.test(source), `${file} dynamically imports openclaw`);
-  };
-  await visit(join(root, "work-store.ts"));
-  assert.ok(seen.has(join(root, "memory-database.ts")));
+  `);
 });
 
 test("acceptance: a paused worker whose lease expired is fenced out after another worker reclaims and commits (exactly one write)", async t => {
@@ -195,6 +193,17 @@ test("strikes: graceful stops add none, expired no-progress leases quarantine it
   const runClaim = store.claim({ kind: "inside_out_grade", owner: "x", leaseMs: 10, now: now + 100 })!;
   assert.equal(store.fail(runClaim, { error: "bad input", addStrike: true, now: now + 101 }), "pending",
     "deterministic failures on a run singleton strike but never quarantine");
+
+  // Alternating deterministic + transient failures preserve prior strikes and still reach quarantine.
+  store.enqueue({ kind: KIND, scope: "alternating", mode: "item", now: now + 200 });
+  const a1 = store.claim({ kind: KIND, scope: "alternating", owner: "w", leaseMs: 1000, now: now + 200, maxStrikes: 2 })!;
+  assert.equal(store.fail(a1, { error: "invalid_output", addStrike: true, maxStrikes: 2, now: now + 201 }), "pending");
+  assert.equal(store.get(KIND, "alternating")?.strikes, 1);
+  const a2 = store.claim({ kind: KIND, scope: "alternating", owner: "w", leaseMs: 1000, now: now + 202, maxStrikes: 2 })!;
+  assert.equal(store.fail(a2, { error: "provider_error", addStrike: false, maxStrikes: 2, now: now + 203 }), "pending");
+  assert.equal(store.get(KIND, "alternating")?.strikes, 1, "transient failure preserves existing strikes");
+  const a3 = store.claim({ kind: KIND, scope: "alternating", owner: "w", leaseMs: 1000, now: now + 204, maxStrikes: 2 })!;
+  assert.equal(store.fail(a3, { error: "invalid_output", addStrike: true, maxStrikes: 2, now: now + 205 }), "quarantined");
 });
 
 test("maxStrikes 0 disables automatic quarantine for expired leases and deterministic failures", async t => {
@@ -246,22 +255,24 @@ test("stage progress resets strikes and the next attempt resumes from the saved 
   assert.throws(() => store.stageArtifact(again, { stage: "proposal", artifactJson: "{bad" }), /valid JSON/);
 });
 
-test("fail(): transient failures requeue at retryAt with 0 strikes; deterministic failures quarantine items at maxStrikes", async t => {
+test("fail(): transient failures requeue at retryAt without adding or clearing strikes; deterministic failures quarantine at maxStrikes", async t => {
   const store = new WorkStore(await storePath(t));
   t.after(() => store.close());
   store.enqueue({ kind: KIND, scope: "s", mode: "item", now: 0 });
   let claim = store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 0 })!;
+  assert.equal(store.fail(claim, { error: "429 initial", retryAt: 1, now: 0 }), "pending");
+  assert.equal(store.get(KIND, "s")?.strikes, 0, "a transient failure adds no strike");
+  claim = store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 1 })!;
   assert.equal(store.fail(claim, { error: "bad item", addStrike: true, now: 1 }), "pending");
+  assert.equal(store.get(KIND, "s")?.strikes, 1);
   claim = store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 2 })!;
   assert.equal(store.fail(claim, { error: "429 rate limited", retryAt: 1000, now: 3, usageJson: "{\"requests\":2}" }), "pending");
   let row = store.get(KIND, "s")!;
-  assert.equal(row.strikes, 0, "transient failures clear strikes");
+  assert.equal(row.strikes, 1, "transient failures preserve prior strikes so alternating failures cannot dodge quarantine");
   assert.equal(row.dueAt, 1000); assert.equal(row.lastError, "429 rate limited"); assert.equal(row.usageJson, "{\"requests\":2}");
   assert.equal(store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 999 }), undefined, "not claimable before retryAt");
-  for (let i = 0; i < 2; i++) {
-    claim = store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 1000 + i })!;
-    assert.equal(store.fail(claim, { error: "schema invalid", addStrike: true, maxStrikes: 2, now: 1000 + i }), i ? "quarantined" : "pending");
-  }
+  claim = store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 1000 })!;
+  assert.equal(store.fail(claim, { error: "schema invalid", addStrike: true, maxStrikes: 2, now: 1000 }), "quarantined");
   row = store.get(KIND, "s")!;
   assert.equal(row.status, "quarantined"); assert.equal(row.strikes, 2);
   assert.equal(store.claim({ kind: KIND, owner: "w", leaseMs: 1000, now: 5000, ignoreDueAt: true }), undefined);

@@ -947,3 +947,158 @@ test("Voltaire propagates investigation usage, skips repeated failed attempts at
   assert.equal(attemptCount, 2, "transient timed_out failure is retried on next scheduled pass");
   assert.equal(r4.voltaire.shifts, 1);
 });
+
+test("Overnight converges on all terminal outcomes, unsaved successes, and repeated retryable failures", async t => {
+  const { runner } = fakeRunner({
+    voltaire: () => ({ shifted: false, shiftType: "none", summary: "Same.", confidence: "high", priorTruth: "A", newTruth: "A" }),
+  });
+
+  // 1) Non-transient terminal outcomes converge on Pass 2 with 0 investigate calls, and re-run once generations advance.
+  const terminalCases: Array<[string, Partial<OvernightInvestigateResult> & { answer: string }]> = [
+    ["needs_decision", { status: "needs_decision", answer: "", citations: [] }],
+    ["invalid_request", { status: "invalid_request", answer: "", citations: [] }],
+    ["blank complete", { status: "complete", answer: "   ", citations: [] }],
+  ];
+  for (const [label, reply] of terminalCases) {
+    const f = fixture(t);
+    f.observe(QUESTION, "Bek loves Adidas.", 3);
+    const probe = investigator(() => reply);
+    await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+    assert.equal(probe.calls.length, 1, `${label}: pass 1 calls investigate once`);
+    f.advance(721 * MINUTE);
+    await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+    assert.equal(probe.calls.length, 1, `${label}: pass 2 at unchanged generations makes 0 calls`);
+    f.advance(721 * MINUTE);
+    await runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 5 }) }));
+    assert.equal(probe.calls.length, 2, `${label}: generation bump re-investigates`);
+  }
+
+  // 2) Unsaved complete investigation (saveDerivedObservations: false) records attempt instead of looping forever.
+  const fUnsaved = fixture(t);
+  fUnsaved.observe(QUESTION, "Bek loves Adidas.", 3);
+  const unsavedProbe = investigator(() => ({ answer: "Bek loves Adidas.", confidence: "high" }));
+  await runOvernightThinkingPass(fUnsaved.options({ runner, investigate: unsavedProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, saveDerivedObservations: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(unsavedProbe.calls.length, 1);
+  fUnsaved.advance(721 * MINUTE);
+  await runOvernightThinkingPass(fUnsaved.options({ runner, investigate: unsavedProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, saveDerivedObservations: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(unsavedProbe.calls.length, 1, "unsaved success converges at unchanged generations");
+
+  // 3) Repeated retryable failures (timed_out/failed) cap at 2 attempts per generation AND trip the in-pass breaker.
+  const fRetryCap = fixture(t);
+  fRetryCap.observe(QUESTION, "Bek loves Adidas.", 3);
+  const alwaysTimeout = investigator(() => ({ status: "timed_out", answer: "", citations: [] }));
+  for (let i = 0; i < 3; i++) {
+    if (i > 0) fRetryCap.advance(721 * MINUTE);
+    await runOvernightThinkingPass(fRetryCap.options({ runner, investigate: alwaysTimeout.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+  }
+  assert.equal(alwaysTimeout.calls.length, 2, "persistent timed_out caps at 2 attempts per unchanged generation");
+
+  const fBreaker = fixture(t);
+  fBreaker.observe("Q1?", "A1", 3);
+  fBreaker.observe("Q2?", "A2", 3);
+  fBreaker.observe("Q3?", "A3", 3);
+  const failProbe = investigator(() => ({ status: "failed", answer: "", citations: [] }));
+  await runOvernightThinkingPass(fBreaker.options({ runner, investigate: failProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, maxConsecutiveFailures: 2, getCollectionGenerations: () => ({ notes: 4 }) }));
+  assert.equal(failProbe.calls.length, 2, "consecutive failed investigations trip maxConsecutiveFailures breaker");
+
+  // 4) Transient stop statuses (busy, cancelled, unavailable) stop the pass immediately without striking or suppressing retries.
+  for (const stopStatus of ["busy", "cancelled", "unavailable"] as const) {
+    const fStop = fixture(t);
+    fStop.observe("Q1?", "A1", 3);
+    fStop.observe("Q2?", "A2", 3);
+    let pass = 1;
+    const stopProbe = investigator(() => pass <= 2
+      ? { status: stopStatus, answer: "", citations: [] }
+      : { answer: "Fresh updated answer." });
+    await runOvernightThinkingPass(fStop.options({ runner, investigate: stopProbe.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+    assert.equal(stopProbe.calls.length, 1, `${stopStatus}: stops pass immediately after first candidate`);
+    pass = 2;
+    fStop.advance(721 * MINUTE);
+    await runOvernightThinkingPass(fStop.options({ runner, investigate: stopProbe.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+    assert.equal(stopProbe.calls.length, 2, `${stopStatus}: second outage still does not strike`);
+    pass = 3;
+    fStop.advance(721 * MINUTE);
+    await runOvernightThinkingPass(fStop.options({ runner, investigate: stopProbe.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }) }));
+    assert.equal(stopProbe.calls.length, 4, `${stopStatus}: both candidates recover once service is back`);
+  }
+
+  // 5) Signal-less aborted from runner.complete stops the pass without striking, and Voltaire diff finishes after wall-clock budget.
+  const fBudget = fixture(t);
+  fBudget.observe(QUESTION, "Bek loves Adidas.", 3);
+  let diffCalls = 0;
+  const shiftRunner = {
+    async complete<T>() {
+      diffCalls += 1;
+      return {
+        ok: true as const,
+        data: { shifted: true, shiftType: "updated", summary: "Changed", confidence: "high", priorTruth: "Adidas", newTruth: "Nike" } as T,
+        usage: { requests: 1 },
+        backend: "host_llm" as const,
+      };
+    },
+  };
+  const slowInvestigate = investigator(() => {
+    fBudget.advance(10 * MINUTE); // Exceeds maxPassMinutes: 1 during the paid investigation.
+    return { answer: "Bek wears Nike.", confidence: "high" };
+  });
+  const rBudget = await runOvernightThinkingPass(fBudget.options({
+    runner: shiftRunner, investigate: slowInvestigate.investigate, postmortemsEnabled: false, preAnswerEnabled: false,
+    maxPassMinutes: 1, getCollectionGenerations: () => ({ notes: 4 }),
+  }));
+  assert.equal(diffCalls, 1, "Voltaire diff still runs for an already-paid investigation past maxPassMinutes");
+  assert.equal(rBudget.voltaire.shifts, 1);
+
+  // 6) Postmortem strikes only on item faults (not transient/aborted), and struck-out outcomes never starve older ones behind LIMIT.
+  const fPm = fixture(t);
+  new OutcomeLedgerStore(fPm.workStore.db).close();
+  const insertHurt = (id: string, measuredAt: number) => {
+    fPm.workStore.db.prepare(`INSERT INTO memory_outcomes
+      (id, agent_id, subject_kind, subject_id, verdict, confidence, evidence_turn_id, signals_json, measured_at)
+      VALUES (?, ?, 'skill', ?, 'hurt', 0.9, ?, '{}', ?)`)
+      .run(id, AGENT, `skill-${id}`, `turn-${id}`, measuredAt);
+  };
+  insertHurt("new-poison", START - 1000);
+  insertHurt("old-good", START - 2000);
+  // Two transient/aborted passes must NOT strike out new-poison before it gets a fair shot.
+  const abortedRunner = { async complete() { return { ok: false as const, code: "aborted" as const, error: "host stop", retryable: true, usage: { requests: 1 } }; } };
+  await runOvernightThinkingPass(fPm.options({ runner: abortedRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
+  fPm.advance(721 * MINUTE);
+  await runOvernightThinkingPass(fPm.options({ runner: abortedRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
+  fPm.advance(721 * MINUTE);
+  let pmCalls = 0;
+  const pmRunner = {
+    async complete<T>(req: { userPrompt: string }) {
+      pmCalls += 1;
+      if (req.userPrompt.includes("skill-new-poison")) {
+        return { ok: false as const, code: "invalid_output" as const, error: "bad json", retryable: false, usage: { requests: 1 } };
+      }
+      return {
+        ok: true as const,
+        data: { rootCause: "wrong_skill", diagnosis: "Mismatch", recommendedFix: "Tighten description", confidence: "high" } as T,
+        usage: { requests: 1 },
+        backend: "host_llm" as const,
+      };
+    },
+  };
+  // Pass 1 & 2 strike out new-poison (cap = 2); Pass 3 must skip it BEFORE maxPostmortemsPerRun=1 and diagnose old-good!
+  await runOvernightThinkingPass(fPm.options({ runner: pmRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
+  fPm.advance(721 * MINUTE);
+  await runOvernightThinkingPass(fPm.options({ runner: pmRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
+  fPm.advance(721 * MINUTE);
+  const rPm3 = await runOvernightThinkingPass(fPm.options({ runner: pmRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
+  assert.equal(rPm3.postmortems.analyzed, 1, "older undiagnosed outcome is not starved by struck-out newer outcome");
+  fPm.advance(721 * MINUTE);
+  const beforePm4 = pmCalls;
+  await runOvernightThinkingPass(fPm.options({ runner: pmRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
+  assert.equal(pmCalls, beforePm4, "pass 4 converges to 0 postmortem calls");
+});

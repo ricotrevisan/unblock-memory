@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
+import { disableAllStewards } from "./helpers/steward-config.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
 import { WorkStore } from "../src/work-store.js";
 import { QmdMemoryRuntime } from "../src/qmd-runtime.js";
@@ -1056,9 +1057,7 @@ test("RPC abort and config reload drain an extraction lease; opted-in Steward sc
     using db = new DatabaseSync(dbPath, { readOnly: true });
     assert.equal(db.prepare("SELECT owner FROM extraction_worker WHERE id=1").get()?.owner, null);
   }
-  await h.service.onConfigReload?.({ ...h.host.pluginConfig, steward: { enabled: true, outcomeLedger: { enabled: true },
-    peopleShadow: { enabled: false }, captainsLog: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false },
-    overnight: { enabled: false }, skills: { enabled: false } } });
+  await h.service.onConfigReload?.({ ...h.host.pluginConfig, steward: disableAllStewards({ outcomeLedger: { enabled: true } }) });
   await eventually(() => h.rpc("steward.status"), status => JSON.stringify(status).includes("outcome_ledger"));
   assert.equal(infer, 1, "enabling one deterministic lane does not launch other pipelines");
   await h.service.stop();
@@ -1100,4 +1099,25 @@ test("OodaTranscriptSource.windowActivity returns null on unreadable preview DB 
   } finally {
     if (existsSync(journalPath)) unlinkSync(journalPath);
   }
+});
+
+test("OodaTranscriptSource rethrows caller visit errors instead of returning unreadable", async t => {
+  const h = await oodaMemory(t);
+  const receipt = h.commit("slack:channel:C999", h.main.context.principal, "Callback failure propagation check.");
+  using source = await OodaTranscriptSource.open({
+    kind: "ooda",
+    agentId: "bill",
+    moduleUrl: h.host.transcripts.readerModuleUrl,
+    dbPath: h.host.transcripts.dbPath,
+  });
+  const branch = source.branchMetadata(receipt.event.sessionId);
+  assert.ok(branch);
+  const boom = new Error("caller visitor exploded");
+  assert.throws(() => source.scanBranch(branch, () => { throw boom; }), err => err === boom);
+  assert.throws(() => source.scanWindow(branch, () => { throw boom; }, { from: 0, through: Date.now() + 60_000 }), err => err === boom);
+  await assert.rejects(() => source.scanVisible(branch, () => { throw boom; }), err => err === boom);
+  // Positive control: the SQLite snapshot rolled back cleanly and subsequent reads still succeed.
+  const seen: string[] = [];
+  assert.equal(source.scanBranch(branch, event => { seen.push(event.eventId); }), "ready");
+  assert.ok(seen.includes(receipt.event.eventId));
 });

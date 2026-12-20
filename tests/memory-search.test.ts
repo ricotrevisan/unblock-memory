@@ -593,6 +593,31 @@ test("usefulness judging sees an extracted observation's own date", async t => {
   assert.ok(bodies[0]!.includes(observedAt), "the observation date is passed as a candidate date");
 });
 
+test("usefulness judging forwards file-corpus modifiedAt while preserving session and extracted dates", async t => {
+  const fileModifiedAt = "2026-11-20T18:30:00.000Z";
+  const sessionModifiedAt = "2026-12-01T00:00:00.000Z";
+  const extractedObservedAt = "2025-03-14T09:30:00.000Z";
+  const extractedModifiedAt = "2026-12-02T00:00:00.000Z";
+  const fileHit = { ...topicHit("Updated Q4 launch date is Dec 10.", 0.9, "memory"), modifiedAt: fileModifiedAt };
+  const sessionHit = { ...topicHit("Session transcript snippet", 0.85, "sessions"), modifiedAt: sessionModifiedAt };
+  const extractedHit = {
+    ...topicHit("Observed preference.", 0.8, "extracted"),
+    modifiedAt: extractedModifiedAt,
+    extracted: { id: "x2", revision: 1, observedAt: extractedObservedAt, sessionId: "s2", evidence: [] },
+  };
+  const bodies = judgeBy(t, () => 0.9);
+  await searchMemory({ searchCandidates: async () => [fileHit, sessionHit, extractedHit] as never },
+    { lex: "launch", vec: "when is the launch" }, { ...judgeOptions, maxJudgeCandidates: 6 });
+  assert.equal(bodies.length, 3);
+  const fileBody = bodies.find(body => body.includes("Updated Q4 launch date"))!;
+  const sessionBody = bodies.find(body => body.includes("Session transcript snippet"))!;
+  const extractedBody = bodies.find(body => body.includes("Observed preference."))!;
+  assert.ok(fileBody.includes(fileModifiedAt), "file-corpus hit forwards QMD modifiedAt to the judge");
+  assert.ok(!sessionBody.includes(sessionModifiedAt), "session hit must not use QMD projection modifiedAt as event date");
+  assert.ok(extractedBody.includes(extractedObservedAt), "extracted hit keeps observedAt");
+  assert.ok(!extractedBody.includes(extractedModifiedAt), "extracted hit does not overwrite observedAt with file modifiedAt");
+});
+
 test("parallel topic searches record into separate timing buckets and merge without overwriting", async t => {
   const topics = [{ lex: "slow", vec: "slow" }, { lex: "fast", vec: "fast" }];
   const sinks: object[] = [];

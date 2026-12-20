@@ -48,4 +48,4 @@ and remove it from this file.
   subsequent runs (including request/write counts), not just the first run.
 - When an existing test fails after a fix, verify whether the test asserted
   the old bug before changing either.
-- Run `npm run preflight` before tagging or publishing.
+- Never hand-edit version fields across manifests — run `npm run release` and `npm run preflight` before tagging or publishing.

@@ -443,7 +443,7 @@ function priorFromRow(row) {
 }
 /** Phase A: re-investigate moved or recurring questions and diff the old conclusion against the new one. */
 async function voltaireDriftPhase(ctx, limits) {
-    const { options, db, agentId, startedAt, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, isModelUnavailable, wasAttemptedAt, recordAttempted, clearAttempted } = ctx;
+    const { options, db, agentId, startedAt, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, isModelUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
     const { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes } = limits;
     const shifts = [];
     const candidates = new Map();
@@ -536,41 +536,52 @@ async function voltaireDriftPhase(ctx, limits) {
             continue;
         }
         used++;
-        const { result: fresh, substantiveFailure } = await investigate(candidate, "voltaire");
+        const { result: fresh, failureKind } = await investigate(candidate, "voltaire");
         if (!fresh) {
-            if (substantiveFailure)
+            if (failureKind === "terminal")
                 recordAttempted(candidate.key, current, minConfidence);
+            else if (failureKind === "retryable")
+                recordRetryableAttempt(candidate.key, current, minConfidence);
             continue;
         }
+        const settleCandidate = () => {
+            if (fresh.derivedObservationId)
+                clearAttempted(candidate.key);
+            else
+                recordAttempted(candidate.key, fresh.collectionGenerations ?? current, minConfidence);
+        };
         result.voltaire.investigated++;
         const prior = candidate.prior;
         if (!prior || !nonBlank(prior.answer)) {
-            clearAttempted(candidate.key);
+            settleCandidate();
             continue;
         } // First verified answer: it seeds the next comparison.
         if (normalizeDeepThoughtQuestion(prior.answer) === normalizeDeepThoughtQuestion(fresh.answer)) {
-            clearAttempted(candidate.key);
+            settleCandidate();
             continue;
         }
         const detectedAt = now();
         const priorDateIso = new Date(prior.createdAt).toISOString();
-        const diff = await complete(VOLTAIRE_DIFF_SCHEMA, "overnight_voltaire", VOLTAIRE_PROMPT, {
+        const diffRes = await complete(VOLTAIRE_DIFF_SCHEMA, "overnight_voltaire", VOLTAIRE_PROMPT, {
             question: redactSecrets(candidate.question),
             priorAnswer: redactSecrets(prior.answer), priorDate: priorDateIso, priorConfidence: prior.confidence,
             priorSources: [...new Set(prior.citations.map(citationSource))],
             newAnswer: redactSecrets(fresh.answer), newDate: new Date(detectedAt).toISOString(), newConfidence: fresh.confidence ?? null,
             newCitations: fresh.citations.map(citation => ({ source: citationSource(citation), quote: citation.quote })),
             newOpenQuestions: (fresh.openQuestions ?? []).map(redactSecrets),
-        });
+        }, { ignoreDeadline: true });
         // A failed comparison must not replace the prior conclusion, or the drift it would have caught is lost for good.
-        if (!diff) {
+        if (!diffRes.ok) {
             discardSave(fresh);
+            if (diffRes.kind !== "stopped")
+                recordRetryableAttempt(candidate.key, current, minConfidence);
             continue;
         }
+        const diff = diffRes.data;
         result.voltaire.compared++;
         const confidence = confidenceOf(diff.confidence);
         if (diff.shifted !== true) {
-            clearAttempted(candidate.key);
+            settleCandidate();
             continue;
         }
         if (!confidence || RANK[confidence] < RANK[minConfidence]) {
@@ -579,7 +590,7 @@ async function voltaireDriftPhase(ctx, limits) {
             recordAttempted(candidate.key, fresh.collectionGenerations ?? current, minConfidence);
             continue;
         }
-        clearAttempted(candidate.key);
+        settleCandidate();
         const priorTruth = oneLine(diff.priorTruth) || oneLine(prior.answer);
         const newTruth = oneLine(diff.newTruth) || oneLine(fresh.answer);
         const shiftType = diff.shiftType === "none" ? "updated" : diff.shiftType;
@@ -595,12 +606,17 @@ async function voltaireDriftPhase(ctx, limits) {
     return shifts;
 }
 /** Phase B: diagnose every undiagnosed `hurt` outcome once. */
-async function postmortemPhase(ctx, maxPostmortems) {
-    const { db, agentId, sinceMs, signal, now, result, complete, recallChatTypes } = ctx;
+async function postmortemPhase(ctx, maxPostmortems, minConfidence) {
+    const { db, agentId, sinceMs, signal, now, result, complete, recallChatTypes, wasAttemptedAt, recordRetryableAttempt, clearAttempted } = ctx;
     const postmortems = [];
-    const outcomes = db.prepare(`SELECT o.* FROM memory_outcomes o WHERE o.agent_id=? AND o.verdict='hurt' AND o.measured_at>=?
+    const allOutcomes = db.prepare(`SELECT o.* FROM memory_outcomes o WHERE o.agent_id=? AND o.verdict='hurt' AND o.measured_at>=?
     AND NOT EXISTS (SELECT 1 FROM shortfall_postmortems p WHERE p.outcome_id=o.id)
-    ORDER BY o.measured_at DESC, o.id LIMIT ?`).all(agentId, sinceMs, maxPostmortems > 0 ? maxPostmortems : -1);
+    ORDER BY o.measured_at DESC, o.id`).all(agentId, sinceMs);
+    const PM_GEN = { postmortem: 1 };
+    const eligible = ctx.options.ignoreDueAt
+        ? allOutcomes
+        : allOutcomes.filter(outcome => !wasAttemptedAt(`postmortem:${String(outcome.id)}`, PM_GEN, minConfidence));
+    const outcomes = maxPostmortems > 0 ? eligible.slice(0, maxPostmortems) : eligible;
     result.postmortems.candidates = outcomes.length;
     const queryText = tableExists(db, "recall_queries")
         ? db.prepare("SELECT coalesce(vec_query, lex_query) q, chat_type FROM recall_queries WHERE event_key=? AND agent_id=?") : undefined;
@@ -608,6 +624,7 @@ async function postmortemPhase(ctx, maxPostmortems) {
         if (ctx.isModelUnavailable())
             break;
         signal.throwIfAborted();
+        const pmKey = `postmortem:${String(outcome.id)}`;
         let signals = {};
         try {
             signals = redactStructured(JSON.parse(String(outcome.signals_json)));
@@ -619,14 +636,19 @@ async function postmortemPhase(ctx, maxPostmortems) {
         const row = evidence.startsWith("query:") ? queryText?.get(evidence.slice(6), agentId) : undefined;
         // Query text from a chat type outside `recallChatTypes` (e.g. DMs unless opted in) never reaches the model.
         const recalled = row && recallChatTypes.has(String(row.chat_type ?? "").toLowerCase()) ? row : undefined;
-        const data = await complete(POSTMORTEM_SCHEMA, "overnight_postmortem", POSTMORTEM_PROMPT, {
+        const comp = await complete(POSTMORTEM_SCHEMA, "overnight_postmortem", POSTMORTEM_PROMPT, {
             subjectKind: String(outcome.subject_kind), subjectId: redactSecrets(String(outcome.subject_id)),
             outcomeConfidence: Number(outcome.confidence), recipeHash: String(outcome.recipe_hash ?? "default"),
             measuredAt: new Date(Number(outcome.measured_at)).toISOString(), signals,
             ...(nonBlank(recalled?.q) ? { recallQuery: redactSecrets(String(recalled.q)) } : {}),
         });
-        if (!data)
+        if (!comp.ok) {
+            if (comp.kind === "item")
+                recordRetryableAttempt(pmKey, PM_GEN, minConfidence);
             continue;
+        }
+        const data = comp.data;
+        clearAttempted(pmKey);
         const confidence = confidenceOf(data.confidence) ?? "low";
         const rootCause = ["missed_memory", "stale_memory", "wrong_skill", "noisy_whisper", "other"]
             .find(cause => cause === data.rootCause) ?? "other";
@@ -639,7 +661,7 @@ async function postmortemPhase(ctx, maxPostmortems) {
 }
 /** Phase C: investigate upcoming weekday/hour rhythms and topics ahead of time (answers land via `investigate`). */
 async function preAnswerPhase(ctx, limits) {
-    const { options, db, agentId, startedAt, timezone, signal, result, recall, workspaceVisible, provenFresh, currentGenerations, investigate, investigated, wasAttemptedAt, recordAttempted, clearAttempted } = ctx;
+    const { options, db, agentId, startedAt, timezone, signal, result, recall, workspaceVisible, provenFresh, currentGenerations, investigate, investigated, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
     const { minRecurrence, lookahead, maxPreAnswers, voltaireOn, minConfidence, minReinvestigateMinutes } = limits;
     const candidates = new Map();
     const slots = upcomingSlots(startedAt, lookahead, timezone);
@@ -720,11 +742,17 @@ async function preAnswerPhase(ctx, limits) {
         used++;
         result.preAnswers.investigated++;
         const outcome = await investigate({ ...candidate, prior }, "pre_answer");
-        if (outcome.substantiveFailure) {
+        if (outcome.failureKind === "terminal") {
             recordAttempted(candidate.key, current, minConfidence);
         }
+        else if (outcome.failureKind === "retryable") {
+            recordRetryableAttempt(candidate.key, current, minConfidence);
+        }
         else if (outcome.result) {
-            clearAttempted(candidate.key);
+            if (outcome.result.derivedObservationId)
+                clearAttempted(candidate.key);
+            else
+                recordAttempted(candidate.key, outcome.result.collectionGenerations ?? current, minConfidence);
             result.preAnswers.answered++;
         }
     }
@@ -861,7 +889,8 @@ export async function runOvernightThinkingPass(options) {
         let modelUnavailable = false;
         let consecutiveProviderFailures = 0;
         let modelActions = 0;
-        const isModelUnavailable = () => modelUnavailable || (maxPassMs > 0 && modelActions > 0 && now() - startedAt >= maxPassMs);
+        const isModelUnavailable = (ignoreDeadline = false) => modelUnavailable || (!ignoreDeadline && maxPassMs > 0 && modelActions > 0 && now() - startedAt >= maxPassMs);
+        const MAX_RETRYABLE_ATTEMPTS = 2;
         const attemptedMap = new Map();
         if (held.artifactJson) {
             try {
@@ -869,7 +898,8 @@ export async function runOvernightThinkingPass(options) {
                 if (parsed && typeof parsed.attempted === "object" && parsed.attempted) {
                     for (const [k, v] of Object.entries(parsed.attempted)) {
                         if (v && typeof v.minConfidence === "string" && v.generations && typeof v.generations === "object") {
-                            attemptedMap.set(k, v);
+                            const strikes = typeof v.strikes === "number" && Number.isInteger(v.strikes) && v.strikes > 0 ? v.strikes : undefined;
+                            attemptedMap.set(k, { generations: v.generations, minConfidence: v.minConfidence, ...(strikes !== undefined ? { strikes } : {}) });
                         }
                     }
                 }
@@ -880,46 +910,63 @@ export async function runOvernightThinkingPass(options) {
             if (!generations)
                 return false;
             const entry = attemptedMap.get(key);
-            return Boolean(entry && entry.minConfidence === conf && derivedObservationGenerationsFresh(entry.generations, generations));
+            if (!entry || entry.minConfidence !== conf || !derivedObservationGenerationsFresh(entry.generations, generations))
+                return false;
+            return entry.strikes === undefined || entry.strikes >= MAX_RETRYABLE_ATTEMPTS;
         };
         const recordAttempted = (key, generations, conf) => {
             if (!generations)
                 return;
             attemptedMap.set(key, { generations: { ...generations }, minConfidence: conf });
         };
+        const recordRetryableAttempt = (key, generations, conf) => {
+            if (!generations)
+                return;
+            const prev = attemptedMap.get(key);
+            const sameInput = prev && prev.minConfidence === conf && derivedObservationGenerationsFresh(prev.generations, generations);
+            const strikes = sameInput ? (prev.strikes ?? MAX_RETRYABLE_ATTEMPTS) + 1 : 1;
+            attemptedMap.set(key, { generations: { ...generations }, minConfidence: conf, strikes });
+        };
         const clearAttempted = (key) => { attemptedMap.delete(key); };
-        const complete = async (schema, purpose, systemPrompt, payload) => {
-            if (isModelUnavailable())
-                return undefined;
+        const complete = async (schema, purpose, systemPrompt, payload, opts) => {
+            if (isModelUnavailable(opts?.ignoreDeadline))
+                return { ok: false, kind: "stopped" };
             modelActions++;
             const completion = await abortable(runner.complete({ schema, purpose, systemPrompt, userPrompt: JSON.stringify(payload),
                 timeoutMs, signal }), signal);
             usage = mergeCompletionUsage(usage, completion.usage);
             if (completion.ok) {
                 consecutiveProviderFailures = 0;
-                return completion.data;
+                return { ok: true, data: completion.data };
             }
-            if (completion.code === "aborted" && signal.aborted)
-                signal.throwIfAborted();
+            if (completion.code === "aborted") {
+                if (signal.aborted)
+                    signal.throwIfAborted();
+                result.errors.push(`${purpose}:${completion.code}`);
+                modelUnavailable = true;
+                return { ok: false, kind: "stopped" };
+            }
             result.errors.push(`${purpose}:${completion.code}`);
             if (completion.code === "missing_credentials" || completion.code === "auth_denied") {
                 modelUnavailable = true;
+                return { ok: false, kind: "stopped" };
             }
-            else if (isProviderWideFailure(completion.code, completion.error)) {
+            if (isProviderWideFailure(completion.code, completion.error)) {
                 consecutiveProviderFailures++;
                 if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
                     modelUnavailable = true;
+                return { ok: false, kind: "transient" };
             }
-            else {
-                consecutiveProviderFailures = 0;
+            if (completion.code === "invalid_output" || completion.code === "context_overflow" || completion.code === "budget_exhausted") {
+                return { ok: false, kind: "item" };
             }
-            return undefined;
+            return { ok: false, kind: "transient" };
         };
         const investigated = new Set();
         const pendingSaves = [];
         const investigate = async (candidate, label) => {
             if (isModelUnavailable())
-                return {};
+                return { failureKind: "stopped" };
             investigated.add(candidate.key);
             modelActions++;
             const before = await currentGenerations(candidate.corpora);
@@ -934,12 +981,10 @@ export async function runOvernightThinkingPass(options) {
                 if (signal.aborted)
                     throw error;
                 result.errors.push(`${label}:${local.aborted ? "timeout" : "investigate_failed"}`);
-                if (!local.aborted) {
-                    consecutiveProviderFailures++;
-                    if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
-                        modelUnavailable = true;
-                }
-                return {};
+                consecutiveProviderFailures++;
+                if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                    modelUnavailable = true;
+                return { failureKind: "retryable" };
             }
             finally {
                 call.dispose();
@@ -948,10 +993,19 @@ export async function runOvernightThinkingPass(options) {
                 usage = mergeCompletionUsage(usage, outcome.usage);
             const answer = nonBlank(outcome?.answer);
             if (!outcome || outcome.status !== "complete" || !answer) {
-                result.errors.push(`${label}:${oneLine(String(outcome?.status ?? "no_outcome")).slice(0, 40)}`);
-                if (outcome?.status === "unavailable")
+                const status = outcome?.status;
+                result.errors.push(`${label}:${oneLine(String(status ?? "no_outcome")).slice(0, 40)}`);
+                if (status === "busy" || status === "cancelled" || status === "unavailable") {
                     modelUnavailable = true;
-                return { substantiveFailure: outcome?.status === "incomplete" };
+                    return { failureKind: "stopped" };
+                }
+                if (status === "incomplete" || status === "needs_decision" || status === "invalid_request" || (status === "complete" && !answer)) {
+                    return { failureKind: "terminal" };
+                }
+                consecutiveProviderFailures++;
+                if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                    modelUnavailable = true;
+                return { failureKind: "retryable" };
             }
             consecutiveProviderFailures = 0;
             const cleaned = { ...outcome, answer, citations: cleanCitations(outcome.citations) };
@@ -960,7 +1014,7 @@ export async function runOvernightThinkingPass(options) {
             if (!cleaned.citations.length || !Array.isArray(outcome.citations) || cleaned.citations.length !== outcome.citations.length ||
                 !Number.isFinite(dropped) || dropped !== 0) {
                 result.errors.push(`${label}:unverified_citations`);
-                return { substantiveFailure: true };
+                return { failureKind: "terminal" };
             }
             // Prefer the investigation's own dependency set. A fallback must predate the investigation.
             const generations = cleaned.collectionGenerations ?? before;
@@ -988,10 +1042,10 @@ export async function runOvernightThinkingPass(options) {
         };
         const phase = { options, db, agentId, startedAt, sinceMs, timezone, signal, now, result, recall,
             recallChatTypes: chatTypes, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, investigated,
-            isModelUnavailable, wasAttemptedAt, recordAttempted, clearAttempted };
+            isModelUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted };
         const pendingShifts = voltaireOn && options.investigate
             ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes }) : [];
-        const pendingPostmortems = postmortemsOn && tableExists(db, "memory_outcomes") ? await postmortemPhase(phase, maxPostmortems) : [];
+        const pendingPostmortems = postmortemsOn && tableExists(db, "memory_outcomes") ? await postmortemPhase(phase, maxPostmortems, minConfidence) : [];
         if (preAnswerOn && options.investigate) {
             await preAnswerPhase(phase, { minRecurrence, lookahead, maxPreAnswers, voltaireOn, minConfidence, minReinvestigateMinutes });
         }

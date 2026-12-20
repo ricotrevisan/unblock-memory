@@ -84,6 +84,8 @@ export type CrystalsPassOptions = {
     ltmPromoteMinHits?: number;
     allowedCorpora?: readonly string[];
     timeoutMs?: number;
+    /** Optional model fingerprint scoped into fault skips so switching models retries previously fault-skipped clusters. */
+    modelId?: string;
     /** Stop model calls after this many consecutive provider-wide failures (`0` = unlimited). */
     maxConsecutiveFailures?: number;
     /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */

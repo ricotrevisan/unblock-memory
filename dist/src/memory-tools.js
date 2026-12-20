@@ -167,7 +167,7 @@ function formatSearchResponse(search) {
         ...(search.fallbackReason ? { fallbackReason: search.fallbackReason,
             warning: "decision model usefulness ranking unavailable; returning unjudged retrieval-ranked leads. Scores are retrieval ranks, not usefulness probabilities; minUsefulness was not applied. Verify evidence with memory_get." }
             : search.requestsFailed ? { warning: `${search.requestsFailed} candidate usefulness judgments failed; results are partial` } : {}),
-        results: search.results.map(({ source: _source, citation: _citation, vectorScore: _vectorScore, textScore: _textScore, locator: _locator, session, sessionMessages, ...result }) => ({
+        results: search.results.map(({ source: _source, citation: _citation, vectorScore: _vectorScore, textScore: _textScore, locator: _locator, modifiedAt: _modifiedAt, session, sessionMessages, ...result }) => ({
             ...result,
             snippet: result.corpus === "sessions" ? sessionMessages ?? [{ body: result.snippet, partial: true }] : result.snippet,
             // Retrieval fallback keeps raw retrieval scores; decision ranking rounds usefulness probabilities.

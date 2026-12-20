@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
+import type { CanonicalEvent, ConversationRecord } from "@unblocklabs/ooda-sdk";
 import { resolveConfig } from "../src/config.js";
-import { oodaMessage } from "../src/ooda-transcript-reader.js";
+import { oodaMessage, oodaTranscriptEvent } from "../src/ooda-transcript-reader.js";
 import { responseEpisodes } from "../src/response-episodes.js";
 import { projectDecodedMessage } from "../src/session-projector.js";
 import { visibleTranscriptMessage } from "../src/steward-transcript.js";
@@ -147,4 +147,57 @@ test("shared hostile-message matrix: hidden drafts and analysis never leak throu
   const normalized = oodaMessage(oodaEvent);
   assert.deepEqual(messageText(normalized), { role: "assistant", text: "PUBLIC_FINAL_ONLY" });
   assert.doesNotMatch(JSON.stringify(normalized), new RegExp(CANARY, "u"));
+
+  // 5. OODA canonical transcript adapter maps visibility.taint -> __openclaw.turnTainted so Response Audit excludes tainted turns.
+  const conv: ConversationRecord = {
+    conversationId: "D1",
+    medium: "slack",
+    accountId: "default",
+    chatType: "direct",
+    nativeChannelId: "D1",
+    nativePeerId: "U1",
+    threadId: null,
+    label: null,
+    createdAt: baseMs,
+    updatedAt: baseMs,
+  };
+  const makeOodaRow = (seq: number, ev: Partial<CanonicalEvent>) => {
+    const full: CanonicalEvent = {
+      eventId: `ev-taint-${seq}`,
+      sessionId: "s-ooda",
+      seq,
+      parentEventId: seq > 1 ? `ev-taint-${seq - 1}` : null,
+      runId: "run-taint",
+      kind: "user",
+      role: "user",
+      senderId: "U1",
+      senderName: "Bek",
+      trustTier: "internal",
+      visibility: { isHidden: false, isSynthetic: false, deliveryMirror: false, isBot: false },
+      payload: { text: "Check status" },
+      occurredAt: baseMs + seq * 1000,
+      observedAt: baseMs + seq * 1000,
+      idempotencyKey: null,
+      ...ev,
+    };
+    return { seq, createdAt: full.occurredAt, eventJson: JSON.stringify(oodaTranscriptEvent(full, conv)) };
+  };
+  const cleanOoda = responseEpisodes(session, [
+    makeOodaRow(1, { kind: "user", role: "user", payload: { text: "Check status" } }),
+    makeOodaRow(2, { kind: "assistant", role: "assistant", senderId: null, payload: { text: "Clean answer", final: true, model: "m1" } }),
+    makeOodaRow(3, { kind: "user", role: "user", payload: { text: "Thanks" } }),
+    makeOodaRow(4, { kind: "assistant", role: "assistant", senderId: null, payload: { text: "Welcome", final: true, model: "m1" } }),
+  ], auditConfig);
+  assert.equal(cleanOoda.episodes.length, 1, "positive control: untainted OODA turn produces 1 episode");
+  const taintedOoda = responseEpisodes(session, [
+    makeOodaRow(1, { kind: "user", role: "user", payload: { text: "Check status" } }),
+    makeOodaRow(2, {
+      kind: "assistant", role: "assistant", senderId: null,
+      visibility: { isHidden: false, isSynthetic: false, deliveryMirror: false, taint: "untrusted_tool" },
+      payload: { text: "Tainted answer", final: true, model: "m1" },
+    }),
+    makeOodaRow(3, { kind: "user", role: "user", payload: { text: "Thanks" } }),
+    makeOodaRow(4, { kind: "assistant", role: "assistant", senderId: null, payload: { text: "Welcome", final: true, model: "m1" } }),
+  ], auditConfig);
+  assert.equal(taintedOoda.episodes.length, 0, "tainted OODA assistant turn is excluded via __openclaw.turnTainted");
 });

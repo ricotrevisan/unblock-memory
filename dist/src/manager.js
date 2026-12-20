@@ -1840,7 +1840,8 @@ export class QmdMemoryManager {
             const limit = opts?.maxResults ?? 5, minScore = opts?.minScore ?? 0.3;
             const hits = this.#vectorDbPath
                 ? (await scanQueryVector(store, this.#vectorDbPath, query, limit, collections, { allowedPaths, signal: opts?.signal })).filter(hit => hit.score >= minScore)
-                    .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref }) => ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref }))
+                    .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref, modifiedAt }) => ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref,
+                    ...(modifiedAt ? { modifiedAt } : {}) }))
                 : await store.vsearch(query, { collection: collections, limit, minScore, allowedPaths, expand: false });
             opts?.signal?.throwIfAborted();
             return this.#renderSearchHits(hits, store, opts);
@@ -1980,11 +1981,14 @@ export class QmdMemoryManager {
                         existing.topRank = Math.min(existing.topRank, rank);
                         if (ref && ref.seq !== null && existing.hit.ref?.seq === null)
                             existing.hit.ref = ref;
+                        if (!existing.hit.modifiedAt && hit.modifiedAt)
+                            existing.hit.modifiedAt = hit.modifiedAt;
                     }
                     else {
                         hits.set(key, {
                             hit: { file: hit.file, body: hit.body, bestChunk: hit.bestChunk,
-                                chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: 0, ref },
+                                chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: 0, ref,
+                                ...(hit.modifiedAt ? { modifiedAt: hit.modifiedAt } : {}) },
                             rrfScore: contribution,
                             topRank: rank,
                         });
@@ -2117,6 +2121,7 @@ export class QmdMemoryManager {
             ...(session ? { session } : {}),
             ...(corpus === "sessions" ? { [SESSION_HIT_HASH]: document.hash ?? projectionHash(document.body) } : {}),
             ...(messageTimestamp ? { messageTimestamp } : {}),
+            ...(hit.modifiedAt ? { modifiedAt: hit.modifiedAt } : {}),
             citation: `${hit.displayPath}#L${span.startLine}-L${span.endLine}`,
         };
         if (locator) {

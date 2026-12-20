@@ -9,8 +9,6 @@ import { detachString, record } from "./guards.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { readTableColumns } from "./memory-database.js";
 import { stripInjectedUserScaffolding } from "./response-text.js";
-import { isSqliteBusy } from "./sqlite-busy.js";
-export { isSqliteBusy };
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled } from "./synthetic-input.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 import { oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
@@ -202,62 +200,6 @@ function readOodaWindows(ooda, options, read, missing) {
             }, { ...limits, from: options.from, through: options.to, maxSeq: latestSeq, keepUserContext: true });
             return { kind };
         } }, generations);
-}
-export function sameSweepFile(path, file) {
-    const live = statSync(path, { bigint: true, throwIfNoEntry: false });
-    return live?.ino === file.ino && live.dev === file.dev;
-}
-/** Pin the observer BEFORE the worker opens its snapshot. data_version is connection-local: never compare across
- * handles or hold a read transaction on the observer (which would hide WAL commits). The caller owns a successful
- * guard until publication; all unsuccessful paths close the observer here. */
-export async function verifySweepSnapshotUnchanged(input, signal) {
-    signal?.throwIfAborted();
-    const file = statSync(input.databasePath, { bigint: true, throwIfNoEntry: false });
-    if (!file)
-        return undefined;
-    let db;
-    let transferred = false;
-    try {
-        db = new DatabaseSync(input.databasePath, { readOnly: true });
-        db.exec("PRAGMA busy_timeout=0");
-        const revision = db.prepare("PRAGMA data_version");
-        const expected = revision.get()?.data_version;
-        if (typeof expected !== "number")
-            return undefined;
-        const changed = await runTranscriptWorker({ pass: "sweep-snapshot", input,
-            file: { ino: file.ino, dev: file.dev } }, signal);
-        signal?.throwIfAborted();
-        if (!changed)
-            return undefined;
-        const observer = db;
-        transferred = true;
-        let open = true;
-        return { changed, close: () => {
-                if (!open)
-                    return;
-                open = false;
-                observer.close();
-            }, stillCurrent: () => {
-                if (!open)
-                    return false;
-                try {
-                    return revision.get()?.data_version === expected && sameSweepFile(input.databasePath, file);
-                }
-                catch {
-                    return false;
-                }
-            } };
-    }
-    catch (error) {
-        signal?.throwIfAborted();
-        if (isSqliteBusy(error) || !statSync(input.databasePath, { throwIfNoEntry: false }))
-            return undefined;
-        throw error;
-    }
-    finally {
-        if (!transferred)
-            db?.close();
-    }
 }
 /** Every spawned transcript worker until its thread has actually exited (including ones terminated after abort). */
 const liveWorkers = new Set();

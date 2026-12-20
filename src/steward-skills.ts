@@ -996,13 +996,11 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
       modelCalls++;
       if (!completion.ok) {
         signal.throwIfAborted();
-        if (completion.code === "missing_credentials" || completion.code === "auth_denied") {
+        if (completion.code === "missing_credentials" || completion.code === "auth_denied" || completion.code === "aborted") {
           modelUnavailable = true;
         } else if (isProviderWideFailure(completion.code, completion.error)) {
           consecutiveProviderFailures++;
           if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
-        } else {
-          consecutiveProviderFailures = 0;
         }
       } else {
         consecutiveProviderFailures = 0;

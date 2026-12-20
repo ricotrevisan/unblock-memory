@@ -140,7 +140,11 @@ test("grounded extraction yields one query pair per verbatim topic and discards 
   const requests = mockModel(t, {
     gate: () => noul({ need_recall: 0.9 }),
     extract: body => {
-      assert.equal(body.state, conversationText(conversation), "extraction state is the plain transcript");
+      assert.equal(body.state, [
+        "User: Sarah sent invoice INV-2207 yesterday.",
+        "Assistant: Noted. Pearl's disk alert also fired on pearlperelel.",
+        "Current request: Check Sarah's invoice and Pearl's disk",
+      ].join("\n"), "extraction state is the plain transcript");
       const fields = body.fields as { topics: { type: string; items: string; instructions: string } };
       assert.equal(fields.topics.type, "list");
       assert.equal(fields.topics.items, "text");

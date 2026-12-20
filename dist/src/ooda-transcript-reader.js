@@ -123,6 +123,8 @@ export class OodaTranscriptSource {
             }
         }
         catch (error) {
+            if (error instanceof VisitCallbackError)
+                throw error.cause;
             if (!owned && this.#preview?.db === db) {
                 try {
                     db.close();
@@ -196,7 +198,7 @@ export class OodaTranscriptSource {
                     if ((maxEvents && ++count > maxEvents) || (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes))
                         return "oversized";
                     emitted = true;
-                    if (visit(event) === false)
+                    if (callVisit(visit, event) === false)
                         break;
                 }
                 return "ready";
@@ -272,7 +274,7 @@ export class OodaTranscriptSource {
                 const event = decodeOodaEventRow(row);
                 if (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes)
                     return "oversized";
-                if (visit(event) === false)
+                if (callVisit(visit, event) === false)
                     break;
             }
             return "ready";
@@ -319,18 +321,20 @@ export class OodaTranscriptSource {
                             signal?.throwIfAborted();
                             const row = payload.get(id);
                             if (!row)
-                                return "unreadable";
+                                return "missing";
                             const event = decodeOodaEventRow(row);
                             if ((maxEvents && events >= maxEvents) || (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes)) {
                                 return "oversized";
                             }
                             events++;
-                            visit(event);
+                            callVisit(visit, event);
                         }
                         return "ok";
                     }, signal);
                     if (!chunkSnap.ok)
                         return "unreadable";
+                    if (chunkSnap.value === "missing")
+                        return this.isCurrent(branch) ? "unreadable" : "stale";
                     if (chunkSnap.value !== "ok")
                         return chunkSnap.value;
                     if (offset + chunkSize < idsSnap.value.ids.length)
@@ -399,6 +403,20 @@ export class OodaTranscriptSource {
         this.reader.close();
     }
 }
+class VisitCallbackError {
+    cause;
+    constructor(cause) {
+        this.cause = cause;
+    }
+}
+function callVisit(visit, event) {
+    try {
+        return visit(event);
+    }
+    catch (error) {
+        throw new VisitCallbackError(error);
+    }
+}
 export function visibleOodaEvent(event) {
     const visibility = event.visibility;
     return !visibility.isHidden && !visibility.isSynthetic && !visibility.deliveryMirror;
@@ -465,6 +483,7 @@ export function oodaTranscriptEvent(event, conversation) {
                 ...human,
                 ...(event.kind === "user" && !human ? { senderIdentity: { senderKind: "bot" } } : {}),
                 transport: { channel: medium, conversationRef: conversationId, threadId: threadId ?? undefined },
+                ...(typeof event.visibility.taint === "string" && event.visibility.taint.trim().length > 0 ? { turnTainted: true } : {}),
                 ...(event.kind === "assistant" && event.payload.final === true ? { runTerminal: true } : {}),
             },
         } };

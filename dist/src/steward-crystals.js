@@ -425,13 +425,14 @@ export async function runCrystalsPass(options) {
             const activeForPrompt = () => [...crystals.values()].filter(crystal => crystal.status === "active"
                 && crystal.corpora.length && crystal.corpora.every(corpus => allowed.has(corpus)));
             const seenDigests = new Set();
+            const faultRecipeHash = options.modelId ? `${RECIPE_HASH}:${options.modelId}` : RECIPE_HASH;
             const cachedSkip = workStore.db.prepare(`SELECT 1 FROM memory_crystal_skips
         WHERE agent_id=? AND audience_key=? AND input_digest=? AND recipe_hash=?`);
-            const cacheSkip = (digest, reason) => {
+            const cacheSkip = (digest, reason, recipeHash = RECIPE_HASH) => {
                 signal.throwIfAborted();
                 workStore.withFence(held, db => db.prepare(`INSERT OR IGNORE INTO memory_crystal_skips
           (agent_id,audience_key,input_digest,recipe_hash,skip_reason,skipped_at_ms) VALUES (?,?,?,?,?,?)`)
-                    .run(agentId, WORKSPACE_AUDIENCE, digest, RECIPE_HASH, reason ? redactSecrets(reason).slice(0, 500) : null, now()));
+                    .run(agentId, WORKSPACE_AUDIENCE, digest, recipeHash, reason ? redactSecrets(reason).slice(0, 500) : null, now()));
                 seenDigests.add(digest);
             };
             // Every member is audited, so reads page by `readPageSize` (`0` = one read); `maxMembersPerCluster` caps ranking only.
@@ -537,7 +538,8 @@ export async function runCrystalsPass(options) {
                         publish({ ...plan, id: prior.id });
                         continue;
                     }
-                    if (cachedSkip.get(agentId, WORKSPACE_AUDIENCE, inputDigest, RECIPE_HASH)) {
+                    if (cachedSkip.get(agentId, WORKSPACE_AUDIENCE, inputDigest, RECIPE_HASH)
+                        || (faultRecipeHash !== RECIPE_HASH && cachedSkip.get(agentId, WORKSPACE_AUDIENCE, inputDigest, faultRecipeHash))) {
                         counts.skippedUnchanged++;
                         continue;
                     }
@@ -589,7 +591,7 @@ export async function runCrystalsPass(options) {
                         // Cancellation and fence loss stop further writes; provider-wide faults trip the breaker.
                         signal.throwIfAborted();
                         errors.push(`${clusterId}:${completion.code}`);
-                        if (completion.code === "missing_credentials" || completion.code === "auth_denied") {
+                        if (completion.code === "missing_credentials" || completion.code === "auth_denied" || completion.code === "aborted") {
                             modelUnavailable = true;
                         }
                         else if (isProviderWideFailure(completion.code, completion.error)) {
@@ -597,8 +599,9 @@ export async function runCrystalsPass(options) {
                             if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
                                 modelUnavailable = true;
                         }
-                        else {
-                            consecutiveProviderFailures = 0;
+                        else if (completion.code === "invalid_output"
+                            || completion.code === "context_overflow" || completion.code === "budget_exhausted") {
+                            cacheSkip(inputDigest, completion.code, faultRecipeHash);
                         }
                         continue;
                     }

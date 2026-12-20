@@ -923,16 +923,41 @@ test("converging clusters do not ping-pong across passes, invalid/empty synthesi
   assert.equal((await fInvalid.run()).synthesized, 0, "invalid_update_target is cached in memory_crystal_skips");
   assert.equal(fInvalid.prompts.length, 1, "invalid_update_target pass 2 makes zero transport calls");
 
-  // Consecutive transient_provider failures trip maxConsecutiveFailures instead of looping through every cluster.
+  // Deterministic item faults (invalid_output) cache a model-scoped skip (0 calls on Pass 2 with same model; retries on new model).
+  const fDet = fixture(t);
+  fDet.load([{ id: "det-bad", members: [member("d1"), member("d2"), member("d3")] }]);
+  let detCalls = 0;
+  let detShouldFail = true;
+  const detRunner: CrystalsPassOptions["runner"] = { async complete<T>() {
+    detCalls += 1;
+    if (detShouldFail) return { ok: false, code: "invalid_output", error: "bad json", retryable: false, usage: { requests: 1 } };
+    return { ok: true, data: synthesis(["m1", "m2"], "Recovered crystal", "Recovered after model switch") as T, usage: { requests: 1 }, backend: "host_llm" };
+  } };
+  assert.equal((await fDet.run({ runner: detRunner, modelId: "model-broken" })).synthesized, 1);
+  assert.equal(detCalls, 1);
+  fDet.advance();
+  assert.equal((await fDet.run({ runner: detRunner, modelId: "model-broken" })).synthesized, 0, "deterministic invalid_output caches a skip for unchanged evidence and model");
+  assert.equal(detCalls, 1, "pass 2 makes zero transport calls after deterministic invalid_output");
+  detShouldFail = false;
+  fDet.advance();
+  const detRecovered = await fDet.run({ runner: detRunner, modelId: "model-fixed" });
+  assert.equal(detRecovered.created, 1, "switching modelId retries previously fault-skipped cluster");
+  assert.equal(detCalls, 2);
+
   const f3 = fixture(t);
   f3.load([
     { id: "o1", members: [member("x1"), member("x2"), member("x3")] },
     { id: "o2", members: [member("y1"), member("y2"), member("y3")] },
     { id: "o3", members: [member("z1"), member("z2"), member("z3")] },
+    { id: "o4", members: [member("w1"), member("w2"), member("w3")] },
   ]);
   let outageCalls = 0;
-  const outageRunner = { complete: async () => { outageCalls++; return { ok: false as const, code: "transient_provider" as const, error: "503", retryable: true, usage: { requests: 1 } }; } };
+  const outageCodes = ["transient_provider", "invalid_output", "transient_provider", "transient_provider"] as const;
+  const outageRunner: CrystalsPassOptions["runner"] = { async complete() {
+    const code = outageCodes[outageCalls++] ?? "transient_provider";
+    return { ok: false, code, error: code, retryable: code === "transient_provider", usage: { requests: 1 } };
+  } };
   const p3 = await f3.run({ runner: outageRunner, maxConsecutiveFailures: 2 });
   assert.equal(p3.status, "ok");
-  assert.equal(outageCalls, 2, "circuit breaker stops after 2 consecutive provider-wide failures");
+  assert.equal(outageCalls, 3, "interleaved invalid_output does not reset consecutiveProviderFailures; breaker stops on 2nd provider failure");
 });

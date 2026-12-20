@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 
-const releaseTag = process.argv[2] ?? process.env.RELEASE_TAG;
+const hasArg = process.argv.length > 2;
+const hasEnv = Object.hasOwn(process.env, "RELEASE_TAG");
+const releaseTag = hasArg ? process.argv[2] : hasEnv ? process.env.RELEASE_TAG : undefined;
 const files = ["package.json", "openclaw.plugin.json", "ooda.plugin.json", "package-lock.json"];
 const [packageJson, openclawManifest, oodaManifest, packageLock] = await Promise.all(files.map(readJson));
 
@@ -9,10 +11,10 @@ if (packageJson.name !== "@unblocklabs/unblock-memory") {
 }
 
 let expectedVersion;
-if (releaseTag) {
+if (releaseTag !== undefined) {
   const match = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/u.exec(releaseTag);
   if (match === null) {
-    throw new Error("Release tag must match vX.Y.Z or vX.Y.Z-prerelease");
+    throw new Error(`Release tag must match vX.Y.Z or vX.Y.Z-prerelease, got: ${JSON.stringify(releaseTag)}`);
   }
   expectedVersion = match[1];
 } else {

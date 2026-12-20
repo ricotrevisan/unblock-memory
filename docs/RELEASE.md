@@ -21,18 +21,23 @@ publishing gives workflow runs short-lived credentials through OIDC.
 
 ## Publish a release
 
-1. Update the version in `package.json`, `package-lock.json`,
-   `openclaw.plugin.json`, and `ooda.plugin.json`.
-2. Run `npm run preflight` (includes `release:check` and `dist:check`).
-3. Commit and push the version change to `main`.
-4. Create and publish an annotated `vX.Y.Z` Git tag and matching GitHub Release.
-
-For example:
+Never hand-edit version fields across manifests — use the release script so all
+five version fields (`package.json`, `package-lock.json` x2, `openclaw.plugin.json`,
+and `ooda.plugin.json`) plus `dist/` stay in lockstep:
 
 ```bash
-git tag -a v0.1.1 -m v0.1.1
-git push origin main refs/tags/v0.1.1
-gh release create v0.1.1 --verify-tag --generate-notes --title v0.1.1
+npm run release -- patch          # or minor / major / X.Y.Z (supports --dry-run, --no-tag, --no-commit)
+```
+
+The script also checks whether the `@unblocklabs/qmd` pin in `package.json` is behind
+the sibling `../qmd` checkout or npm `latest`, runs `npm run preflight` (including
+`release:check` and `dist:check`), commits, and creates the annotated `vX.Y.Z` tag.
+
+Then push and create the GitHub Release:
+
+```bash
+git push origin main refs/tags/vX.Y.Z
+gh release create vX.Y.Z --verify-tag --generate-notes --title vX.Y.Z
 ```
 
 Publishing the GitHub Release runs `.github/workflows/release.yml`, which:

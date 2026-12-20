@@ -518,8 +518,6 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
         if (data.providerWide) {
           consecutiveProviderFailures++;
           if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) break;
-        } else {
-          consecutiveProviderFailures = 0;
         }
         continue;
       }

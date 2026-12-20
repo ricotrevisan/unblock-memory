@@ -201,7 +201,9 @@ type Watcher =
   | { status: "starting"; watcher: FSWatcher; ready: Promise<void>; settle: () => void }
   | { status: "ready"; watcher: FSWatcher }
   | { status: "closed" };
-type PassageHit = Pick<VectorSearchResult, "file" | "body" | "bestChunk" | "chunkPos" | "chunkLen" | "displayPath" | "score" | "ref">;
+type PassageHit = Pick<VectorSearchResult, "file" | "body" | "bestChunk" | "chunkPos" | "chunkLen" | "displayPath" | "score" | "ref"> & {
+  modifiedAt?: string;
+};
 type PassageDocument = {
   body: string;
   hash?: string;
@@ -2048,8 +2050,9 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const hits = this.#vectorDbPath
         ? (await scanQueryVector(store as QMDStore, this.#vectorDbPath, query, limit, collections,
           { allowedPaths, signal: opts?.signal })).filter(hit => hit.score >= minScore)
-          .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref }) =>
-            ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref }))
+          .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref, modifiedAt }) =>
+            ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref,
+              ...(modifiedAt ? { modifiedAt } : {}) }))
         : await store.vsearch(query, { collection: collections, limit, minScore, allowedPaths, expand: false });
       opts?.signal?.throwIfAborted();
       return this.#renderSearchHits(hits, store, opts);
@@ -2183,10 +2186,12 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
             existing.rrfScore += contribution;
             existing.topRank = Math.min(existing.topRank, rank);
             if (ref && ref.seq !== null && existing.hit.ref?.seq === null) existing.hit.ref = ref;
+            if (!existing.hit.modifiedAt && hit.modifiedAt) existing.hit.modifiedAt = hit.modifiedAt;
           } else {
             hits.set(key, {
               hit: { file: hit.file, body: hit.body, bestChunk: hit.bestChunk,
-                chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: 0, ref },
+                chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: 0, ref,
+                ...(hit.modifiedAt ? { modifiedAt: hit.modifiedAt } : {}) },
               rrfScore: contribution,
               topRank: rank,
             });
@@ -2332,6 +2337,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       ...(session ? { session } : {}),
       ...(corpus === "sessions" ? { [SESSION_HIT_HASH]: document.hash ?? projectionHash(document.body) } : {}),
       ...(messageTimestamp ? { messageTimestamp } : {}),
+      ...(hit.modifiedAt ? { modifiedAt: hit.modifiedAt } : {}),
       citation: `${hit.displayPath}#L${span.startLine}-L${span.endLine}`,
     };
     if (locator) {

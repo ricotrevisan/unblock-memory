@@ -8,6 +8,8 @@ import test, { type TestContext } from "node:test";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { QMDStore } from "@unblocklabs/qmd";
 import { resolveConfig } from "../src/config.js";
+import { DeepThoughtStore } from "../src/deep-thought-store.js";
+import { DEFAULTS } from "../src/defaults.js";
 import { overnightLocalParts } from "../src/steward-overnight.js";
 import { listExpectations } from "../src/expectations-store.js";
 import { syncFleetCommons, type FleetCommonsEntry } from "../src/fleet-commons.js";
@@ -25,6 +27,7 @@ import { type StewardMemoryAccess } from "../src/steward-runtime.js";
 import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { disableAllStewards } from "./helpers/steward-config.js";
 import { purgeCapable } from "./helpers/purge-capable.js";
 
 const HOUR = 3_600_000;
@@ -108,7 +111,7 @@ function deliveredMemory(at: number, runId: string): RecallLedgerEvent[] {
 }
 
 test("the default-on Outcome Ledger runs without a model runner and gates on its own interval", async t => {
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false } });
+  const h = harness(t, disableAllStewards({ outcomeLedger: { enabled: true } }));
   assert.equal(h.runtime.enabled, true, "the ledger alone enables the background loop");
   writeRecallBatch(h.dbPath, deliveredMemory(Date.now() - 2 * HOUR, "turn-1"));
 
@@ -192,7 +195,7 @@ function seedBlocker(dbPath: string, id = "cl-1", topic = "Shopify quota", audie
 }
 
 test("the default-on Expectations pass runs in tick() without a runner, on its own interval, with a read-only CLI and --run", async t => {
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false } });
+  const h = harness(t, disableAllStewards({ expectations: { enabled: true } }));
   assert.equal(h.runtime.enabled, true, "Expectations alone enables the background loop");
   // Read-only before any work: the CLI never creates the database.
   const empty = await h.run("expectations", "--agent", "main");
@@ -450,8 +453,7 @@ function seedCrystal(dbPath: string, id: string, tier: "stm" | "ltm" = "stm") {
 
 test("memory-steward crystals is read-only (never creating a database) and --run triggers one Crystals pass now", async t => {
   const fake = fakeMemory();
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, overnight: { enabled: false }, maintenance: { enabled: false } }, () => ({ memory: () => fake.memory }));
+  const h = harness(t, disableAllStewards({ crystals: { enabled: true } }), () => ({ memory: () => fake.memory }));
   assert.equal(h.runtime.enabled, true, "the default-on Crystals pass alone enables the background loop");
   const empty = await h.run("crystals", "--agent", "main");
   assert.deepEqual(empty.crystals, []);
@@ -498,8 +500,7 @@ test("memory-steward crystals is read-only (never creating a database) and --run
 });
 
 test("memory-steward crystals --run reports an unavailable memory index; the tick skips Crystals without one", async t => {
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, overnight: { enabled: false }, maintenance: { enabled: false } });
+  const h = harness(t, disableAllStewards({ crystals: { enabled: true } }));
   const exitCode = process.exitCode;
   t.after(() => { process.exitCode = exitCode; });
   assert.deepEqual(await h.run("crystals", "--run", "true"), { status: "unavailable", reason: "memory index unavailable for this agent" });
@@ -518,8 +519,9 @@ function crystalsGateHarness(t: TestContext, options: Pick<RuntimeOptions, "plug
       x: 0, y: 0, representativeRank: index + 1, sourceModifiedAt: at, eventTime: at, eventTimeBasis: "path" as const,
       eventTimeSource: path, sourcePaths: [path], sourceCollections: ["memory"], chunkPos: 0, chunkLen: text.length };
   });
+  // Return an unrelated served model ID (not a dated snapshot) to prove the gate disables strict model matching.
   const fetch = t.mock.method(globalThis, "fetch", async (..._params: Parameters<typeof globalThis.fetch>) =>
-    Response.json({ model: "liquid/d1.2-ultra", answers: { worthy: { type: "noul", noul: 0.2 } } }));
+    Response.json({ model: "liquid/d1.2-ultra-mini", answers: { worthy: { type: "noul", noul: 0.2 } } }));
   let synthesized = 0;
   const runner: Pick<StewardRunner, "complete"> = {
     async complete() { synthesized++; throw new Error("a gated cluster must not reach synthesis"); },
@@ -579,8 +581,7 @@ test("memory-steward overnight is read-only (never creating a database) and --ru
   const hourNow = new Date().getHours();
   // A quiet window that excludes the current hour: the scheduled pass must wait, an operator --run must not.
   const quiet = { quietHoursStartHour: (hourNow + 2) % 24, quietHoursEndHour: (hourNow + 3) % 24 };
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, crystals: { enabled: false }, overnight: quiet },
+  const h = harness(t, disableAllStewards({ overnight: { enabled: true, ...quiet } }),
   () => ({ createRunner: () => runnerAvailable ? postmortemRunner(calls) : undefined }));
   const exitCode = process.exitCode;
   t.after(() => { process.exitCode = exitCode; });
@@ -622,8 +623,7 @@ test("background ticks open the memory manager only when Crystals or Overnight i
   const calls: string[] = [];
   const fake = fakeMemory();
   const memory: StewardMemoryAccess = { ...fake.memory, deepThought: () => undefined };
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, maintenance: { enabled: false } }, () => ({ memory: () => memory, createRunner: () => postmortemRunner(calls) }));
+  const h = harness(t, disableAllStewards({ crystals: { enabled: true }, overnight: { enabled: true } }), () => ({ memory: () => memory, createRunner: () => postmortemRunner(calls) }));
   await h.runtime.tick();
   assert.equal(h.runtime.lastCrystalsResults().get("main")?.status, "ok");
   assert.equal(h.runtime.lastOvernightResults().get("main")?.status, "empty");
@@ -637,9 +637,8 @@ test("background ticks open the memory manager only when Crystals or Overnight i
   const hourNow = new Date().getHours();
   const quietFake = fakeMemory();
   const quietMemory: StewardMemoryAccess = { ...quietFake.memory, deepThought: () => undefined };
-  const quiet = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, crystals: { enabled: false }, maintenance: { enabled: false },
-    overnight: { quietHoursStartHour: (hourNow + 2) % 24, quietHoursEndHour: (hourNow + 3) % 24 } },
+  const quiet = harness(t, disableAllStewards({
+    overnight: { enabled: true, quietHoursStartHour: (hourNow + 2) % 24, quietHoursEndHour: (hourNow + 3) % 24 } }),
   () => ({ memory: () => quietMemory, createRunner: () => postmortemRunner(calls) }));
   await quiet.runtime.tick();
   assert.equal(quiet.runtime.lastOvernightResults().get("main")?.status, "outside_quiet_hours");
@@ -648,8 +647,7 @@ test("background ticks open the memory manager only when Crystals or Overnight i
 
 /* ═════════════════════════ Step 4: self-writing skills + Fleet Organism ═════════════════════════ */
 
-const OTHER_PASSES_OFF = { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-  expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false }, maintenance: { enabled: false } };
+const OTHER_PASSES_OFF = disableAllStewards({ skills: { enabled: true } });
 const LIVE_SKILL = "---\nname: deploy\ndescription: Deploy things.\n---\n\n# Deploy\n\n1. Ship it.\n";
 
 /** A workspace with one live `skills/deploy/SKILL.md`, and the plugin config whose `skills` corpus roots it. */
@@ -1123,4 +1121,136 @@ test("people_shadow auto-syncs stale Slack is_bot identities before running peop
   await h.runtime.runNow("main", new AbortController().signal, "people_shadow");
   assert.deepEqual(syncedAccounts, ["default"]);
   assert.deepEqual(h.warnings, []);
+});
+
+test("scheduled tick() auto-syncs stale Slack is_bot identities even when createRunner returns undefined", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 1, 0, 0, 0) });
+  const syncedAccounts: string[] = [];
+  const pluginConfig = resolveConfig({
+    people: {
+      enabled: true,
+      whisperer: { enabled: true },
+      todos: { autoResolve: false },
+      slackDirectory: { autoSyncIntervalMinutes: 1440, autoSyncMaxEntriesPerRun: 0 },
+    },
+  });
+  const h = harness(t, disableAllStewards({ peopleShadow: { enabled: true, mode: "publish", intervalMinutes: 60 } }), () => ({
+    pluginConfig,
+    createRunner: () => undefined,
+    slackDirectory: () => ({
+      async listUsers({ accountId, onPage }) {
+        syncedAccounts.push(accountId);
+        const page = [{ id: "U_NO_RUNNER", name: "Taylor", isBot: true, isDeactivated: false }];
+        if (onPage) { await onPage(page); return { entries: [], nextCursor: null }; }
+        return { entries: page, nextCursor: null };
+      },
+    }),
+  }));
+  const seed = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  seed.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_NO_RUNNER", displayName: "Taylor" });
+  seed.close();
+
+  await h.runtime.tick();
+  assert.deepEqual(syncedAccounts, ["default"]);
+  const check = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  assert.equal(check.findIdentity("slack", "default", "U_NO_RUNNER")?.isBot, true);
+  check.close();
+
+  // Add a newly stale identity before the 23h tick so `last_synced_at` freshness alone would trigger sync;
+  // only the 24h attempt cooldown suppresses re-sync at 23h, and at 25h it runs again without a runner.
+  const addStale = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  addStale.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_STALE_2", displayName: "Casey" });
+  addStale.close();
+
+  // At 23h: past the 60m people_shadow interval (so tick() dispatches the pass), still inside the 24h Slack cooldown.
+  t.mock.timers.tick(23 * HOUR);
+  await h.runtime.tick();
+  assert.deepEqual(syncedAccounts, ["default"], "24h Slack auto-sync cooldown suppresses re-sync at 23h even with a new stale row");
+
+  // At 25h: cooldown expired, scheduled tick() without a runner re-syncs Slack.
+  t.mock.timers.tick(2 * HOUR);
+  await h.runtime.tick();
+  assert.deepEqual(syncedAccounts, ["default", "default"], "Slack auto-sync runs again once the 24h cooldown expires");
+  assert.deepEqual(h.warnings, []);
+});
+
+test("overnightInvestigate adapter propagates deep_thought runner usage into the Overnight pass result", async t => {
+  const fake = fakeMemory();
+  const h = harness(t, disableAllStewards({
+    overnight: { enabled: true, postmortemsEnabled: false, preAnswerEnabled: false, voltaireEnabled: true, minReinvestigateMinutes: 0 },
+  }), () => {
+    const dtConfig = resolveStewardConfig({ enabled: true, deepThought: { enabled: true } });
+    const call = (name: string, id: string, args: unknown) => ({ type: "function_call", status: "completed", call_id: id, name,
+      arguments: JSON.stringify(args) });
+    const replies = [
+      { status: "completed", output: [call("search_memory", "c1", { bm25Query: "shipping SLA", vectorQuery: "What is our shipping SLA?" })],
+        usage: { input_tokens: 120, output_tokens: 15 } },
+      { status: "completed", output: [call("submit_result", "c2", { status: "complete", answer: "Shipping SLA is 24 hours.",
+        confidence: "high", citations: [{ source: "qmd://memory/sla.md", quote: "Shipping SLA is 24 hours." }], openQuestions: [] })],
+        usage: { input_tokens: 201, output_tokens: 30 } },
+    ];
+    const dtRunner = createStewardRunner({
+      config: dtConfig,
+      resolveApiKey: async () => "test-token",
+      fetch: async () => Response.json(replies.shift()),
+    });
+    const memory: StewardMemoryAccess = {
+      ...fake.memory,
+      async getMemorySearchManager(params) {
+        const { manager } = await fake.memory.getMemorySearchManager(params);
+        return { manager: { ...manager!, async getCollectionGenerations() { return { memory: 2 }; }, corpusForCollection: c => c } };
+      },
+      deepThought() {
+        return {
+          runner: dtRunner,
+          config: dtConfig.deepThought,
+          decisionModel: resolveConfig({}).decisionModel,
+          getCollectionGenerations: async () => ({ memory: 2 }),
+          runtime: {
+            searchableCorpora: () => ["memory"],
+            async getMemorySearchManager() {
+              return {
+                manager: {
+                  async searchCandidates() {
+                    return [{ path: "qmd://memory/sla.md", startLine: 1, endLine: 2, score: 0.9, vectorScore: 0.9, textScore: 4.2,
+                      snippet: "Shipping SLA is 24 hours.", source: "memory", corpus: "memory" }];
+                  },
+                  async readFile() { return { status: "ok", text: "Shipping SLA is 24 hours.\n", path: "sla.md", from: 1, lines: 1 }; },
+                },
+              } as never;
+            },
+          },
+        };
+      },
+    };
+    return {
+      memory: () => memory,
+      createRunner: () => ({
+        async complete<T>(): Promise<StewardCompleteResult<T>> {
+          return { ok: true, backend: "responses_api", usage: { requests: 1, inputTokens: 100, outputTokens: 20 },
+            data: { shifted: false, shiftType: "none", summary: "Unchanged.", confidence: "high", keyEvidence: [] } as T };
+        },
+      }),
+    };
+  });
+  // Seed a prior derived observation at generation 1 so Voltaire re-investigates at generation 2 via real overnightInvestigate().
+  const dtStore = new DeepThoughtStore(h.dbPath);
+  dtStore.saveDerivedObservation({
+    agentId: "main",
+    question: "What is our shipping SLA?",
+    audienceKey: "workspace",
+    corpora: ["memory"],
+    answer: "Shipping SLA is 24 hours.",
+    confidence: "high",
+    citations: [{ source: "qmd://memory/sla.md", lines: "1-2", quote: "Shipping SLA is 24 hours." }],
+    openQuestions: [],
+    collectionGenerations: { memory: 1 },
+    nowMs: Date.now() - 2 * HOUR,
+  });
+  dtStore.close();
+
+  const ran = await h.run("overnight", "--run", "true");
+  assert.equal((ran.voltaire as { investigated: number }).investigated, 1);
+  // Identical conclusion skips the diff call; all usage comes strictly from overnightInvestigate() -> StewardRunner.
+  assert.deepEqual(ran.usage, { requests: 2, inputTokens: 321, outputTokens: 45 });
 });

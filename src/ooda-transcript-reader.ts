@@ -102,6 +102,7 @@ export class OodaTranscriptSource {
         try { db.exec("ROLLBACK"); } catch {}
       }
     } catch (error) {
+      if (error instanceof VisitCallbackError) throw error.cause;
       if (!owned && this.#preview?.db === db) {
         try { db.close(); } catch {}
         this.#preview = undefined;
@@ -170,7 +171,7 @@ export class OodaTranscriptSource {
           const event = decodeOodaEventRow(row);
           if ((maxEvents && ++count > maxEvents) || (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes)) return "oversized";
           emitted = true;
-          if (visit(event) === false) break;
+          if (callVisit(visit, event) === false) break;
         }
         return "ready";
       }, signal)
@@ -235,7 +236,7 @@ export class OodaTranscriptSource {
         if (!row) return "unreadable";
         const event = decodeOodaEventRow(row);
         if (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes) return "oversized";
-        if (visit(event) === false) break;
+        if (callVisit(visit, event) === false) break;
       }
       return "ready";
     }, signal);
@@ -273,22 +274,23 @@ export class OodaTranscriptSource {
         for (let offset = 0; offset < idsSnap.value.ids.length; offset += chunkSize) {
           signal?.throwIfAborted();
           const slice = idsSnap.value.ids.slice(offset, offset + chunkSize);
-          const chunkSnap = this.#withPreviewSnapshot<"ok" | "unreadable" | "oversized">(db => {
+          const chunkSnap = this.#withPreviewSnapshot<"ok" | "missing" | "oversized">(db => {
             const payload = db.prepare(EVENT_ROW_SQL);
             for (const id of slice) {
               signal?.throwIfAborted();
               const row = payload.get(id) as Record<string, unknown> | undefined;
-              if (!row) return "unreadable";
+              if (!row) return "missing";
               const event = decodeOodaEventRow(row);
               if ((maxEvents && events >= maxEvents) || (maxBytes && (bytes += Buffer.byteLength(JSON.stringify(event))) > maxBytes)) {
                 return "oversized";
               }
               events++;
-              visit(event);
+              callVisit(visit, event);
             }
             return "ok";
           }, signal);
           if (!chunkSnap.ok) return "unreadable";
+          if (chunkSnap.value === "missing") return this.isCurrent(branch) ? "unreadable" : "stale";
           if (chunkSnap.value !== "ok") return chunkSnap.value;
           if (offset + chunkSize < idsSnap.value.ids.length) await nextTurn(undefined, { signal });
         }
@@ -341,6 +343,18 @@ export class OodaTranscriptSource {
       this.#preview = undefined;
     }
     this.reader.close();
+  }
+}
+
+class VisitCallbackError {
+  constructor(readonly cause: unknown) {}
+}
+
+function callVisit<R>(visit: (event: CanonicalEvent) => R, event: CanonicalEvent): R {
+  try {
+    return visit(event);
+  } catch (error) {
+    throw new VisitCallbackError(error);
   }
 }
 
@@ -412,6 +426,7 @@ export function oodaTranscriptEvent(event: CanonicalEvent, conversation: OodaBra
         ...human,
         ...(event.kind === "user" && !human ? { senderIdentity: { senderKind: "bot" } } : {}),
         transport: { channel: medium, conversationRef: conversationId, threadId: threadId ?? undefined },
+        ...(typeof event.visibility.taint === "string" && event.visibility.taint.trim().length > 0 ? { turnTainted: true } : {}),
         ...(event.kind === "assistant" && event.payload.final === true ? { runTerminal: true } : {}),
       },
     } };

@@ -408,9 +408,6 @@ export async function runExpectationsPass(options) {
                     if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
                         break;
                 }
-                else {
-                    consecutiveProviderFailures = 0;
-                }
                 continue;
             }
             consecutiveProviderFailures = 0;

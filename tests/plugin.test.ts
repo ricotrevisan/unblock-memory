@@ -26,6 +26,7 @@ import { resolveSource } from "../src/sources.js";
 import { runExpectationsPass } from "../src/steward-expectations.js";
 import { WorkStore } from "../src/work-store.js";
 import { createEventsDatabase, insertEventSession } from "./helpers/session-database.js";
+import { ALL_STEWARDS_OFF, disableAllStewards } from "./helpers/steward-config.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
 test("plugin registration defers tokenizer construction and failed warmup never starts QMD or crashes the gateway", async t => {
@@ -768,25 +769,21 @@ test("steward: memory-steward CLI always registers; deep_thought and the shadow 
   const metadata = register({ steward: { enabled: true, peopleShadow: { enabled: true } } }, "cli-metadata");
   assert.ok(metadata.cli.includes("memory-steward"), "CLI descriptors are available to cli-metadata loads");
   assert.equal(metadata.hooks.length, 0, "cli-metadata never starts background work");
-  const shadowHooks = register({ steward: { enabled: true, peopleShadow: { enabled: true } } }).hooks;
-  const quietHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
-    skills: { enabled: false }, maintenance: { enabled: false } } }).hooks;
-  const maintenanceOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
-    skills: { enabled: false } } }).hooks;
+  const shadowHooks = register({ steward: disableAllStewards({ peopleShadow: { enabled: true } }) }).hooks;
+  const quietHooks = register({ steward: disableAllStewards() }).hooks;
+  // Omit `maintenance` so this verifies both default-on behavior and solo scheduler admission.
+  const { maintenance: _defaultMaintenance, ...otherPassesOff } = ALL_STEWARDS_OFF;
+  const maintenanceOnlyHooks = register({ steward: otherPassesOff }).hooks;
   assert.equal(maintenanceOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
     "the default-on Maintenance pass alone still starts the background Steward loop");
-  const crystalsOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, overnight: { enabled: false }, skills: { enabled: false } } }).hooks;
-  const overnightOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, skills: { enabled: false } } }).hooks;
-  const skillsOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false } } }).hooks;
-  const ledgerOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    expectations: { enabled: false } } }).hooks;
-  const expectationsOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false } } }).hooks;
+  const crystalsOnlyHooks = register({ steward: disableAllStewards({ crystals: { enabled: true } }) }).hooks;
+  const overnightOnlyHooks = register({ steward: disableAllStewards({ overnight: { enabled: true } }) }).hooks;
+  const skillsOnlyHooks = register({ steward: disableAllStewards({ skills: { enabled: true } }) }).hooks;
+  const ledgerOnlyHooks = register({ steward: disableAllStewards({ outcomeLedger: { enabled: true } }) }).hooks;
+  const expectationsOnlyHooks = register({ steward: disableAllStewards({ expectations: { enabled: true } }) }).hooks;
+  const captainsLogOnlyHooks = register({ steward: disableAllStewards({ captainsLog: { enabled: true } }) }).hooks;
+  assert.equal(captainsLogOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
+    "the default-on Captain's Log pass alone still starts the background Steward loop");
   assert.equal(ledgerOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
     "the default-on Outcome Ledger alone still starts the background Steward loop");
   assert.equal(expectationsOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,

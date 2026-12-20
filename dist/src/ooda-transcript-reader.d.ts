@@ -107,6 +107,7 @@ export declare function oodaTranscriptEvent(event: CanonicalEvent, conversation:
     message: {
         __openclaw: {
             runTerminal?: boolean | undefined;
+            turnTainted?: boolean | undefined;
             transport: {
                 channel: string;
                 conversationRef: string;

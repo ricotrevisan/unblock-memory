@@ -776,13 +776,16 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
         }), signal);
         usage = mergeCompletionUsage(usage, completion.usage);
         if (!completion.ok) {
+          if (completion.code === "aborted") {
+            if (!completed.length) return release("aborted");
+            distillationError ??= completion.code;
+            break;
+          }
           distillationError ??= completion.code;
           strikeableFailure ||= isStrikeableScheduledFailure(completion.code);
           if (isProviderWideFailure(completion.code, completion.error)) {
             consecutiveProviderFailures++;
             if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) break;
-          } else {
-            consecutiveProviderFailures = 0;
           }
           continue;
         }

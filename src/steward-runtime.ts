@@ -217,7 +217,7 @@ function crystalsAnalysis(manager: StewardMemoryManager, analysisExecutable: boo
 const crystalWorthiness = { worthy: noul({ question: CRYSTAL_WORTHINESS_QUESTION }) };
 /** One Crystals pass, shared by the background tick and `memory-steward crystals --run`. */
 function crystalsPassOptions(
-  stewardConfig: Pick<StewardConfig, "crystals" | "maxPassMinutes" | "provider">,
+  stewardConfig: Pick<StewardConfig, "crystals" | "maxPassMinutes" | "provider" | "model">,
   base: Pick<CrystalsPassOptions, "agentId" | "workStore" | "owner" | "signal" | "ignoreDueAt">,
   runner: Pick<StewardRunner, "complete"> | undefined,
   manager: StewardMemoryManager,
@@ -234,6 +234,7 @@ function crystalsPassOptions(
     ...tuning,
     maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
     maxPassMinutes: stewardConfig.maxPassMinutes,
+    ...(stewardConfig.model ? { modelId: stewardConfig.model } : {}),
     analysis: crystalsAnalysis(manager, analysisExecutable),
     corpusForCollection: collection => manager.corpusForCollection(collection),
     // Without a runner nothing can be synthesized, so never pay for a recluster; decay and promotion still run.
@@ -634,6 +635,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
           auditMaxPagesPerRun: maintenance.auditMaxPagesPerRun,
           maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
           maxPassMinutes: options.config.maxPassMinutes,
+          ...(options.config.model ? { modelId: options.config.model } : {}),
         }));
       }
     }
@@ -1320,6 +1322,7 @@ export function registerStewardCli(
               auditMaxPagesPerRun: options.config.maintenance.auditMaxPagesPerRun,
               maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
               maxPassMinutes: options.config.maxPassMinutes,
+              ...(options.config.model ? { modelId: options.config.model } : {}),
             });
             console.log(JSON.stringify(result, null, 2));
             if (result.status === "failed") process.exitCode = 1;

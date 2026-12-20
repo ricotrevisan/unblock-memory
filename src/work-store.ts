@@ -288,7 +288,8 @@ export class WorkStore {
   }
 
   /**
-   * Release a failed attempt. `addStrike: false` (default) is graceful/transient: requeue with 0 strikes.
+   * Release a failed attempt. `addStrike: false` (default) is graceful/transient: requeue without adding a strike
+   * (preserving any prior strikes so alternating transient/deterministic errors still accumulate toward quarantine).
    * `addStrike: true` marks a deterministic bad item; `mode='item'` rows quarantine at `maxStrikes`.
    */
   fail(claim: WorkClaim, options: { error: string; retryAt?: number; preserveDueAt?: boolean; addStrike?: boolean; maxStrikes?: number;
@@ -298,7 +299,7 @@ export class WorkStore {
     const retryAt = safeTimestamp(options.retryAt ?? now, "retryAt");
     return immediateTransaction(this.db, () => {
       const changed = this.db.prepare(`UPDATE work_items SET
-          strikes=CASE WHEN ? THEN strikes+1 ELSE 0 END,
+          strikes=CASE WHEN ? THEN strikes+1 ELSE strikes END,
           status=CASE WHEN ? AND mode='item' AND strikes+1 >= ? THEN 'quarantined'
             WHEN artifact_json IS NOT NULL THEN 'staged' ELSE 'pending' END,
           due_at=CASE WHEN ? THEN due_at ELSE ? END, owner=NULL, lease_until=0, last_error=?, usage_json=COALESCE(?, usage_json), updated_at=?

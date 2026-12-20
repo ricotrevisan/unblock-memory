@@ -27,6 +27,7 @@ import { STEWARD_ERROR_CODES, type StewardCompleteRequest, type StewardCompleteR
 import { activeBackgroundStewards, tryAcquireBackgroundSlot } from "../src/steward-runtime.js";
 import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
+import { disableAllStewards } from "./helpers/steward-config.js";
 
 type CompleteRunner = Pick<StewardRunner, "complete">;
 
@@ -627,13 +628,16 @@ test("gateway_stop interrupts the owner synchronously before aborting: 0 strikes
 
 test("disabled runtime registers only the CLI", () => {
   const events: string[] = [];
+  const cliNames: string[] = [];
   const api = { registrationMode: "full", config: {}, logger: { warn() {} },
-    on: (event: string) => events.push(event), registerCli: () => {} } as unknown as OpenClawPluginApi;
-  const runtime = registerStewardRuntime(api, { config: resolveStewardConfig({ enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
-    skills: { enabled: false }, maintenance: { enabled: false } }),
+    on: (event: string) => events.push(event),
+    registerCli: (_reg: unknown, opts?: { descriptors?: { name: string }[] }) => {
+      cliNames.push(...(opts?.descriptors ?? []).map(d => d.name));
+    } } as unknown as OpenClawPluginApi;
+  const runtime = registerStewardRuntime(api, { config: resolveStewardConfig(disableAllStewards()),
     createRunner: () => undefined, openWorkStore: () => { throw new Error("unused"); } });
   assert.equal(runtime.enabled, false);
+  assert.deepEqual(cliNames, ["memory-steward"]);
   assert.deepEqual(events, []);
 });
 
@@ -1010,7 +1014,9 @@ test("publish mode re-checks the stored manifest revision inside the fenced comm
   t.after(f.cleanup);
   const baseline = dossierChanges(f.dbPath, f.mira.id).length;
   let refreshed = false;
+  let modelCalls = 0;
   const { runner } = scriptedRunner((_prompt, handles) => {
+    modelCalls += 1;
     if (!refreshed) {
       // The manifest is refreshed (reopened at a new revision) while the model is adjudicating.
       refreshed = true;
@@ -1029,16 +1035,20 @@ test("publish mode re-checks the stored manifest revision inside the fenced comm
   const result = await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner,
     owner: "o", manifestIds: [f.manifest.id] });
   assert.ok(refreshed);
+  assert.equal(modelCalls, 1, "remaining assertions on the moved manifest skip model calls instead of paying for doomed work");
   assert.equal(result.published.applied, 0, "no dossier edit against a refreshed manifest");
-  assert.ok(result.published.skipped > 0);
+  assert.equal(result.published.skipped, 0, "stale assertions are left staged/pending for re-adjudication, never permanently closed");
   assert.equal(dossierChanges(f.dbPath, f.mira.id).length, baseline);
-  const skipped = store.list(PEOPLE_SHADOW_KIND).map(i => JSON.parse(i.artifactJson ?? "{}") as PeopleShadowArtifact)
-    .filter(a => a.publication?.status === "skipped");
-  assert.ok(skipped.length > 0);
-  for (const artifact of skipped) {
-    assert.match(artifact.publication!.reason, /Manifest was refreshed/u);
-    assert.equal(artifact.publication!.disposition, "unresolved");
-  }
+  const staleItems = result.items.filter(item => item.outcome === "staged" && item.detail === "stale_manifest");
+  assert.ok(staleItems.length > 0);
+  assert.ok(store.list(PEOPLE_SHADOW_KIND).every(row => row.status !== "completed"),
+    "no assertion on a moved manifest is permanently marked completed");
+
+  // Next pass against the refreshed manifest re-adjudicates and publishes cleanly.
+  const pass2 = await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner,
+    owner: "o", manifestIds: [f.manifest.id] });
+  assert.ok(pass2.published.applied > 0, "re-adjudication against the refreshed manifest succeeds and publishes");
+  assert.ok(dossierChanges(f.dbPath, f.mira.id).length > baseline);
 });
 
 /* ───────────── Interaction learning (net-new claims) ───────────── */
@@ -1508,6 +1518,8 @@ test("people_shadow caches shared person evidence prefix, skips unchanged unreso
   const keys = new Set(seenRequests.map(r => r.promptCacheKey));
   assert.equal(prefixes.size, 1, "shared evidence packet lives in cachedPrefix");
   assert.equal(keys.size, 1, "all assertions for one person share one promptCacheKey");
+  assert.ok(typeof seenRequests[0]!.promptCacheKey === "string" && seenRequests[0]!.promptCacheKey.length > 0,
+    "promptCacheKey must be a non-empty string, not five undefineds");
   assert.ok(seenRequests[0]!.cachedPrefix?.includes("Evidence excerpts:"));
   assert.ok(!seenRequests[0]!.userPrompt.includes("Evidence excerpts:"), "changing assertion alone goes in userPrompt");
 

@@ -112,7 +112,8 @@ export declare class WorkStore {
         now?: number;
     }, domainFn: (db: DatabaseSync) => T): T;
     /**
-     * Release a failed attempt. `addStrike: false` (default) is graceful/transient: requeue with 0 strikes.
+     * Release a failed attempt. `addStrike: false` (default) is graceful/transient: requeue without adding a strike
+     * (preserving any prior strikes so alternating transient/deterministic errors still accumulate toward quarantine).
      * `addStrike: true` marks a deterministic bad item; `mode='item'` rows quarantine at `maxStrikes`.
      */
     fail(claim: WorkClaim, options: {
