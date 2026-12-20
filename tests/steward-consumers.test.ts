@@ -563,3 +563,23 @@ test("maintenance stops immediately on missing credentials without strikes or ta
   assert.equal(work().strikes, 0);
   assert.deepEqual(curation.listTasks().map(task => task.failedAttempts), [0, 0]);
 });
+
+test("maintenance breaker strikes regardless of gateway_timeout vs transient_provider ordering", async t => {
+  for (const sequence of [["gateway_timeout", "transient_provider"], ["transient_provider", "gateway_timeout"]] as const) {
+    const { add, options, work } = maintenanceFixture(t);
+    add("a.md"); add("b.md"); add("c.md");
+    const interval = 360 * 60_000;
+    let now = 1000;
+    const pass = { ...options, maxConsecutiveFailures: 2, now: () => now };
+    const r1 = await runStewardMaintenancePass({ ...pass, runner: failingRunner(...sequence) });
+    assert.equal(r1.status, "failed", sequence.join("->"));
+    assert.equal(work().strikes, 1, `pass 1 strikes for ${sequence.join("->")}`);
+    assert.equal(r1.nextDueAt, now + interval);
+
+    now += interval;
+    const r2 = await runStewardMaintenancePass({ ...pass, runner: failingRunner(...sequence) });
+    assert.equal(r2.status, "failed", sequence.join("->"));
+    assert.equal(work().strikes, 2, `pass 2 strikes for ${sequence.join("->")}`);
+    assert.equal(r2.nextDueAt, now + interval * 2);
+  }
+});

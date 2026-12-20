@@ -408,8 +408,16 @@ export function oodaMessage(event) {
     const { payload, kind, role, senderId, senderName, occurredAt, visibility } = event;
     const pi = record(payload.message);
     let content = pi?.content ?? payload.text ?? "";
+    let base = pi;
     if (typeof payload.displayText === "string") {
         content = [{ type: "text", text: payload.displayText }];
+        if (pi && Object.hasOwn(pi, "openclawDisplayContent")) {
+            const { openclawDisplayContent: _ignored, ...rest } = pi;
+            base = rest;
+        }
+    }
+    else if (kind === "assistant" && !Object.hasOwn(pi ?? {}, "openclawDisplayContent") && typeof visibility.display === "string") {
+        content = [{ type: "text", text: visibility.display }];
     }
     if (typeof content !== "string" && !Array.isArray(content))
         content = "";
@@ -421,7 +429,7 @@ export function oodaMessage(event) {
     }
     const chatRole = kind === "tool_result" ? "toolResult" : kind === "tool_call" ? "assistant" : role;
     return {
-        ...pi, content, role: chatRole, timestamp: occurredAt, senderId, senderName,
+        ...base, content, role: chatRole, timestamp: occurredAt, senderId, senderName,
         ...(kind === "tool_result" ? { toolName: payload.toolName ?? visibility.sourceTool ?? pi?.toolName,
             toolCallId: payload.toolCallId ?? pi?.toolCallId } : {}),
         ...(visibility.provenanceKind ? { provenance: { kind: visibility.provenanceKind, sourceTool: visibility.sourceTool } } : {}),

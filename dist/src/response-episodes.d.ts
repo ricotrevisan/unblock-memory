@@ -2,7 +2,7 @@ import { type ResponseAuditConfig } from "./response-config.js";
 import { type WorkerTracker } from "./worker-threads.js";
 import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
-export declare const RESPONSE_EXTRACTOR_VERSION = 8;
+export declare const RESPONSE_EXTRACTOR_VERSION = 9;
 type Row = {
     seq: number;
     eventJson: string;

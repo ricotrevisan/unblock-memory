@@ -1787,7 +1787,7 @@ test("corrupted persisted ok stage rows are invalidated and recomputed across al
 });
 
 test("upgrading RESPONSE_EXTRACTOR_for reset boundaries re-extracts unchanged v7 checkpoints cleanly without mixing v7 and current verdicts", async t => {
-  assert.equal(RESPONSE_EXTRACTOR_VERSION, 8);
+  assert.equal(RESPONSE_EXTRACTOR_VERSION, 9);
   const root = await tempDir(t, "response-upgrade-current-");
   const databasePath = join(root, "agent.sqlite");
   const db = createAgentDatabase(databasePath); t.after(() => db.close());

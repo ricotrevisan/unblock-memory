@@ -866,17 +866,67 @@ test("Voltaire propagates investigation usage, skips repeated failed attempts at
   assert.equal(incompleteProbe.calls.length, 1, "same generation + confidence skips re-investigating failed candidate");
   assert.equal(r2.voltaire.skippedUnchanged, 1);
 
-  // minReinvestigateMinutes skips a recently saved observation even when generations advance,
-  // and Phase C pre-answer must NOT bypass that skip and overwrite the observation without a Voltaire diff.
+  // 1) When Voltaire is enabled and hits its quota, Phase C must NOT supersede a Voltaire-owned
+  // observation even after minReinvestigateMinutes has expired (independently pins the Voltaire ownership guard).
   const f2 = fixture(t);
-  f2.observe(QUESTION, "Bek loves Adidas.", 3, START - 60 * MINUTE);
-  f2.recallQuery(QUESTION, START - 2 * DAY);
-  f2.recallQuery(QUESTION, START - DAY);
-  const freshProbe = investigator(() => ({ answer: "Bek wears Nike.", usage: { requests: 2, inputTokens: 800 } }));
-  const r3 = await runOvernightThinkingPass(f2.options({ runner, investigate: freshProbe.investigate, postmortemsEnabled: false,
-    preAnswerEnabled: true, getCollectionGenerations: () => ({ notes: 4 }), minReinvestigateMinutes: 1440 }));
-  assert.equal(freshProbe.calls.length, 0, "observation created < 24h ago is skipped by both Voltaire and pre-answer");
-  assert.equal(r3.voltaire.skippedUnchanged, 1);
+  const BLOCKER = "What is our Q4 revenue target?";
+  const CONTROL = "What is our shipping SLA?";
+  // Give BLOCKER a higher hit_count so it consumes the single Voltaire slot before QUESTION.
+  f2.observe(BLOCKER, "Target is $10M.", 3, START - 10 * DAY);
+  f2.workStore.db.prepare("UPDATE derived_observations SET hit_count = 10 WHERE question = ?").run(BLOCKER);
+  const protectedPrior = f2.observe(QUESTION, "Bek loves Adidas.", 3, START - 2 * DAY);
+  // Seed genuine weekly rhythms (7d & 14d ago, same weekday/hour) so Pre-Answer would otherwise select both.
+  f2.recallQuery(QUESTION, START - 7 * DAY + 60 * MINUTE);
+  f2.recallQuery(QUESTION, START - 14 * DAY + 60 * MINUTE);
+  f2.recallQuery(CONTROL, START - 7 * DAY + 120 * MINUTE);
+  f2.recallQuery(CONTROL, START - 14 * DAY + 120 * MINUTE);
+  const cappedProbe = investigator(req => ({
+    answer: req.question === BLOCKER ? "Target is $10M." : req.question === CONTROL ? "SLA is 24h." : "Bek wears Nike.",
+    usage: { requests: 1, inputTokens: 400 },
+  }));
+  const r3 = await runOvernightThinkingPass(f2.options({
+    runner, investigate: cappedProbe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: true, maxVoltairePerRun: 1, maxPreAnswersPerRun: 1,
+    getCollectionGenerations: () => ({ notes: 4 }), minReinvestigateMinutes: 1440,
+  }));
+  assert.deepEqual(cappedProbe.calls.map(c => c.question), [BLOCKER, CONTROL],
+    "Pre-Answer must skip Voltaire-owned observation behind quota even after cooldown expires");
+  assert.equal(r3.voltaire.investigated, 1);
+  assert.equal(r3.preAnswers.answered, 1);
+  const priorRow = f2.workStore.db.prepare("SELECT status, answer FROM derived_observations WHERE id = ?")
+    .get(protectedPrior.id) as { status?: string; answer?: string } | undefined;
+  assert.equal(priorRow?.status, "fresh");
+  assert.equal(priorRow?.answer, "Bek loves Adidas.");
+
+  // 2) Standalone Phase C (Voltaire disabled) must independently honor minReinvestigateMinutes cooldown.
+  const fCooldown = fixture(t);
+  fCooldown.observe(QUESTION, "Bek loves Adidas.", 3, START - 60 * MINUTE);
+  fCooldown.recallQuery(QUESTION, START - 7 * DAY + 60 * MINUTE);
+  fCooldown.recallQuery(QUESTION, START - 14 * DAY + 60 * MINUTE);
+  const cooldownProbe = investigator(() => ({ answer: "Should not run.", usage: { requests: 1, inputTokens: 200 } }));
+  const rCooldown = await runOvernightThinkingPass(fCooldown.options({
+    runner, investigate: cooldownProbe.investigate, voltaireEnabled: false, postmortemsEnabled: false,
+    preAnswerEnabled: true, getCollectionGenerations: () => ({ notes: 4 }), minReinvestigateMinutes: 1440,
+  }));
+  assert.equal(cooldownProbe.calls.length, 0, "standalone Pre-Answer must honor minReinvestigateMinutes");
+  assert.equal(rCooldown.preAnswers.answered, 0);
+
+  // Standalone Phase C (Voltaire disabled) must also converge on substantive incomplete failures.
+  const fStandalone = fixture(t);
+  fStandalone.recallQuery(CONTROL, START - 7 * DAY + 60 * MINUTE);
+  fStandalone.recallQuery(CONTROL, START - 14 * DAY + 60 * MINUTE);
+  const standaloneIncomplete = investigator(() => ({ status: "incomplete", answer: "", citations: [] }));
+  await runOvernightThinkingPass(fStandalone.options({
+    runner, investigate: standaloneIncomplete.investigate, voltaireEnabled: false, postmortemsEnabled: false,
+    preAnswerEnabled: true, getCollectionGenerations: () => ({ notes: 4 }),
+  }));
+  assert.equal(standaloneIncomplete.calls.length, 1);
+  fStandalone.advance(7 * DAY);
+  await runOvernightThinkingPass(fStandalone.options({
+    runner, investigate: standaloneIncomplete.investigate, voltaireEnabled: false, postmortemsEnabled: false,
+    preAnswerEnabled: true, getCollectionGenerations: () => ({ notes: 4 }),
+  }));
+  assert.equal(standaloneIncomplete.calls.length, 1, "standalone Pre-Answer caches incomplete attempt at unchanged generations");
 
   // Transient failures (e.g. timed_out) must NOT suppress retries on the next scheduled pass.
   const f3 = fixture(t);

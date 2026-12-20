@@ -15,7 +15,7 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
 // Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
 
-export const RESPONSE_EXTRACTOR_VERSION = 8;
+export const RESPONSE_EXTRACTOR_VERSION = 9;
 const DISCOVERY_PAGE_SIZE = 101;
 type Row = { seq: number; eventJson: string; createdAt: number };
 export type ResponseSession = { sessionId: string; accountId: string; chatType: string; conversationId: string; provider?: string };

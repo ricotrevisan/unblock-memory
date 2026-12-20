@@ -35,7 +35,8 @@ export function claimStewardRun(workStore, key, options) {
  */
 export function releaseScheduledAttempt(workStore, claim, options) {
     const { status, reason, retryMs, priorStrikes, usage, now } = options;
-    const addStrike = status === "failed" && priorStrikes !== undefined && isStrikeableScheduledFailure(reason);
+    const addStrike = status === "failed" && priorStrikes !== undefined &&
+        (options.strikeableFailure ?? isStrikeableScheduledFailure(reason));
     const retryAt = status === "aborted" || retryMs === undefined ? options.targetDueAt
         : addStrike ? scheduledRetryDueAt(now(), retryMs, priorStrikes) : now() + retryMs;
     try {
@@ -48,14 +49,19 @@ export function releaseScheduledAttempt(workStore, claim, options) {
         throw error;
     }
 }
-const STRIKEABLE_SCHEDULED_CODES = new Set([
-    "timeout",
-    "gateway_timeout",
-    "context_overflow",
-    "invalid_output",
-    "budget_exhausted",
-    "provider_error",
-]);
+const STRIKEABLE_ERROR_CODES = {
+    aborted: false,
+    lifecycle_reload: false,
+    missing_credentials: false,
+    auth_denied: false,
+    transient_provider: false,
+    timeout: true,
+    gateway_timeout: true,
+    context_overflow: true,
+    invalid_output: true,
+    budget_exhausted: true,
+    provider_error: true,
+};
 /**
  * Whether a scheduled `mode='run'` failure should increment consecutive strikes for exponential backoff.
  * Provider timeouts (including Cloudflare 524 / 504 / 408), context overflows, malformed output, budget exhaustion
@@ -65,8 +71,9 @@ const STRIKEABLE_SCHEDULED_CODES = new Set([
 export function isStrikeableScheduledFailure(reason) {
     if (!reason)
         return false;
-    if (STRIKEABLE_SCHEDULED_CODES.has(reason))
-        return true;
+    if (Object.hasOwn(STRIKEABLE_ERROR_CODES, reason)) {
+        return STRIKEABLE_ERROR_CODES[reason];
+    }
     if (reason.startsWith("provider_error(")) {
         return !/,\s*(?:transient_provider|missing_credentials|auth_denied|aborted|lifecycle_reload)\b/u.test(reason);
     }

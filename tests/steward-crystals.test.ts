@@ -557,16 +557,22 @@ test("pages past the first 50 clusters and 0 members per cluster means every mem
 test("readWorkspaceEvidence advances past pages where session policy drops members", async t => {
   const f = fixture(t);
   const mixed = { id: "mixed", members: Array.from({ length: 6 }, (_, index) => member(`m-${index}`)) };
+  const blockedHashes = new Set([mixed.members[0]!.hash, mixed.members[1]!.hash]);
   f.load([mixed]);
+  let dropped = 0;
   const fetchCluster: CrystalsAnalysis["fetchCluster"] = async request => {
     const detail = await f.analysis.fetchCluster(request);
     if (!detail.members || !detail.page) return detail;
-    const kept = detail.members.filter(item => !item.hash.includes("m-0") && !item.hash.includes("m-4"));
+    const kept = detail.members.filter(item => !blockedHashes.has(item.hash));
+    dropped += detail.members.length - kept.length;
     return { ...detail, members: kept, page: { ...detail.page, returned: kept.length } };
   };
   const result = await f.run({ analysis: { ...f.analysis, fetchCluster }, readPageSize: 2, minClusterSize: 3 });
   assert.equal(result.status, "ok");
-  assert.equal(result.created, 1, "policy-filtered members must not abort pagination");
+  assert.ok(dropped >= 2, "positive control: the first full page was genuinely policy-filtered out");
+  assert.equal(result.created, 1, "policy-filtered empty pages must not abort pagination");
+  const blockedTexts = new Set([mixed.members[0]!.text, mixed.members[1]!.text]);
+  assert.ok(f.prompts[0]?.members.every(m => !blockedTexts.has(m.text)), "blocked members never reach synthesis");
 });
 
 test("a finite member cap above one 50-row page gathers its representative sample across pages", async t => {
@@ -891,17 +897,31 @@ test("converging clusters do not ping-pong across passes, invalid/empty synthesi
   f.setResponse(() => synthesis(["m1", "m2"], "Unified topic crystal", "Unified topic summary"));
   const p1 = await f.run();
   assert.equal(p1.synthesized, 2);
+  const pass1Prompts = f.prompts.length;
+  assert.equal(pass1Prompts, 2);
   f.advance();
   const p2 = await f.run();
   assert.equal(p2.synthesized, 0, "absorbed cluster digest is cached in skips so pass 2 fires 0 model calls");
+  assert.equal(f.prompts.length, pass1Prompts, "pass 2 must make zero synthesis transport calls");
 
-  // Empty synthesis is cached so unchanged evidence does not re-burn on pass 2.
+  // Empty synthesis AND invalid_update_target are both cached so unchanged evidence makes 0 calls on pass 2.
   const f2 = fixture(t);
   f2.load([{ id: "empty-c", members: [member("e1"), member("e2"), member("e3")] }]);
   f2.setResponse(() => ({ action: "create", title: "", summary: "", citedHandles: [] }));
   assert.equal((await f2.run()).synthesized, 1);
+  assert.equal(f2.prompts.length, 1);
   f2.advance();
   assert.equal((await f2.run()).synthesized, 0, "empty synthesis is cached in memory_crystal_skips");
+  assert.equal(f2.prompts.length, 1, "empty synthesis pass 2 makes zero transport calls");
+
+  const fInvalid = fixture(t);
+  fInvalid.load([{ id: "bad-upd", members: [member("u1"), member("u2"), member("u3")] }]);
+  fInvalid.setResponse(() => ({ action: "update", targetCrystalId: "nonexistent-id", title: "Bad", summary: "Bad", citedHandles: ["m1"] }));
+  assert.equal((await fInvalid.run()).synthesized, 1);
+  assert.equal(fInvalid.prompts.length, 1);
+  fInvalid.advance();
+  assert.equal((await fInvalid.run()).synthesized, 0, "invalid_update_target is cached in memory_crystal_skips");
+  assert.equal(fInvalid.prompts.length, 1, "invalid_update_target pass 2 makes zero transport calls");
 
   // Consecutive transient_provider failures trip maxConsecutiveFailures instead of looping through every cluster.
   const f3 = fixture(t);

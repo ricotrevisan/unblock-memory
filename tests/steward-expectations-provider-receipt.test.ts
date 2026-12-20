@@ -80,3 +80,40 @@ test("HTTP 524 fails fast, preserves completed audiences, and backs off exponent
   }
   assert.deepEqual(delays, [30 * 60_000, 60 * 60_000, 120 * 60_000], "retry delay doubles across consecutive partial and zero-progress 524 strikes");
 });
+
+test("Expectations backoff is order-independent when transient_provider and strikeable failures occur in the same pass", async t => {
+  for (const order of [["transient", "overflow"], ["overflow", "transient"]] as const) {
+    const firstIsTransient = order[0] === "transient";
+    const f = fixture(t, {
+      extract: prompt => {
+        const text = prompt.sessions.flatMap(s => s.messages.map(m => m.text)).join(" ");
+        if (text.includes("healthy")) return { expectations: [] };
+        // Bind each failure mode strictly to its audience so inner HTTP 503 retries never flip an audience to 400.
+        const isTransientAudience = firstIsTransient ? text.includes("First failing") : text.includes("Second failing");
+        return isTransientAudience
+          ? new Response(JSON.stringify({ error: { code: "server_is_overloaded", message: "busy" } }), { status: 503 })
+          : new Response(JSON.stringify({ error: { code: "context_length_exceeded", message: "too long" } }), { status: 400 });
+      },
+    });
+    f.seed("ch-a", "First failing channel");
+    f.seed("ch-b", "Second failing channel");
+    f.seed("ch-c", "healthy channel update");
+
+    const pass1 = await f.run({ maxConsecutiveFailures: 5 });
+    assert.equal(pass1.status, "failed", order.join("->"));
+    // Positive control: prove the diagnostic error actually reflects the first failing audience's code.
+    if (firstIsTransient) {
+      assert.match(pass1.reason ?? "", /transient_provider/u, "first audience genuinely delivered transient_provider");
+    } else {
+      assert.match(pass1.reason ?? "", /context_overflow/u, "first audience genuinely delivered context_overflow");
+    }
+    assert.equal(f.item()?.strikes, 1, `pass 1 strikes for ${order.join("->")}`);
+    assert.equal((pass1.nextDueAt ?? 0) - START, 15 * 60_000);
+
+    f.advance(INTERVAL);
+    const pass2 = await f.run({ ignoreDueAt: true, maxConsecutiveFailures: 5 });
+    assert.equal(pass2.status, "failed", order.join("->"));
+    assert.equal(f.item()?.strikes, 2, `pass 2 strikes for ${order.join("->")}`);
+    assert.equal((pass2.nextDueAt ?? 0) - (START + INTERVAL), 30 * 60_000);
+  }
+});

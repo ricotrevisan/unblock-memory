@@ -33,7 +33,8 @@ export type StewardCompleteRequest<T> = Prompt & {
     timeoutMs?: number;
     maxRetries?: number;
 };
-export type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" | "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
+export declare const STEWARD_ERROR_CODES: readonly ["aborted", "timeout", "gateway_timeout", "lifecycle_reload", "missing_credentials", "auth_denied", "context_overflow", "transient_provider", "invalid_output", "budget_exhausted", "provider_error"];
+export type StewardErrorCode = (typeof STEWARD_ERROR_CODES)[number];
 type Backend = "host_llm" | "responses_api";
 type Failure = {
     ok: false;

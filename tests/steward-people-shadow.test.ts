@@ -23,7 +23,7 @@ import {
   type PeopleShadowProposal,
 } from "../src/steward-people-shadow.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
-import type { StewardCompleteRequest, StewardCompleteResult, StewardRunner } from "../src/steward-runner.js";
+import { STEWARD_ERROR_CODES, type StewardCompleteRequest, type StewardCompleteResult, type StewardErrorCode, type StewardRunner } from "../src/steward-runner.js";
 import { activeBackgroundStewards, tryAcquireBackgroundSlot } from "../src/steward-runtime.js";
 import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
@@ -398,7 +398,7 @@ test("runner failures: invalid output strikes toward quarantine, missing credent
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
   let calls = 0;
-  const failWith = (code: "invalid_output" | "missing_credentials" | "auth_denied" | "transient_provider" | "gateway_timeout" | "lifecycle_reload" | "timeout"): CompleteRunner => ({
+  const failWith = (code: StewardErrorCode): CompleteRunner => ({
     complete: async () => { calls += 1; return { ok: false, code, error: code, retryable: false, usage: { requests: code === "invalid_output" ? 1 : 0 } }; },
   });
   const invalid = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner: failWith("invalid_output"),
@@ -447,6 +447,19 @@ test("runner failures: invalid output strikes toward quarantine, missing credent
   assert.equal(calls, 2, "ambiguous provider_error trips maxConsecutiveFailures instead of quarantining the whole queue");
   assert.equal(stopBreaker.failed, 2);
   assert.equal(store.list(PEOPLE_SHADOW_KIND).filter(item => item.status === "quarantined").length, 2);
+
+  // Exhaustive guard: every StewardErrorCode must either strike its item toward quarantine OR stop the pass early.
+  for (const code of STEWARD_ERROR_CODES) {
+    if (code === "aborted") continue;
+    for (const item of store.list(PEOPLE_SHADOW_KIND)) assert.equal(store.requeue(item.kind, item.scope), true);
+    calls = 0;
+    await runPeopleShadowPass({
+      dbPath: f.dbPath, agentId: "main", workStore: store, runner: failWith(code),
+      owner: "o", maxStrikes: 1, maxConsecutiveFailures: 2,
+    });
+    const struck = store.list(PEOPLE_SHADOW_KIND).some(item => item.strikes > 0);
+    assert.ok(struck || calls < 5, `StewardErrorCode "${code}" must either strike its item or stop the pass early`);
+  }
 });
 
 for (const [fault, expectedCalls] of [["timeout", 2], ["invalid_output", 4], ["schema_invalid", 4]] as const) {

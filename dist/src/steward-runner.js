@@ -7,6 +7,19 @@ import { isRecord, record } from "./guards.js";
 import { o200kTokenCount } from "./o200k.js";
 import { redactSecrets, redactStructured } from "./expectations-store.js";
 const json = (schema) => schema;
+export const STEWARD_ERROR_CODES = [
+    "aborted",
+    "timeout",
+    "gateway_timeout",
+    "lifecycle_reload",
+    "missing_credentials",
+    "auth_denied",
+    "context_overflow",
+    "transient_provider",
+    "invalid_output",
+    "budget_exhausted",
+    "provider_error",
+];
 class Fault extends Error {
     code;
     retryAfterMs;

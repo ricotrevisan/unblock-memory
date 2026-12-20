@@ -15,7 +15,7 @@ import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, record
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
-import { isProviderWideFailure, type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import { isProviderWideFailure, type StewardErrorCode, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkItem, type WorkStore } from "./work-store.js";
 
 // Steward People Learning: adjudicates immutable People Learning manifest assertions.
@@ -1289,12 +1289,26 @@ function commit<P>(store: WorkStore, claim: WorkClaim, publish?: (db: DatabaseSy
 }
 
 /**
- * Codes that say nothing about this item: stop the pass instead of burning `maxItems` on every assertion.
- * `transient_provider` (429/5xx) arrives only after the runner's own bounded retries were exhausted.
+ * Exhaustive classification of every `StewardErrorCode` so a newly added runner error can never silently fall through
+ * to `strike=false, stop=false`.
+ * - `"systemic"`: says nothing about this item; stop the pass with 0 strikes (`transient_provider` arrives after bounded retries).
+ * - `"item"`: deterministic item fault; strike toward quarantine without touching the provider-health breaker.
+ * - `"timeout"`: strike item and count at most once per `(manifestId, personId)` per failure streak.
+ * - `"ambiguous_provider"`: provider-wide details stop with 0 strikes; otherwise strike and feed the breaker.
  */
-const SYSTEMIC_FAILURES = new Set(["missing_credentials", "auth_denied", "lifecycle_reload", "transient_provider", "gateway_timeout"]);
-/** Codes that are this item's fault (bad output, oversized packet, a packet too slow to adjudicate): strike toward quarantine. */
-const ITEM_FAILURES = new Set(["invalid_output", "context_overflow", "timeout", "budget_exhausted"]);
+const FAILURE_POLICY = {
+  aborted: "systemic",
+  missing_credentials: "systemic",
+  auth_denied: "systemic",
+  lifecycle_reload: "systemic",
+  transient_provider: "systemic",
+  gateway_timeout: "systemic",
+  invalid_output: "item",
+  context_overflow: "item",
+  budget_exhausted: "item",
+  timeout: "timeout",
+  provider_error: "ambiguous_provider",
+} as const satisfies Record<StewardErrorCode, "systemic" | "item" | "timeout" | "ambiguous_provider">;
 
 async function ensureManifests(context: PeopleInventoryContext, signal?: AbortSignal): Promise<PeopleManifestEnsureResult[]> {
   try {
@@ -1381,24 +1395,25 @@ async function callModel<T>(ctx: PassContext, task: AssertionTask | InteractionT
     return { ok: false, stop: false };
   }
   if (!completion?.ok) {
-    const code = completion?.code ?? "provider_error";
+    const code: StewardErrorCode = completion?.code ?? "provider_error";
     const detail = completion ? `${completion.code}: ${completion.error}` : safeError(thrown);
-    const providerWide = SYSTEMIC_FAILURES.has(code) || isProviderWideFailure(code, completion?.error);
+    const policy = FAILURE_POLICY[code];
+    const providerWide = policy === "systemic" || isProviderWideFailure(code, completion?.error);
     // Provider-wide outages are not the item's fault: no strike, and stop immediately.
     // Deterministic item faults strike toward quarantine; ambiguous `provider_error` also strikes, with a
     // consecutive-failure breaker so a misclassified outage cannot quarantine the entire queue.
-    const strike = !providerWide && (ITEM_FAILURES.has(code) || code === "provider_error");
+    const strike = !providerWide;
     tryFail(options.workStore, claim, detail, strike, maxStrikes, usageJson);
     result.failed += 1;
     result.items.push({ scope, outcome: "failed", detail });
     if (providerWide) return { ok: false, stop: true };
-    if (code === "timeout") {
+    if (policy === "timeout") {
       // Several assertions can share one slow evidence packet. Count it once per streak.
       const personId = "assertion" in task ? task.assertion.personId : task.personId;
       const key = `${task.manifest.id}\0${personId}`;
       if (ctx.timedOutPeople.has(key)) return { ok: false, stop: false };
       ctx.timedOutPeople.add(key);
-    } else if (code !== "provider_error") {
+    } else if (policy !== "ambiguous_provider") {
       return { ok: false, stop: false };
     }
     ctx.consecutiveFailures += 1;

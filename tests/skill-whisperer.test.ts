@@ -930,3 +930,48 @@ test("skips pure synthetic control prompts and deduplicates the trailing current
     assert.equal(seenStates.length, 2, "opted-in subagent envelope still routes skills");
   } finally { h.stop(); }
 });
+
+test("real registerSkillWhisperer dropped by aggregate whispererMaxInjectedChars persists zero pins and delivers when unrestricted", async t => {
+  const directory = await mkdtempDisposable(join(tmpdir(), "unblock-skill-cap-drop-"));
+  const dbPath = join(directory.path, "unblock-memory.sqlite");
+  const entries = [hit("deploy")];
+  const makePrompt = (maxInjectedChars: number) => {
+    const hooks = new Map<string, (...args: never[]) => unknown>();
+    const api = {
+      config: {},
+      logger: { warn() {} },
+      on(name: string, handler: (...args: never[]) => unknown) { hooks.set(name, handler); },
+    } as unknown as OpenClawPluginApi;
+    const skill = registerSkillWhisperer(api, { ...catalogRuntime(entries, async () => entries), memoryDatabasePath: () => dbPath },
+      enabled, local, new WhispererDiagnostics(), { writer: ledger, dbPathForAgent: () => dbPath });
+    registerWhispererPrompt(
+      api,
+      { safety: () => ({ appendContext: "<safety>Always verify deploys</safety>" }), skill },
+      resolveConfig({}).whispererTriggers,
+      undefined,
+      undefined,
+      undefined,
+      maxInjectedChars,
+    );
+    return {
+      runPrompt: hooks.get("before_prompt_build") as Prompt,
+      stop: hooks.get("gateway_stop") as () => void,
+    };
+  };
+  const ledger = new RecallLedgerWriter();
+  const store = new SkillSessionStore(dbPath);
+  const cappedHarness = makePrompt(80);
+  const openHarness = makePrompt(0);
+  t.after(async () => { cappedHarness.stop(); openHarness.stop(); await ledger.close(); store.close(); await directory.remove(); });
+
+  // Positive control: aggregate cap drops the real skill section while keeping safety.
+  const capped = await cappedHarness.runPrompt(prompt("Deploy this release"), ctx("cap-1", "cap-session"));
+  assert.match(capped?.appendContext ?? "", /<safety>/u);
+  assert.doesNotMatch(capped?.appendContext ?? "", /<skills>/u);
+  assert.deepEqual(store.list("cap-session"), [], "dropped real skill contribution must not persist session pins");
+
+  // Once budget permits, the same skill delivers and persists cleanly on the next turn.
+  const admitted = await openHarness.runPrompt(prompt("Deploy this release"), ctx("cap-2", "cap-session"));
+  assert.match(admitted?.appendContext ?? "", /<skills>[\s\S]+<skill name="deploy"/u);
+  assert.deepEqual(store.list("cap-session").map(row => row.name), ["deploy"]);
+});

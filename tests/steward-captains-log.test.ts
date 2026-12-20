@@ -1099,3 +1099,32 @@ test("Captain's Log backs off exponentially on repeated partial-success strikeab
   assert.equal(f.item()?.strikes, 2);
   assert.equal((second.nextDueAt ?? 0) - (START + 15 * MINUTE), 30 * MINUTE);
 });
+
+test("Captain's Log strike backoff is order-independent across transient_provider and context_overflow", async t => {
+  for (const order of [["transient_provider", "context_overflow"], ["context_overflow", "transient_provider"]] as const) {
+    const f = fixture(t);
+    let failIdx = 0;
+    const runner = {
+      complete: async (req: { userPrompt: string }) => {
+        if (req.userPrompt.includes("healthy")) return { ok: true as const, data: noAppend, usage: { requests: 1 } };
+        const code = order[failIdx++ % order.length]!;
+        return { ok: false as const, code, error: code, retryable: code === "transient_provider", usage: { requests: 1 } };
+      },
+    };
+    f.seed("fail-a", "payload a");
+    f.seed("fail-b", "payload b");
+    f.seed("ok-c", "healthy update");
+
+    const pass1 = await f.run({ runner: runner as never, maxConsecutiveFailures: 5 });
+    assert.equal(pass1.status, "no_append", order.join("->"));
+    assert.equal(f.item()?.strikes, 1, `pass 1 strikes for ${order.join("->")}`);
+    assert.equal((pass1.nextDueAt ?? 0) - START, 15 * MINUTE);
+
+    f.advance(15 * MINUTE);
+    f.seed("ok-c2", "healthy update 2", "channel", START + 14 * MINUTE);
+    const pass2 = await f.run({ runner: runner as never, maxConsecutiveFailures: 5 });
+    assert.equal(pass2.status, "no_append", order.join("->"));
+    assert.equal(f.item()?.strikes, 2, `pass 2 strikes for ${order.join("->")}`);
+    assert.equal((pass2.nextDueAt ?? 0) - (START + 15 * MINUTE), 30 * MINUTE);
+  }
+});

@@ -12,7 +12,7 @@ import { readTableColumns, readTransaction } from "./memory-database.js";
 import { createWorkerTracker, openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
 import { oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
 // Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
-export const RESPONSE_EXTRACTOR_VERSION = 8;
+export const RESPONSE_EXTRACTOR_VERSION = 9;
 const DISCOVERY_PAGE_SIZE = 101;
 function isApprovedSender(senderIds, senderId) {
     return senderId.trim().length > 0 && (senderIds.includes("*") || senderIds.includes(senderId));

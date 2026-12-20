@@ -1,9 +1,9 @@
 # Release
 
 GitHub Actions publishes this plugin to npm when a GitHub Release is published.
-The release tag, `package.json`, and `openclaw.plugin.json` must all contain the
-same version. Stable releases use npm's `latest` tag; GitHub prereleases use
-`next`.
+The release tag, `package.json`, `package-lock.json`, `openclaw.plugin.json`, and
+`ooda.plugin.json` must all contain the same version (verified by `npm run release:check`).
+Stable releases use npm's `latest` tag; GitHub prereleases use `next`.
 
 ## Trusted publisher
 
@@ -21,9 +21,9 @@ publishing gives workflow runs short-lived credentials through OIDC.
 
 ## Publish a release
 
-1. Update the version in `package.json`, `package-lock.json`, and
-   `openclaw.plugin.json`.
-2. Run `npm run preflight`.
+1. Update the version in `package.json`, `package-lock.json`,
+   `openclaw.plugin.json`, and `ooda.plugin.json`.
+2. Run `npm run preflight` (includes `release:check` and `dist:check`).
 3. Commit and push the version change to `main`.
 4. Create and publish an annotated `vX.Y.Z` Git tag and matching GitHub Release.
 

@@ -20,8 +20,20 @@ export type StewardToolDef<TParams = JsonObject> = { name: string; description: 
 type Prompt = { purpose: string; systemPrompt: string; userPrompt: string; model?: string;
   reasoning?: StewardConfig["reasoning"]; cachedPrefix?: string; promptCacheKey?: string; signal?: AbortSignal };
 export type StewardCompleteRequest<T> = Prompt & { schema: Schema; timeoutMs?: number; maxRetries?: number };
-export type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" |
-  "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
+export const STEWARD_ERROR_CODES = [
+  "aborted",
+  "timeout",
+  "gateway_timeout",
+  "lifecycle_reload",
+  "missing_credentials",
+  "auth_denied",
+  "context_overflow",
+  "transient_provider",
+  "invalid_output",
+  "budget_exhausted",
+  "provider_error",
+] as const;
+export type StewardErrorCode = (typeof STEWARD_ERROR_CODES)[number];
 type Backend = "host_llm" | "responses_api";
 type Failure = { ok: false; code: StewardErrorCode; error: string; retryable: boolean; usage: StewardUsage; backend?: Backend };
 export type StewardCompleteResult<T> = Failure | { ok: true; data: T; usage: StewardUsage; model?: string;

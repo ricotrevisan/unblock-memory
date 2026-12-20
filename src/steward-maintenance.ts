@@ -327,7 +327,9 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     // Phase 2: Drain pending maintenance_tasks (deterministic stale cleanup + model-backed triage/dating).
     const tasks = await abortable(manager.listMaintenanceTasks({ status: "pending", limit: maxTasksPerRun }), signal);
     let breakerTrip: StewardErrorCode | undefined;
+    let breakerStrikeable = false;
     let consecutiveProviderFailures = 0;
+    let strikeableStreak = false;
     const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
     const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
 
@@ -416,13 +418,19 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
           if (failure?.deferred) deferred += 1;
         } else if (code === "missing_credentials" || code === "auth_denied") {
           breakerTrip = code;
+          breakerStrikeable = false;
         } else if (code === "timeout" || code === "provider_error" || isProviderWideFailure(code, completion.error)) {
           consecutiveProviderFailures += 1;
-          if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) breakerTrip = code;
+          strikeableStreak ||= isStrikeableScheduledFailure(code);
+          if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) {
+            breakerTrip = code;
+            breakerStrikeable = strikeableStreak;
+          }
         }
         continue;
       }
       consecutiveProviderFailures = 0;
+      strikeableStreak = false;
       const v = completion.data;
       const note = sanitizeNote(v.note, "auto-triaged by Steward maintenance consumer");
       if (task.type === "ambiguous_event_time" && v.decision === "resolve") {
@@ -464,7 +472,7 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
 
     signal.throwIfAborted();
     const committedAt = now();
-    const strikes = breakerTrip ? priorStrikes + Number(isStrikeableScheduledFailure(breakerTrip)) : 0;
+    const strikes = breakerTrip ? priorStrikes + Number(breakerStrikeable) : 0;
     // The default six-hour retry cap would flatten backoff at the normal maintenance interval.
     const dueAt = strikes > priorStrikes
       ? Math.max(targetDueAt, scheduledRetryDueAt(committedAt, intervalMs, priorStrikes, Math.max(6 * 60 * MINUTE_MS, intervalMs * 4)))

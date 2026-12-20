@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/unblock-memory",
-  "version": "0.31.24",
+  "version": "0.31.25",
   "description": "Workspace-native memory for OpenClaw, powered by QMD",
   "type": "module",
   "license": "MIT",
@@ -64,7 +64,7 @@
     "test:shard": "node scripts/ci-test-shard.mjs",
     "dist:check": "node scripts/check-dist-parity.mjs",
     "release:check": "node scripts/check-release-version.mjs",
-    "preflight": "npm run knip && npm run build && npm run typecheck && UNBLOCK_MEMORY_PREBUILT_WORKERS=1 npm test && npm run plugin:inspect && npm run plugin:inspect:runtime && npm pack --dry-run"
+    "preflight": "npm run release:check && npm run knip && npm run build && npm run typecheck && npm run dist:check && UNBLOCK_MEMORY_PREBUILT_WORKERS=1 npm test && npm run plugin:inspect && npm run plugin:inspect:runtime && npm pack --dry-run"
   },
   "dependencies": {
     "@unblocklabs/decisions": "^0.1.3",

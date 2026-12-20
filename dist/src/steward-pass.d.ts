@@ -53,6 +53,7 @@ export declare function releaseScheduledAttempt(workStore: WorkStore, claim: Wor
     targetDueAt: number;
     retryMs?: number;
     priorStrikes?: number;
+    strikeableFailure?: boolean;
     usage: StewardUsage | undefined;
     now: () => number;
 }): number | undefined;

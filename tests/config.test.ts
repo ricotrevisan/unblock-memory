@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { LEGACY_SYSTEMONE_ENDPOINT } from "@unblocklabs/decisions";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
@@ -1101,5 +1102,45 @@ test("extractionModel stores validated overrides, normalizes /decisions to /extr
     { endpoint: "https://codex.unblocklabs.ai/v1/extractions", model: "liquid/d1.2-ultra-20261116" },
   ]) {
     assert.throws(() => resolveConfig({ extractionModel: invalid }), /extractionModel/u, JSON.stringify(invalid));
+  }
+});
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  }
+  return value;
+}
+
+test("resolveConfig handles deeply frozen inputs across all sections without throwing", () => {
+  const frozen = deepFreeze({
+    corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }],
+    decisionModel: { enabled: true, endpoint: "https://codex.unblocklabs.ai/v1/decisions", model: "liquid/d1.2-ultra" },
+    extractionModel: { endpoint: "https://codex.unblocklabs.ai/v1/extractions", model: "liquid/d1.2-ultra", timeoutMs: 8000 },
+    people: { enabled: true },
+    peoplePrimer: { enabled: true, corpora: ["memory"] },
+    fleetCommons: { enabled: true, feedPath: "/srv/fleet/feed.json" },
+    whispererTriggers: { cron: ["safety"], heartbeat: [], subagent: ["skill"] },
+    steward: {
+      enabled: true,
+      maintenance: { enabled: true, maxTaskAttempts: 0, maxTasksPerRun: 0 },
+      skills: { enabled: true, allowedCorpora: ["memory", "knowledge"] },
+      overnight: { enabled: true, minReinvestigateMinutes: 0 },
+    },
+  });
+  const resolved = resolveConfig(frozen);
+  assert.equal(resolved.peoplePrimer.enabled, true);
+  assert.equal(resolved.steward.maintenance.maxTaskAttempts, 0);
+  assert.equal(resolved.fleetCommons.enabled, true);
+});
+
+test("every npm run script referenced in root AGENTS.md exists in package.json", () => {
+  const agentsMd = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { scripts?: Record<string, string> };
+  const matches = [...agentsMd.matchAll(/\bnpm run ([a-z0-9:_-]+)/giu)];
+  assert.ok(matches.length > 0, "expected AGENTS.md to reference at least one npm run script");
+  for (const [, script] of matches) {
+    assert.ok(pkg.scripts && Object.hasOwn(pkg.scripts, script!), `AGENTS.md references unknown script: npm run ${script}`);
   }
 });

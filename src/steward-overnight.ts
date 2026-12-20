@@ -831,10 +831,11 @@ async function postmortemPhase(ctx: OvernightPhaseContext, maxPostmortems: numbe
 
 /** Phase C: investigate upcoming weekday/hour rhythms and topics ahead of time (answers land via `investigate`). */
 async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
-  minRecurrence: number; lookahead: number; maxPreAnswers: number;
+  minRecurrence: number; lookahead: number; maxPreAnswers: number; voltaireOn: boolean; minConfidence: OvernightConfidence; minReinvestigateMinutes: number;
 }): Promise<void> {
-  const { options, db, agentId, startedAt, timezone, signal, result, recall, workspaceVisible, provenFresh, investigate, investigated } = ctx;
-  const { minRecurrence, lookahead, maxPreAnswers } = limits;
+  const { options, db, agentId, startedAt, timezone, signal, result, recall, workspaceVisible, provenFresh, currentGenerations,
+    investigate, investigated, wasAttemptedAt, recordAttempted, clearAttempted } = ctx;
+  const { minRecurrence, lookahead, maxPreAnswers, voltaireOn, minConfidence, minReinvestigateMinutes } = limits;
   const candidates = new Map<string, Candidate>();
   const slots = upcomingSlots(startedAt, lookahead, timezone);
   const rhythms = new Map<string, { rows: RecallRow[]; days: Map<string, Set<string>> }>();
@@ -885,11 +886,28 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
     if (ctx.isModelUnavailable()) break;
     if (maxPreAnswers > 0 && used >= maxPreAnswers) break;
     signal.throwIfAborted();
-    const prior = priorFromRow(headObservationRow(db, agentId, candidate.questionHash, candidate.audienceKey, candidate.corpora));
+    const head = headObservationRow(db, agentId, candidate.questionHash, candidate.audienceKey, candidate.corpora);
+    const prior = priorFromRow(head);
     if (await provenFresh(prior, candidate.corpora)) { result.preAnswers.skippedFresh++; continue; }
+    // When Voltaire is enabled, any existing observation belongs to Voltaire so drift comparison is never bypassed.
+    if (voltaireOn && head) continue;
+    const current = await currentGenerations(candidate.corpora);
+    if (!options.ignoreDueAt && (
+      (minReinvestigateMinutes > 0 && prior && startedAt - prior.createdAt < minReinvestigateMinutes * 60_000) ||
+      wasAttemptedAt(candidate.key, current, minConfidence)
+    )) {
+      result.preAnswers.skippedFresh++;
+      continue;
+    }
     used++;
     result.preAnswers.investigated++;
-    if ((await investigate({ ...candidate, prior }, "pre_answer")).result) result.preAnswers.answered++;
+    const outcome = await investigate({ ...candidate, prior }, "pre_answer");
+    if (outcome.substantiveFailure) {
+      recordAttempted(candidate.key, current, minConfidence);
+    } else if (outcome.result) {
+      clearAttempted(candidate.key);
+      result.preAnswers.answered++;
+    }
   }
 }
 
@@ -1123,7 +1141,9 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     const pendingShifts = voltaireOn && options.investigate
       ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes }) : [];
     const pendingPostmortems = postmortemsOn && tableExists(db, "memory_outcomes") ? await postmortemPhase(phase, maxPostmortems) : [];
-    if (preAnswerOn && options.investigate) await preAnswerPhase(phase, { minRecurrence, lookahead, maxPreAnswers });
+    if (preAnswerOn && options.investigate) {
+      await preAnswerPhase(phase, { minRecurrence, lookahead, maxPreAnswers, voltaireOn, minConfidence, minReinvestigateMinutes });
+    }
 
     /* ── One fenced publication ── */
     if (pendingSaves.length && !tableExists(db, "derived_observations")) new DeepThoughtStore(db).close();

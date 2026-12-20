@@ -656,6 +656,7 @@ export async function runCaptainsLogPass(options) {
         let consecutiveProviderFailures = 0;
         let attempted = 0;
         let yielded = false;
+        let strikeableFailure = false;
         const maxPassMs = maxPassMinutes * 60_000;
         for (const [audienceKey, bucket] of groups) {
             if (attempted > 0 && maxPassMs > 0 && now() - startedAt >= maxPassMs) {
@@ -686,6 +687,7 @@ export async function runCaptainsLogPass(options) {
                 usage = mergeCompletionUsage(usage, completion.usage);
                 if (!completion.ok) {
                     distillationError ??= completion.code;
+                    strikeableFailure ||= isStrikeableScheduledFailure(completion.code);
                     if (isProviderWideFailure(completion.code, completion.error)) {
                         consecutiveProviderFailures++;
                         if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
@@ -711,19 +713,21 @@ export async function runCaptainsLogPass(options) {
                 signal.throwIfAborted();
                 const message = redactSecrets(error instanceof Error ? error.message : String(error));
                 distillationError ??= message;
+                strikeableFailure = true;
                 consecutiveProviderFailures++;
                 if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
                     break;
             }
         }
-        if (distillationError && !completed.length)
-            return release(distillationError === "aborted" ? "aborted" : "failed", distillationError);
+        if (distillationError && !completed.length) {
+            return release(distillationError === "aborted" ? "aborted" : "failed", distillationError, strikeableFailure);
+        }
         if (yielded && !completed.length) {
             finish(undefined, undefined, retryDueAt());
             return result({ status: "no_append" });
         }
         const partialPass = Boolean(distillationError) || yielded;
-        const strikeablePartial = Boolean(distillationError) && isStrikeableScheduledFailure(distillationError);
+        const strikeablePartial = Boolean(distillationError) && strikeableFailure;
         const nextStrikes = strikeablePartial ? priorStrikes + 1 : 0;
         const capture = captureOf(watermark, partialPass ? { excerpts: completed, resumeAtMs: windowStart } : read, startedAt);
         const dueAt = strikeablePartial ? scheduledRetryDueAt(now(), baseRetryMs, priorStrikes)
@@ -779,9 +783,12 @@ export async function runCaptainsLogPass(options) {
     finally {
         fence?.stopHeartbeat();
     }
-    function release(status, reason = "aborted") {
+    function release(status, reason = "aborted", strikeable) {
         if (claim && workStore) {
-            nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs: baseRetryMs, priorStrikes, usage, now })
+            nextDueAt = releaseScheduledAttempt(workStore, claim, {
+                status, reason, targetDueAt, retryMs: baseRetryMs, priorStrikes,
+                ...(strikeable === undefined ? {} : { strikeableFailure: strikeable }), usage, now,
+            })
                 ?? nextDueAt;
         }
         return result(status === "aborted" ? { status } : { status, reason });
