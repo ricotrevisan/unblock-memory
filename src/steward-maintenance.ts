@@ -292,7 +292,7 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     const priorWatermark = prior !== undefined && Value.Check(WATERMARK, prior) ? prior : undefined;
     let auditCursor: QualityCursor | undefined = priorWatermark?.auditCursor;
     const priorSystemicInvalidSignature = priorWatermark?.systemicInvalidSignature;
-    let nextSystemicInvalidSignature: string | undefined;
+    let nextSystemicInvalidSignature: string | undefined = priorSystemicInvalidSignature;
 
     // Phase 1: Incremental quality_audit discovery (when enabled and decision credentials exist).
     if (autoAuditQuality && manager.auditQuality && qualityAudit?.enabled && qualityAudit.apiKey) {
@@ -439,26 +439,33 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
               options.modelId ?? "",
             ])).digest("hex");
           if (code === "invalid_output") {
-            consecutiveInvalidOutput += 1;
-            pendingInvalidFailures.push({ id: task.id, inputRevision, note: code });
-            // Systemic invalid_output (every call in the pass failing with 0 successes):
-            // 1st trip on this head signature spares the queue and records the signature in the run artifact;
-            // 2nd identical trip confirms persistent poison and flushes item failures so healthy tasks leapfrog ahead.
-            if (succeededCalls === 0 && maxConsecutiveFailures > 0 && consecutiveInvalidOutput >= maxConsecutiveFailures) {
-              const signature = pendingInvalidFailures
-                .map(item => `${item.id}:${item.inputRevision}`)
-                .sort()
-                .join("|");
-              if (priorSystemicInvalidSignature === signature) {
-                flushInvalidFailures();
-                nextSystemicInvalidSignature = undefined;
-              } else {
-                pendingInvalidFailures.length = 0;
-                nextSystemicInvalidSignature = signature;
+            if (succeededCalls > 0) {
+              const failure = manager.recordMaintenanceTaskFailure?.({
+                id: task.id, inputRevision, maxAttempts: maxTaskAttempts, note: code,
+              });
+              if (failure?.deferred) deferred += 1;
+            } else {
+              consecutiveInvalidOutput += 1;
+              pendingInvalidFailures.push({ id: task.id, inputRevision, note: code });
+              // Systemic invalid_output (every call in the pass failing with 0 successes):
+              // 1st trip on this head signature spares the queue and records the signature in the run artifact;
+              // 2nd identical trip confirms persistent poison and flushes item failures so healthy tasks leapfrog ahead.
+              if (maxConsecutiveFailures > 0 && consecutiveInvalidOutput >= maxConsecutiveFailures) {
+                const signature = pendingInvalidFailures
+                  .map(item => `${item.id}:${item.inputRevision}`)
+                  .sort()
+                  .join("|");
+                if (priorSystemicInvalidSignature === signature) {
+                  flushInvalidFailures();
+                  nextSystemicInvalidSignature = undefined;
+                } else {
+                  pendingInvalidFailures.length = 0;
+                  nextSystemicInvalidSignature = signature;
+                }
+                breakerTrip = code;
+                breakerStrikeable = true;
+                continue;
               }
-              breakerTrip = code;
-              breakerStrikeable = true;
-              continue;
             }
           } else {
             const failure = manager.recordMaintenanceTaskFailure?.({
@@ -483,6 +490,7 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
       consecutiveProviderFailures = 0;
       consecutiveInvalidOutput = 0;
       strikeableStreak = false;
+      nextSystemicInvalidSignature = undefined;
       flushInvalidFailures();
       const v = completion.data;
       const note = sanitizeNote(v.note, "auto-triaged by Steward maintenance consumer");

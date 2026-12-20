@@ -53,7 +53,11 @@ export const CRYSTAL_WORTHINESS_QUESTION = "Do these excerpts establish substant
 const RECIPE_HASH = hash(JSON.stringify([SYSTEM_PROMPT, CRYSTAL_SYNTHESIS_SCHEMA, CRYSTAL_WORTHINESS_QUESTION]));
 // v0.23 stored only citations, but its recipe-bound digest can still identify an unchanged old window.
 const LEGACY_RECIPE_HASH = "791d10ebc51e6883845dc9afda3f386971b46f60f9c7654269fad73b87295b21";
-const WATERMARK = Type.Object({ schemaVersion: Type.Literal(1), lastReclusterAtMs: Type.Integer({ minimum: 0 }) });
+const WATERMARK = Type.Object({
+    schemaVersion: Type.Literal(1),
+    lastReclusterAtMs: Type.Optional(Type.Integer({ minimum: 0 })),
+    systemicInvalidSignature: Type.Optional(Type.String()),
+});
 /**
  * Trusted, allowed corpus behind one native collection id; `undefined` = unresolved or not allowed. `allowedCorpora` is
  * the ONLY source of truth: the safe default (`memory`, `knowledge`) excludes `sessions`, and an operator who lists
@@ -394,7 +398,9 @@ export async function runCrystalsPass(options) {
         const watermark = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
         if (watermark !== undefined && !Value.Check(WATERMARK, watermark))
             throw new Error("Invalid crystals watermark");
-        const lastReclusterAtMs = watermark?.lastReclusterAtMs;
+        let lastReclusterAtMs = watermark?.lastReclusterAtMs;
+        const priorSystemicInvalidSignature = watermark?.systemicInvalidSignature;
+        let nextSystemicInvalidSignature = priorSystemicInvalidSignature;
         let list = await listAllClusters(analysis, maxClusters, signal);
         if (autoRecluster && analysis.recluster && (list.status === "not_analyzed" || list.stale) &&
             (lastReclusterAtMs === undefined || startedAt - lastReclusterAtMs >= reclusterMinIntervalMinutes * MINUTE_MS)) {
@@ -412,8 +418,13 @@ export async function runCrystalsPass(options) {
             signal.throwIfAborted();
             if (reclustered) {
                 const completedAt = now();
+                lastReclusterAtMs = completedAt;
                 workStore.stageArtifact(held, { stage: "watermark", now: completedAt,
-                    artifactJson: JSON.stringify({ schemaVersion: WATERMARK_VERSION, lastReclusterAtMs: completedAt }) });
+                    artifactJson: JSON.stringify({
+                        schemaVersion: WATERMARK_VERSION,
+                        lastReclusterAtMs: completedAt,
+                        ...(nextSystemicInvalidSignature ? { systemicInvalidSignature: nextSystemicInvalidSignature } : {}),
+                    }) });
                 list = await listAllClusters(analysis, maxClusters, signal);
             }
         }
@@ -521,6 +532,14 @@ export async function runCrystalsPass(options) {
                 // No further model calls after credential/provider-outage faults; unchanged crystals still re-verify for free.
                 let modelUnavailable = false;
                 let consecutiveProviderFailures = 0;
+                let consecutiveInvalidOutput = 0;
+                let succeededSyntheses = 0;
+                const pendingInvalidSkips = [];
+                const flushInvalidSkips = () => {
+                    for (const item of pendingInvalidSkips)
+                        cacheSkip(item.inputDigest, item.code, faultRecipeHash);
+                    pendingInvalidSkips.length = 0;
+                };
                 let gateAttempts = 0;
                 const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
                 const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
@@ -599,13 +618,43 @@ export async function runCrystalsPass(options) {
                             if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
                                 modelUnavailable = true;
                         }
-                        else if (completion.code === "invalid_output"
-                            || completion.code === "context_overflow" || completion.code === "budget_exhausted") {
+                        else if (completion.code === "invalid_output") {
+                            if (succeededSyntheses > 0) {
+                                cacheSkip(inputDigest, completion.code, faultRecipeHash);
+                            }
+                            else {
+                                consecutiveInvalidOutput++;
+                                pendingInvalidSkips.push({ inputDigest, code: completion.code });
+                                // Systemic invalid_output (malformed provider envelopes with 0 successes):
+                                // 1st trip spares clusters & stops the pass so a bad provider stretch never wipes the workspace;
+                                // 2nd identical trip confirms persistent poison and caches model-scoped skips.
+                                if (maxConsecutiveFailures > 0 && consecutiveInvalidOutput >= maxConsecutiveFailures) {
+                                    const signature = pendingInvalidSkips
+                                        .map(item => `${item.inputDigest}:${faultRecipeHash}`)
+                                        .sort()
+                                        .join("|");
+                                    if (priorSystemicInvalidSignature === signature) {
+                                        flushInvalidSkips();
+                                        nextSystemicInvalidSignature = undefined;
+                                    }
+                                    else {
+                                        pendingInvalidSkips.length = 0;
+                                        nextSystemicInvalidSignature = signature;
+                                    }
+                                    modelUnavailable = true;
+                                }
+                            }
+                        }
+                        else if (completion.code === "context_overflow" || completion.code === "budget_exhausted") {
                             cacheSkip(inputDigest, completion.code, faultRecipeHash);
                         }
                         continue;
                     }
+                    succeededSyntheses++;
                     consecutiveProviderFailures = 0;
+                    consecutiveInvalidOutput = 0;
+                    nextSystemicInvalidSignature = undefined;
+                    flushInvalidSkips();
                     const { action, targetCrystalId, skipReason, citedHandles = [] } = completion.data;
                     if (action === "skip") {
                         cacheSkip(inputDigest, skipReason);
@@ -628,6 +677,7 @@ export async function runCrystalsPass(options) {
                         ?? `crystal:${agentId}:${inputDigest.slice(0, 32)}`;
                     publish({ ...plan, id, synthesis: { title, summary, evidence, cited } });
                 }
+                flushInvalidSkips();
             };
             if (analysis.withClusterReader)
                 await analysis.withClusterReader(processClusters);
@@ -635,8 +685,18 @@ export async function runCrystalsPass(options) {
                 await processClusters();
         }
         signal.throwIfAborted();
-        const committed = workStore.commitWithDomain(held, { nextDueAt: targetDueAt, keepArtifact: true,
-            usageJson: usage && JSON.stringify(usage), now: now() }, db => {
+        const committedAt = now();
+        const hasWatermark = lastReclusterAtMs !== undefined || nextSystemicInvalidSignature !== undefined;
+        const committed = workStore.commitWithDomain(held, { nextDueAt: targetDueAt, keepArtifact: hasWatermark,
+            usageJson: usage && JSON.stringify(usage), now: committedAt }, db => {
+            if (hasWatermark && nextSystemicInvalidSignature !== priorSystemicInvalidSignature) {
+                workStore.stageArtifact(held, { stage: "watermark", now: committedAt,
+                    artifactJson: JSON.stringify({
+                        schemaVersion: WATERMARK_VERSION,
+                        ...(lastReclusterAtMs !== undefined ? { lastReclusterAtMs } : {}),
+                        ...(nextSystemicInvalidSignature ? { systemicInvalidSignature: nextSystemicInvalidSignature } : {}),
+                    }) });
+            }
             ensureMemoryCrystalsSchema(db);
             return promoteAndRetire(db, agentId, startedAt, autoPromoteLtm ? ltmPromoteMinHits : 0);
         });

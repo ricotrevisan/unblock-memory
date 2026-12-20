@@ -944,6 +944,31 @@ test("converging clusters do not ping-pong across passes, invalid/empty synthesi
   assert.equal(detRecovered.created, 1, "switching modelId retries previously fault-skipped cluster");
   assert.equal(detCalls, 2);
 
+  // Systemic malformed-envelope invalid_output (0 successes across maxConsecutiveFailures clusters) stops the pass
+  // without caching permanent skips, so the SAME model recovers all clusters once the provider heals.
+  const fSys = fixture(t);
+  fSys.load([
+    { id: "sys-1", members: [member("s1a"), member("s1b"), member("s1c")] },
+    { id: "sys-2", members: [member("s2a"), member("s2b"), member("s2c")] },
+    { id: "sys-3", members: [member("s3a"), member("s3b"), member("s3c")] },
+  ]);
+  let sysCalls = 0;
+  let sysOutage = true;
+  const sysRunner: CrystalsPassOptions["runner"] = { async complete<T>(req: { userPrompt: string }) {
+    sysCalls += 1;
+    if (sysOutage) return { ok: false, code: "invalid_output", error: "malformed envelope", retryable: false, usage: { requests: 1 } };
+    const text = req.userPrompt.includes("s1a") ? "Crystal One" : req.userPrompt.includes("s2a") ? "Crystal Two" : "Crystal Three";
+    return { ok: true, data: synthesis(["m1", "m2"], text, `${text} summary`) as T, usage: { requests: 1 }, backend: "host_llm" };
+  } };
+  const pSys1 = await fSys.run({ runner: sysRunner, modelId: "same-model", maxConsecutiveFailures: 2 });
+  assert.equal(pSys1.synthesized, 2, "systemic invalid_output trips breaker after 2 calls instead of wiping all clusters");
+  assert.equal(pSys1.created, 0);
+  sysOutage = false;
+  fSys.advance();
+  const pSys2 = await fSys.run({ runner: sysRunner, modelId: "same-model", maxConsecutiveFailures: 2 });
+  assert.equal(pSys2.created, 3, "all 3 clusters recover on the SAME model after malformed provider stretch ends");
+  assert.equal(sysCalls, 5);
+
   const f3 = fixture(t);
   f3.load([
     { id: "o1", members: [member("x1"), member("x2"), member("x3")] },

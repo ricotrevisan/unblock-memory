@@ -443,7 +443,7 @@ function priorFromRow(row) {
 }
 /** Phase A: re-investigate moved or recurring questions and diff the old conclusion against the new one. */
 async function voltaireDriftPhase(ctx, limits) {
-    const { options, db, agentId, startedAt, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, isModelUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
+    const { options, db, agentId, startedAt, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, isInvestigatorUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
     const { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes } = limits;
     const shifts = [];
     const candidates = new Map();
@@ -514,7 +514,7 @@ async function voltaireDriftPhase(ctx, limits) {
     result.voltaire.candidates = ordered.length;
     let used = 0;
     for (const candidate of ordered) {
-        if (isModelUnavailable())
+        if (isInvestigatorUnavailable())
             break;
         if (maxVoltaire > 0 && used >= maxVoltaire)
             break;
@@ -573,8 +573,10 @@ async function voltaireDriftPhase(ctx, limits) {
         // A failed comparison must not replace the prior conclusion, or the drift it would have caught is lost for good.
         if (!diffRes.ok) {
             discardSave(fresh);
-            if (diffRes.kind !== "stopped")
+            if (diffRes.kind === "item")
                 recordRetryableAttempt(candidate.key, current, minConfidence);
+            if (diffRes.kind === "provider")
+                break;
             continue;
         }
         const diff = diffRes.data;
@@ -719,7 +721,7 @@ async function preAnswerPhase(ctx, limits) {
     result.preAnswers.candidates = ordered.length;
     let used = 0;
     for (const candidate of ordered) {
-        if (ctx.isModelUnavailable())
+        if (ctx.isInvestigatorUnavailable())
             break;
         if (maxPreAnswers > 0 && used >= maxPreAnswers)
             break;
@@ -887,9 +889,11 @@ export async function runOvernightThinkingPass(options) {
             return { signal: AbortSignal.any([signal, deadline.signal]), dispose: deadline.dispose };
         };
         let modelUnavailable = false;
+        let investigatorUnavailable = false;
         let consecutiveProviderFailures = 0;
         let modelActions = 0;
         const isModelUnavailable = (ignoreDeadline = false) => modelUnavailable || (!ignoreDeadline && maxPassMs > 0 && modelActions > 0 && now() - startedAt >= maxPassMs);
+        const isInvestigatorUnavailable = () => investigatorUnavailable || isModelUnavailable();
         const MAX_RETRYABLE_ATTEMPTS = 2;
         const attemptedMap = new Map();
         if (held.artifactJson) {
@@ -955,17 +959,21 @@ export async function runOvernightThinkingPass(options) {
                 consecutiveProviderFailures++;
                 if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
                     modelUnavailable = true;
-                return { ok: false, kind: "transient" };
+                return { ok: false, kind: "provider" };
             }
             if (completion.code === "invalid_output" || completion.code === "context_overflow" || completion.code === "budget_exhausted") {
                 return { ok: false, kind: "item" };
             }
-            return { ok: false, kind: "transient" };
+            // Ambiguous faults (timeout, provider_error, unknown) advance both the provider breaker and bounded item retries.
+            consecutiveProviderFailures++;
+            if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                modelUnavailable = true;
+            return { ok: false, kind: "item" };
         };
         const investigated = new Set();
         const pendingSaves = [];
         const investigate = async (candidate, label) => {
-            if (isModelUnavailable())
+            if (isInvestigatorUnavailable())
                 return { failureKind: "stopped" };
             investigated.add(candidate.key);
             modelActions++;
@@ -995,7 +1003,11 @@ export async function runOvernightThinkingPass(options) {
             if (!outcome || outcome.status !== "complete" || !answer) {
                 const status = outcome?.status;
                 result.errors.push(`${label}:${oneLine(String(status ?? "no_outcome")).slice(0, 40)}`);
-                if (status === "busy" || status === "cancelled" || status === "unavailable") {
+                if (status === "busy" || status === "cancelled") {
+                    investigatorUnavailable = true;
+                    return { failureKind: "stopped" };
+                }
+                if (status === "unavailable") {
                     modelUnavailable = true;
                     return { failureKind: "stopped" };
                 }
@@ -1042,7 +1054,7 @@ export async function runOvernightThinkingPass(options) {
         };
         const phase = { options, db, agentId, startedAt, sinceMs, timezone, signal, now, result, recall,
             recallChatTypes: chatTypes, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, investigated,
-            isModelUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted };
+            isModelUnavailable, isInvestigatorUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted };
         const pendingShifts = voltaireOn && options.investigate
             ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes }) : [];
         const pendingPostmortems = postmortemsOn && tableExists(db, "memory_outcomes") ? await postmortemPhase(phase, maxPostmortems, minConfidence) : [];

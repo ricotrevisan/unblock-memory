@@ -649,13 +649,15 @@ type OvernightPhaseContext = {
   currentGenerations: (corpora: readonly string[]) => Promise<Record<string, number> | undefined>;
   provenFresh: (prior: PriorObservation | undefined, corpora: readonly string[]) => Promise<boolean>;
   complete: <T>(schema: typeof VOLTAIRE_DIFF_SCHEMA | typeof POSTMORTEM_SCHEMA, purpose: string, systemPrompt: string,
-    payload: unknown, opts?: { ignoreDeadline?: boolean }) => Promise<{ ok: true; data: T } | { ok: false; kind: "stopped" | "transient" | "item" }>;
+    payload: unknown, opts?: { ignoreDeadline?: boolean }) => Promise<{ ok: true; data: T } | { ok: false; kind: "stopped" | "provider" | "item" }>;
   investigate: (candidate: Candidate, label: string) => Promise<{ result?: OvernightInvestigateResult; failureKind?: "terminal" | "retryable" | "stopped" }>;
   /** Drops the pending replacement observation `investigate` queued for this result (e.g. its comparison failed). */
   discardSave: (fresh: OvernightInvestigateResult) => void;
   investigated: Set<string>;
   /** True when the pass hit its provider failure breaker or cooperative wall-clock budget. */
   isModelUnavailable: () => boolean;
+  /** True when Deep Thought investigation cannot accept more work (busy/cancelled or model unavailable). */
+  isInvestigatorUnavailable: () => boolean;
   /** Whether a candidate was already attempted without publishing at these exact generations + confidence threshold. */
   wasAttemptedAt: (key: string, generations: Record<string, number> | undefined, minConfidence: OvernightConfidence) => boolean;
   recordAttempted: (key: string, generations: Record<string, number> | undefined, minConfidence: OvernightConfidence) => void;
@@ -668,7 +670,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
   minRecurrence: number; maxVoltaire: number; minConfidence: OvernightConfidence; minReinvestigateMinutes: number;
 }): Promise<PendingShift[]> {
   const { options, db, agentId, startedAt, signal, now, result, recall, workspaceVisible, currentGenerations, provenFresh, complete, investigate,
-    discardSave, isModelUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
+    discardSave, isInvestigatorUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted } = ctx;
   const { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes } = limits;
   const shifts: PendingShift[] = [];
   const candidates = new Map<string, Candidate>();
@@ -727,7 +729,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
   result.voltaire.candidates = ordered.length;
   let used = 0;
   for (const candidate of ordered) {
-    if (isModelUnavailable()) break;
+    if (isInvestigatorUnavailable()) break;
     if (maxVoltaire > 0 && used >= maxVoltaire) break;
     signal.throwIfAborted();
     // Truth cannot move while the knowledge it was derived from is unchanged: no wasted investigation.
@@ -774,7 +776,8 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     // A failed comparison must not replace the prior conclusion, or the drift it would have caught is lost for good.
     if (!diffRes.ok) {
       discardSave(fresh);
-      if (diffRes.kind !== "stopped") recordRetryableAttempt(candidate.key, current, minConfidence);
+      if (diffRes.kind === "item") recordRetryableAttempt(candidate.key, current, minConfidence);
+      if (diffRes.kind === "provider") break;
       continue;
     }
     const diff = diffRes.data;
@@ -905,7 +908,7 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
   result.preAnswers.candidates = ordered.length;
   let used = 0;
   for (const candidate of ordered) {
-    if (ctx.isModelUnavailable()) break;
+    if (ctx.isInvestigatorUnavailable()) break;
     if (maxPreAnswers > 0 && used >= maxPreAnswers) break;
     signal.throwIfAborted();
     const head = headObservationRow(db, agentId, candidate.questionHash, candidate.audienceKey, candidate.corpora);
@@ -1052,10 +1055,12 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       return { signal: AbortSignal.any([signal, deadline.signal]), dispose: deadline.dispose };
     };
     let modelUnavailable = false;
+    let investigatorUnavailable = false;
     let consecutiveProviderFailures = 0;
     let modelActions = 0;
     const isModelUnavailable = (ignoreDeadline = false) =>
       modelUnavailable || (!ignoreDeadline && maxPassMs > 0 && modelActions > 0 && now() - startedAt >= maxPassMs);
+    const isInvestigatorUnavailable = () => investigatorUnavailable || isModelUnavailable();
     const MAX_RETRYABLE_ATTEMPTS = 2;
     type AttemptedEntry = { generations: Record<string, number>; minConfidence: string; strikes?: number };
     const attemptedMap = new Map<string, AttemptedEntry>();
@@ -1091,7 +1096,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     };
     const clearAttempted = (key: string) => { attemptedMap.delete(key); };
     const complete = async <T>(schema: typeof VOLTAIRE_DIFF_SCHEMA | typeof POSTMORTEM_SCHEMA, purpose: string, systemPrompt: string,
-      payload: unknown, opts?: { ignoreDeadline?: boolean }): Promise<{ ok: true; data: T } | { ok: false; kind: "stopped" | "transient" | "item" }> => {
+      payload: unknown, opts?: { ignoreDeadline?: boolean }): Promise<{ ok: true; data: T } | { ok: false; kind: "stopped" | "provider" | "item" }> => {
       if (isModelUnavailable(opts?.ignoreDeadline)) return { ok: false, kind: "stopped" };
       modelActions++;
       const completion = await abortable(runner.complete<T>({ schema, purpose, systemPrompt, userPrompt: JSON.stringify(payload),
@@ -1112,17 +1117,20 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       if (isProviderWideFailure(completion.code, completion.error)) {
         consecutiveProviderFailures++;
         if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
-        return { ok: false, kind: "transient" };
+        return { ok: false, kind: "provider" };
       }
       if (completion.code === "invalid_output" || completion.code === "context_overflow" || completion.code === "budget_exhausted") {
         return { ok: false, kind: "item" };
       }
-      return { ok: false, kind: "transient" };
+      // Ambiguous faults (timeout, provider_error, unknown) advance both the provider breaker and bounded item retries.
+      consecutiveProviderFailures++;
+      if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
+      return { ok: false, kind: "item" };
     };
     const investigated = new Set<string>();
     const pendingSaves: PendingSave[] = [];
     const investigate = async (candidate: Candidate, label: string): Promise<{ result?: OvernightInvestigateResult; failureKind?: "terminal" | "retryable" | "stopped" }> => {
-      if (isModelUnavailable()) return { failureKind: "stopped" };
+      if (isInvestigatorUnavailable()) return { failureKind: "stopped" };
       investigated.add(candidate.key);
       modelActions++;
       const before = await currentGenerations(candidate.corpora);
@@ -1144,7 +1152,11 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       if (!outcome || outcome.status !== "complete" || !answer) {
         const status = outcome?.status;
         result.errors.push(`${label}:${oneLine(String(status ?? "no_outcome")).slice(0, 40)}`);
-        if (status === "busy" || status === "cancelled" || status === "unavailable") {
+        if (status === "busy" || status === "cancelled") {
+          investigatorUnavailable = true;
+          return { failureKind: "stopped" };
+        }
+        if (status === "unavailable") {
           modelUnavailable = true;
           return { failureKind: "stopped" };
         }
@@ -1189,7 +1201,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     };
     const phase: OvernightPhaseContext = { options, db, agentId, startedAt, sinceMs, timezone, signal, now, result, recall,
       recallChatTypes: chatTypes, workspaceVisible, currentGenerations, provenFresh, complete, investigate, discardSave, investigated,
-      isModelUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted };
+      isModelUnavailable, isInvestigatorUnavailable, wasAttemptedAt, recordAttempted, recordRetryableAttempt, clearAttempted };
     const pendingShifts = voltaireOn && options.investigate
       ? await voltaireDriftPhase(phase, { minRecurrence, maxVoltaire, minConfidence, minReinvestigateMinutes }) : [];
     const pendingPostmortems = postmortemsOn && tableExists(db, "memory_outcomes") ? await postmortemPhase(phase, maxPostmortems, minConfidence) : [];

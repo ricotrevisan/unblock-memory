@@ -1101,4 +1101,70 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
   const beforePm4 = pmCalls;
   await runOvernightThinkingPass(fPm.options({ runner: pmRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
   assert.equal(pmCalls, beforePm4, "pass 4 converges to 0 postmortem calls");
+
+  // 7) Transient provider outage during Voltaire diff never burns item retries: Pass 3 recovers the shift at unchanged generations.
+  const fVoltaireOutage = fixture(t);
+  fVoltaireOutage.observe(QUESTION, "Bek loves Adidas.", 3);
+  let vPass = 1;
+  const outageDiffRunner = {
+    async complete<T>() {
+      if (vPass <= 2) {
+        return { ok: false as const, code: "transient_provider" as const, error: "503", retryable: true, usage: { requests: 1 } };
+      }
+      return {
+        ok: true as const,
+        data: { shifted: true, shiftType: "updated", summary: "Recovered shift", confidence: "high", priorTruth: "Adidas", newTruth: "Nike" } as T,
+        usage: { requests: 1 },
+        backend: "host_llm" as const,
+      };
+    },
+  };
+  const vProbe = investigator(() => ({ answer: "Bek wears Nike.", confidence: "high" }));
+  await runOvernightThinkingPass(fVoltaireOutage.options({
+    runner: outageDiffRunner, investigate: vProbe.investigate, postmortemsEnabled: false, preAnswerEnabled: false,
+    getCollectionGenerations: () => ({ notes: 4 }),
+  }));
+  vPass = 2;
+  fVoltaireOutage.advance(721 * MINUTE);
+  await runOvernightThinkingPass(fVoltaireOutage.options({
+    runner: outageDiffRunner, investigate: vProbe.investigate, postmortemsEnabled: false, preAnswerEnabled: false,
+    getCollectionGenerations: () => ({ notes: 4 }),
+  }));
+  vPass = 3;
+  fVoltaireOutage.advance(721 * MINUTE);
+  const rVoltaireRecovered = await runOvernightThinkingPass(fVoltaireOutage.options({
+    runner: outageDiffRunner, investigate: vProbe.investigate, postmortemsEnabled: false, preAnswerEnabled: false,
+    getCollectionGenerations: () => ({ notes: 4 }),
+  }));
+  assert.equal(rVoltaireRecovered.voltaire.shifts, 1, "Voltaire recovers missed shift after 2 transient_provider comparison outages");
+
+  // 8) Deep Thought `busy` stops Voltaire/Pre-Answer without blocking Postmortems in the same pass,
+  //    and postmortem `provider_error` advances both the breaker and bounded item retries.
+  const fBusyPm = fixture(t);
+  fBusyPm.observe(QUESTION, "Bek loves Adidas.", 3);
+  new OutcomeLedgerStore(fBusyPm.workStore.db).close();
+  fBusyPm.workStore.db.prepare(`INSERT INTO memory_outcomes
+    (id, agent_id, subject_kind, subject_id, verdict, confidence, evidence_turn_id, signals_json, measured_at)
+    VALUES ('pm-busy', ?, 'skill', 'skill-x', 'hurt', 0.9, 'turn-1', '{}', ?)`)
+    .run(AGENT, START - 1000);
+  const busyProbe = investigator(() => ({ status: "busy", answer: "", citations: [] }));
+  const rBusyPm = await runOvernightThinkingPass(fBusyPm.options({
+    runner: pmRunner, investigate: busyProbe.investigate, preAnswerEnabled: false,
+    getCollectionGenerations: () => ({ notes: 4 }),
+  }));
+  assert.equal(rBusyPm.postmortems.analyzed, 1, "Deep Thought busy does not block postmortems");
+
+  const fPmErr = fixture(t);
+  new OutcomeLedgerStore(fPmErr.workStore.db).close();
+  fPmErr.workStore.db.prepare(`INSERT INTO memory_outcomes
+    (id, agent_id, subject_kind, subject_id, verdict, confidence, evidence_turn_id, signals_json, measured_at)
+    VALUES ('pm-err', ?, 'skill', 'skill-err', 'hurt', 0.9, 'turn-err', '{}', ?)`)
+    .run(AGENT, START - 1000);
+  let pmErrCalls = 0;
+  const pmErrRunner = { async complete() { pmErrCalls += 1; return { ok: false as const, code: "provider_error" as const, error: "400", retryable: false, usage: { requests: 1 } }; } };
+  for (let i = 0; i < 3; i++) {
+    if (i > 0) fPmErr.advance(721 * MINUTE);
+    await runOvernightThinkingPass(fPmErr.options({ runner: pmErrRunner, voltaireEnabled: false, preAnswerEnabled: false }));
+  }
+  assert.equal(pmErrCalls, 2, "postmortem provider_error caps at 2 attempts instead of looping every pass");
 });
