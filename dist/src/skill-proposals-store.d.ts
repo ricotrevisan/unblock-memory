@@ -107,9 +107,22 @@ export declare class SkillProposalError extends Error {
     readonly code: SkillProposalErrorCode;
     constructor(code: SkillProposalErrorCode, message: string);
 }
+export declare class SkillProposalValidationError extends SkillProposalError {
+    constructor(message: string);
+}
 export declare const sha256: (text: string | Buffer) => string;
 /** Create or upgrade the table and register `memory_schema('skill_proposals', 1)`. Additive nullable columns stay rollback-safe. */
 export declare function ensureSkillProposalsSchema(db: DatabaseSync): void;
+export declare function validateSkillProposalInput(input: SkillProposalInput): {
+    agentId: string;
+    kind: "description_update" | "pitfall_patch" | "new_skill";
+    skillName: string;
+    skillPath: string;
+    title: string;
+    rationale: string;
+    baseSha256: string | null;
+    nowMs: number;
+};
 /**
  * Insert a `pending` proposal, deduplicated by `(agent_id, kind, skill_name, proposal_hash)` (open twins must also share
  * `skill_path` and `base_sha256`). Competition is scoped to one target file, `(agent_id, kind, skill_name, skill_path)`:

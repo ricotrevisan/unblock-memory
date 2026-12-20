@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.23",
+  "version": "0.31.24",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -2982,6 +2982,11 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Maximum pending maintenance_tasks drained per pass; 0 = unlimited."
+              },
+              "maxTaskAttempts": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Defer a task after this many deterministic model failures on unchanged input. Default 3. Set to 0 for unlimited attempts."
               },
               "maxContextChars": {
                 "type": "integer",

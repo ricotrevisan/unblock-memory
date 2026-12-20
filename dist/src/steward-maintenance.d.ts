@@ -1,4 +1,4 @@
-import type { MaintenanceStatus, MaintenanceTask, TemporalBasis } from "./curation.js";
+import type { CurationStore, MaintenanceStatus, MaintenanceTask, TemporalBasis } from "./curation.js";
 import type { QualityCursor } from "./quality-audit.js";
 import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
@@ -7,6 +7,8 @@ export declare const MAINTENANCE_DEFAULTS: {
     readonly intervalMinutes: 360;
     /** Maximum pending maintenance tasks processed per pass (`0` = unlimited). */
     readonly maxTasksPerRun: 0;
+    /** Deterministic failures on unchanged model input before deferral (`0` = unlimited). */
+    readonly maxTaskAttempts: 3;
     /** Maximum document characters sent to the model per task (`0` = unlimited). */
     readonly maxContextChars: 8000;
     /** Per model call timeout in ms (`0` = unlimited). */
@@ -25,6 +27,7 @@ export type MaintenanceMemoryManager = {
         limit?: number;
         offset?: number;
     }): Promise<MaintenanceTaskWithPresence[]>;
+    recordMaintenanceTaskFailure?: CurationStore["recordTaskFailure"];
     updateMaintenanceTask(params: {
         id: string;
         status: Exclude<MaintenanceStatus, "pending">;
@@ -81,9 +84,10 @@ export type StewardMaintenancePassOptions = {
     qualityAudit?: MaintenanceQualityAuditConfig;
     intervalMinutes?: number;
     maxTasksPerRun?: number;
+    maxTaskAttempts?: number;
     maxContextChars?: number;
     timeoutMs?: number;
-    /** Stop model calls after this many consecutive provider-wide failures (`0` = unlimited). */
+    /** Stop model calls after this many provider failures or timeouts without a success (`0` = unlimited). */
     maxConsecutiveFailures?: number;
     /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
     maxPassMinutes?: number;

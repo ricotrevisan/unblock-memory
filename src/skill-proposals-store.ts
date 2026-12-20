@@ -161,18 +161,25 @@ export class SkillProposalError extends Error {
   }
 }
 
+export class SkillProposalValidationError extends SkillProposalError {
+  constructor(message: string) {
+    super("invalid_input", message);
+    this.name = "SkillProposalValidationError";
+  }
+}
+
 /* ───────────────────────────── Helpers ───────────────────────────── */
 
 export const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 
 function requireText(value: unknown, field: string): string {
-  if (typeof value !== "string" || !value.trim()) throw new SkillProposalError("invalid_input", `Skill proposal ${field} must be a non-empty string`);
+  if (typeof value !== "string" || !value.trim()) throw new SkillProposalValidationError(`Skill proposal ${field} must be a non-empty string`);
   return value.trim();
 }
 
 function requireEnum<T extends string>(value: unknown, allowed: readonly T[], field: string): T {
   if (typeof value !== "string" || !allowed.includes(value as T)) {
-    throw new SkillProposalError("invalid_input", `Skill proposal ${field} must be one of ${allowed.join(", ")}`);
+    throw new SkillProposalValidationError(`Skill proposal ${field} must be one of ${allowed.join(", ")}`);
   }
   return value as T;
 }
@@ -183,7 +190,7 @@ function optionalText(value: unknown): string | null {
 
 function requireNow(value: number | undefined): number {
   const now = value ?? Date.now();
-  if (!Number.isSafeInteger(now) || now < 0) throw new SkillProposalError("invalid_input", "nowMs must be a non-negative integer");
+  if (!Number.isSafeInteger(now) || now < 0) throw new SkillProposalValidationError("nowMs must be a non-negative integer");
   return now;
 }
 
@@ -253,15 +260,7 @@ function quality(metrics: SkillReplayMetrics | null | undefined): number | undef
 
 /* ───────────────────────────── Writes ───────────────────────────── */
 
-/**
- * Insert a `pending` proposal, deduplicated by `(agent_id, kind, skill_name, proposal_hash)` (open twins must also share
- * `skill_path` and `base_sha256`). Competition is scoped to one target file, `(agent_id, kind, skill_name, skill_path)`:
- * a new proposal supersedes older `pending` ones for that same file, unless one of them targets the same live file revision
- * with strictly better replay metrics (then that one is kept). Two skills sharing a name in different roots never compete.
- * `approved` rows are never superseded here: an operator decision outranks a background pass.
- */
-export function upsertSkillProposal(db: DatabaseSync, input: SkillProposalInput): SkillProposalUpsertResult {
-  ensureSkillProposalsSchema(db);
+export function validateSkillProposalInput(input: SkillProposalInput) {
   const agentId = requireText(input.agentId, "agentId");
   const kind = requireEnum(input.kind, SKILL_PROPOSAL_KINDS, "kind");
   const skillName = requireText(input.skillName, "skillName");
@@ -271,25 +270,38 @@ export function upsertSkillProposal(db: DatabaseSync, input: SkillProposalInput)
   const title = requireText(input.title, "title");
   const rationale = requireText(input.rationale, "rationale");
   if (typeof input.proposedContent !== "string" || !input.proposedContent.trim()) {
-    throw new SkillProposalError("invalid_input", "Skill proposal proposedContent must be a non-empty string");
+    throw new SkillProposalValidationError("Skill proposal proposedContent must be a non-empty string");
   }
-  if (basename(skillPath) !== SKILL_FILE_NAME) throw new SkillProposalError("invalid_input", `Skill proposal skillPath must name a ${SKILL_FILE_NAME}`);
+  if (basename(skillPath) !== SKILL_FILE_NAME) throw new SkillProposalValidationError(`Skill proposal skillPath must name a ${SKILL_FILE_NAME}`);
   const baseSha256 = optionalText(input.baseSha256)?.toLowerCase() ?? null;
   if (kind === "new_skill") {
     if (isAbsolute(skillPath) || skillPath.split(/[\\/]/u).some(part => part === "" || part === "." || part === "..")) {
-      throw new SkillProposalError("invalid_input", "new_skill skillPath must be a plain relative <name>/SKILL.md");
+      throw new SkillProposalValidationError("new_skill skillPath must be a plain relative <name>/SKILL.md");
     }
   } else {
-    if (!isAbsolute(skillPath)) throw new SkillProposalError("invalid_input", `${kind} skillPath must be absolute`);
-    if (!baseSha256 || !/^[a-f0-9]{64}$/u.test(baseSha256)) throw new SkillProposalError("invalid_input", `${kind} requires a SHA-256 baseSha256`);
+    if (!isAbsolute(skillPath)) throw new SkillProposalValidationError(`${kind} skillPath must be absolute`);
+    if (!baseSha256 || !/^[a-f0-9]{64}$/u.test(baseSha256)) throw new SkillProposalValidationError(`${kind} requires a SHA-256 baseSha256`);
   }
   if (kind === "description_update" && !optionalText(input.proposedDescription)) {
-    throw new SkillProposalError("invalid_input", "description_update requires proposedDescription");
+    throw new SkillProposalValidationError("description_update requires proposedDescription");
   }
+  const nowMs = requireNow(input.nowMs);
+  return { agentId, kind, skillName, skillPath, title, rationale, baseSha256, nowMs };
+}
+
+/**
+ * Insert a `pending` proposal, deduplicated by `(agent_id, kind, skill_name, proposal_hash)` (open twins must also share
+ * `skill_path` and `base_sha256`). Competition is scoped to one target file, `(agent_id, kind, skill_name, skill_path)`:
+ * a new proposal supersedes older `pending` ones for that same file, unless one of them targets the same live file revision
+ * with strictly better replay metrics (then that one is kept). Two skills sharing a name in different roots never compete.
+ * `approved` rows are never superseded here: an operator decision outranks a background pass.
+ */
+export function upsertSkillProposal(db: DatabaseSync, input: SkillProposalInput): SkillProposalUpsertResult {
+  ensureSkillProposalsSchema(db);
+  const { agentId, kind, skillName, skillPath, title, rationale, baseSha256, nowMs } = validateSkillProposalInput(input);
   const evidenceJson = JSON.stringify(input.evidence ?? {});
   const metricsJson = input.replayMetrics ? JSON.stringify(input.replayMetrics) : null;
   const proposalHash = optionalText(input.proposalHash) ?? skillProposalHash({ ...input, kind, skillName });
-  const nowMs = requireNow(input.nowMs);
 
   return inTransaction(db, () => {
     // An open (pending/approved) twin only counts when it targets the same file revision: a stale-base twin can never

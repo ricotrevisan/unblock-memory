@@ -39,6 +39,7 @@ type StewardMemoryManager = {
     /** `memory-steward fleet-commons --sync`: pull the Fleet Commons feed into this agent's cache and projected collection. */
     syncFleetCommons?(signal?: AbortSignal): Promise<FleetCommonsSyncResult>;
     listMaintenanceTasks?: MaintenanceMemoryManager["listMaintenanceTasks"];
+    recordMaintenanceTaskFailure?: MaintenanceMemoryManager["recordMaintenanceTaskFailure"];
     updateMaintenanceTask?: MaintenanceMemoryManager["updateMaintenanceTask"];
     readFile?: MaintenanceMemoryManager["readFile"];
     auditQuality?: MaintenanceMemoryManager["auditQuality"];

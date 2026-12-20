@@ -12,7 +12,7 @@ import {
   upsertSkillProposal, type SkillSource,
 } from "../src/skill-proposals-store.js";
 import { MAINTENANCE_KIND, runStewardMaintenancePass, type MaintenanceMemoryManager } from "../src/steward-maintenance.js";
-import type { StewardCompleteRequest, StewardCompleteResult, StewardRunner } from "../src/steward-runner.js";
+import type { StewardCompleteRequest, StewardCompleteResult, StewardErrorCode, StewardRunner } from "../src/steward-runner.js";
 import { autoApplySkillProposals, SKILLS_DEFAULTS } from "../src/steward-skills.js";
 import { WorkStore } from "../src/work-store.js";
 
@@ -441,4 +441,125 @@ test("runStewardMaintenancePass resolves stale, dated, evergreen, duplicate, and
   assert.equal(second.auditedPages, 1);
   assert.deepEqual(auditCalls, [{ after: undefined }, { after: { documentId: 42, seq: 3 } }]);
   assert.equal(workStore.get(MAINTENANCE_KIND, "main")?.artifactJson, null, "cursor cleared once done=true");
+});
+
+function maintenanceFixture(t: TestContext) {
+  const dbPath = join(tempDir(t, "maintenance-failures-"), "memory.sqlite");
+  const curation = new CurationStore(dbPath);
+  const workStore = new WorkStore(dbPath);
+  t.after(() => { workStore.close(); curation.close(); });
+  const manager: MaintenanceMemoryManager = {
+    async listMaintenanceTasks(params) { return curation.listTasks(params); },
+    updateMaintenanceTask: params => curation.updateTask(params),
+    recordMaintenanceTaskFailure: params => curation.recordTaskFailure(params),
+    async readFile({ relPath }) { return { text: "unchanged", path: relPath }; },
+  };
+  const add = (path: string) => curation.addTask({
+    type: "exact_duplicate", corpus: "memory", collection: "mem", path, reason: "duplicate",
+  });
+  const options = { agentId: "main", owner: "test", workStore, manager, ignoreDueAt: true };
+  return { curation, add, options, work: () => workStore.get(MAINTENANCE_KIND, "main")! };
+}
+
+function failingRunner(...codes: StewardErrorCode[]): Pick<StewardRunner, "complete"> {
+  return {
+    async complete() {
+      const code = codes.shift();
+      assert.ok(code, "unexpected model call");
+      return { ok: false, code, error: "unspecified", retryable: false, usage: { requests: 1, inputTokens: 8 } };
+    },
+  };
+}
+
+test("maintenance auto-defers unchanged invalid output on pass three and bills nothing on pass four", async t => {
+  const { curation, add, options } = maintenanceFixture(t);
+  const runner = failingRunner("invalid_output", "invalid_output", "invalid_output");
+  for (let pass = 1; pass <= 4; pass++) {
+    const task = add("dup.md"); // Rediscovery refreshes updated_at, including between failed attempts.
+    assert.equal(task.failedAttempts, pass - 1);
+    const result = await runStewardMaintenancePass({ ...options, runner });
+    assert.equal(result.status, "ok");
+    assert.equal(result.deferred, pass === 3 ? 1 : 0);
+    assert.equal(result.modelCalls, pass === 4 ? 0 : 1);
+  }
+  assert.deepEqual(curation.listTasks(), []);
+  assert.equal(curation.listTasks({ status: "deferred" })[0].failedAttempts, 3);
+});
+
+test("maintenance counts only changes visible in the bounded event-time input and honors unlimited attempts", async t => {
+  const { curation, options } = maintenanceFixture(t);
+  curation.addTask({ type: "ambiguous_event_time", corpus: "memory", collection: "mem", path: "date.md", reason: "unknown" });
+  const runner = failingRunner("context_overflow", "budget_exhausted", "invalid_output", "invalid_output", "invalid_output");
+  for (const [text, count] of [["abcd", 1], ["abce", 2], ["abcf", 3], ["abcg", 4], ["bcdg", 1]] as const) {
+    options.manager.readFile = async ({ relPath }) => ({ text, path: relPath });
+    const result = await runStewardMaintenancePass({ ...options, runner, maxContextChars: 3, maxTaskAttempts: 0 });
+    assert.equal(result.status, "ok");
+    assert.equal(curation.listTasks()[0].failedAttempts, count);
+  }
+});
+
+test("maintenance preserves partial progress and backs off repeated timeout and ambiguous provider failures", async t => {
+  const { curation, add, options, work } = maintenanceFixture(t);
+  for (let i = 0; i < 5; i++) add(`dup-${i}.md`);
+  const interval = 360 * 60_000;
+  let now = 1000;
+  const pass = { ...options, maxConsecutiveFailures: 2, now: () => now };
+  const first = await runStewardMaintenancePass({ ...pass, runner: failingRunner("timeout", "timeout") });
+  assert.equal(first.status, "failed");
+  assert.equal(first.reason, "timeout");
+  assert.equal(first.modelCalls, 2);
+  assert.equal(work().strikes, 1);
+  assert.equal(first.nextDueAt, now + interval);
+  assert.deepEqual(curation.listTasks().map(task => task.failedAttempts), [0, 0, 0, 0, 0]);
+
+  now += interval;
+  const stale = curation.addTask({ type: "quality_review", corpus: "memory", collection: "mem", path: "gone.md",
+    reason: "noise", detail: JSON.stringify({ evidence: 1, noise: 1 }) });
+  options.manager.listMaintenanceTasks = async params => curation.listTasks(params).map(task =>
+    task.id === stale.id ? { ...task, indexPresence: "not_present_in_index" } : task);
+  const cursor = { documentId: 42, seq: 3 };
+  options.manager.auditQuality = async ({ after }) => after
+    ? { status: "ok", done: true } : { status: "partial", next: cursor };
+  const qualityAudit = { enabled: true, corpora: ["memory"], minNoise: 0.7, apiKey: "k", timeoutMs: 5000 };
+  const result = await runStewardMaintenancePass({
+    ...pass, qualityAudit, runner: failingRunner("provider_error", "invalid_output", "provider_error"),
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "provider_error");
+  assert.equal(result.modelCalls, 3, "an item fault neither trips nor resets the provider breaker");
+  assert.equal(result.resolved, 1);
+  assert.equal(result.deferred, 0);
+  assert.equal(curation.listTasks({ status: "resolved" })[0].id, stale.id);
+  assert.deepEqual(curation.listTasks().map(task => task.failedAttempts), [0, 0, 0, 0, 1]);
+  assert.deepEqual(result.usage, { requests: 3, inputTokens: 24 });
+  assert.deepEqual(JSON.parse(work().usageJson!), result.usage);
+  assert.deepEqual(JSON.parse(work().artifactJson!), { schemaVersion: 1, auditCursor: cursor });
+  assert.equal(work().strikes, 2);
+  assert.equal(result.nextDueAt, now + interval * 2);
+  assert.equal(work().dueAt, result.nextDueAt);
+
+  const transient = await runStewardMaintenancePass({
+    ...pass, qualityAudit, runner: failingRunner("transient_provider", "transient_provider"),
+  });
+  assert.equal(transient.status, "failed");
+  assert.equal(transient.nextDueAt, now + interval);
+  assert.equal(work().strikes, 2, "a non-strikeable trip preserves prior strikes");
+  assert.equal(work().artifactJson, null, "a tripped pass also commits a finished scan");
+  const recovered = await runStewardMaintenancePass(pass);
+  assert.equal(recovered.status, "ok");
+  assert.equal(work().strikes, 0);
+});
+
+test("maintenance stops immediately on missing credentials without strikes or task failures", async t => {
+  const { curation, add, options, work } = maintenanceFixture(t);
+  add("one.md");
+  add("two.md");
+  const result = await runStewardMaintenancePass({
+    ...options, maxConsecutiveFailures: 0, maxTaskAttempts: 1, runner: failingRunner("missing_credentials"),
+  });
+  assert.equal(result.status, "failed");
+  assert.equal(result.reason, "missing_credentials");
+  assert.equal(result.modelCalls, 1);
+  assert.equal(work().strikes, 0);
+  assert.deepEqual(curation.listTasks().map(task => task.failedAttempts), [0, 0]);
 });

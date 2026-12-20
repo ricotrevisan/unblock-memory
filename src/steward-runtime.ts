@@ -104,6 +104,7 @@ type StewardMemoryManager = {
   /** `memory-steward fleet-commons --sync`: pull the Fleet Commons feed into this agent's cache and projected collection. */
   syncFleetCommons?(signal?: AbortSignal): Promise<FleetCommonsSyncResult>;
   listMaintenanceTasks?: MaintenanceMemoryManager["listMaintenanceTasks"];
+  recordMaintenanceTaskFailure?: MaintenanceMemoryManager["recordMaintenanceTaskFailure"];
   updateMaintenanceTask?: MaintenanceMemoryManager["updateMaintenanceTask"];
   readFile?: MaintenanceMemoryManager["readFile"];
   auditQuality?: MaintenanceMemoryManager["auditQuality"];
@@ -598,6 +599,9 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         if (!manager.listMaintenanceTasks || !manager.updateMaintenanceTask || !manager.readFile) break;
         const maintenanceManager: MaintenanceMemoryManager = {
           listMaintenanceTasks: params => manager.listMaintenanceTasks!(params),
+          ...(manager.recordMaintenanceTaskFailure
+            ? { recordMaintenanceTaskFailure: params => manager.recordMaintenanceTaskFailure!(params) }
+            : {}),
           updateMaintenanceTask: params => manager.updateMaintenanceTask!(params),
           readFile: params => manager.readFile!(params),
           ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality!(params) } : {}),
@@ -623,6 +627,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
           } : {}),
           intervalMinutes: maintenance.intervalMinutes,
           maxTasksPerRun: maintenance.maxTasksPerRun,
+          maxTaskAttempts: maintenance.maxTaskAttempts,
           maxContextChars: maintenance.maxContextChars,
           timeoutMs: maintenance.timeoutMs,
           autoAuditQuality: maintenance.autoAuditQuality,
@@ -1280,6 +1285,9 @@ export function registerStewardCli(
             : undefined;
           const maintenanceManager: MaintenanceMemoryManager = {
             listMaintenanceTasks: params => manager.listMaintenanceTasks!(params),
+            ...(manager.recordMaintenanceTaskFailure
+              ? { recordMaintenanceTaskFailure: params => manager.recordMaintenanceTaskFailure!(params) }
+              : {}),
             updateMaintenanceTask: params => manager.updateMaintenanceTask!(params),
             readFile: params => manager.readFile!(params),
             ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality!(params) } : {}),
@@ -1305,6 +1313,7 @@ export function registerStewardCli(
               } : {}),
               intervalMinutes: options.config.maintenance.intervalMinutes,
               maxTasksPerRun: options.config.maintenance.maxTasksPerRun,
+              maxTaskAttempts: options.config.maintenance.maxTaskAttempts,
               maxContextChars: options.config.maintenance.maxContextChars,
               timeoutMs: options.config.maintenance.timeoutMs,
               autoAuditQuality: options.config.maintenance.autoAuditQuality,

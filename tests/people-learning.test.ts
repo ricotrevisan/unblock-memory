@@ -364,6 +364,52 @@ function receiptFor(manifest: ReviewManifest): LearningReceipt {
     sourceGapReviews: [], analysis: { status: "not_approved", reason: "No external approval; local review only" }, changes: [], executionFollowups: [] };
 }
 
+test("review timestamps preserve completed assertions across inventory and checkpoint, while scope edits append", t => {
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  f.add("dm", "workspace", "direct");
+  const ledger = new PeopleLearningStore(join(f.root, "assertions.sqlite"), "alpha");
+  t.after(() => ledger.close());
+  const now = Date.parse("2026-11-16T05:00:00Z");
+  const { manifest, manifestRevision: revision } = ledger.begin(f.inventory("weekly"));
+  const receipt = { ...receiptFor(manifest), manifestRevision: revision };
+  assert.equal(ledger.checkpoint(manifest.id, receipt, now).status, "complete");
+
+  const dossier = f.people.getDossier(f.a)!.dossier;
+  const claim = dossier.sections[0]!.claims[0]!;
+  claim.reviewedAt = "2026-11-15T12:00:00Z";
+  f.people.replaceDossier(f.a, "Rechecked original instruction", dossier);
+  const restamped = f.inventory("weekly");
+  const original = manifest.assertions.find(a => a.claim)!;
+  assert.equal(restamped.assertions.find(a => a.id === original.id)?.claim?.reviewedAt, claim.reviewedAt);
+  const checkUnchanged = () => {
+    const run = ledger.get(manifest.id)!;
+    assert.equal(run.status, "complete");
+    assert.equal(run.manifestRevision, revision);
+    assert.deepEqual(run.manifest, manifest);
+  };
+  ledger.begin(restamped);
+  checkUnchanged();
+  const checked = ledger.checkpoint(manifest.id, receipt, now + 1, undefined, undefined, revision, {
+    collectAssertions: () => restamped.assertions,
+    beforeManifestCommit: () => assert.fail("timestamp-only changes must not refresh the manifest"),
+  });
+  assert.equal(checked.status, "complete");
+  assert.equal(checked.manifestRevision, revision);
+  checkUnchanged();
+
+  claim.scope = "All editing requests";
+  f.people.replaceDossier(f.a, "Broadened instruction", dossier);
+  const edited = f.inventory("weekly");
+  const added = edited.assertions.find(a => a.claim)!;
+  assert.notEqual(added.id, original.id);
+  const expanded = ledger.checkpoint(manifest.id, receipt, now + 2, undefined, undefined, revision, {
+    collectAssertions: () => [...edited.assertions, { ...added, claim: { ...claim, reviewedAt: "2026-11-16T01:00:00Z" } }],
+  });
+  assert.equal(expanded.status, "partial");
+  assert.notEqual(expanded.manifestRevision, revision);
+  assert.deepEqual(ledger.get(manifest.id)!.manifest.assertions, [...manifest.assertions, added]);
+});
+
 test("pending or stale native projections stay incomplete until the host rebuilds them", t => {
   const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
   f.add("pending", "workspace", "direct");

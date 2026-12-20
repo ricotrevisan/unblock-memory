@@ -4,7 +4,7 @@ import type { QMDStore } from "@unblocklabs/qmd";
 import { type AnalysisRunner, type MemoryAnalysisSummary, type MemoryClusterDetail, type MemoryClusterList, type MemoryClusterSort, type MemoryReclusterOptions } from "./analysis.js";
 import type { CorpusMemorySearchResult, CorpusSearchOptions, MemoryEmbeddingProbeResult, MemoryProviderStatus, MemoryReadCursor, MemoryReadResult, MemoryRequestContext, MemorySearchManagerContract, MemorySyncParams } from "./contracts.js";
 import type { ChatType } from "./config.js";
-import { type MaintenanceStatus, type MaintenanceTask, type TemporalBasis } from "./curation.js";
+import { CurationStore, type MaintenanceStatus, type MaintenanceTask, type TemporalBasis } from "./curation.js";
 import { type SessionSyncResult, type SessionSyncWorkerTracker } from "./session-sync.js";
 import { type IndexedSession, type SessionManifest } from "./session-sync-state.js";
 import { type SessionMetadata } from "./session-projector.js";
@@ -393,6 +393,10 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
     } | {
         status: "unavailable";
     }>;
+    recordMaintenanceTaskFailure(params: Parameters<CurationStore["recordTaskFailure"]>[0]): {
+        failedAttempts: number;
+        deferred: boolean;
+    } | undefined;
     updateMaintenanceTask(params: {
         id: string;
         status: Exclude<MaintenanceStatus, "pending">;

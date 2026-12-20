@@ -99,7 +99,7 @@ test("config defaults, nested overrides and strict boundaries", () => {
       autoApplyEnabled: true, autoApplyKinds: ["description_update", "pitfall_patch", "new_skill"], autoApplyMaxPerRun: 0,
     },
     maintenance: {
-      enabled: true, intervalMinutes: 360, maxTasksPerRun: 0, maxContextChars: 8000, timeoutMs: 0,
+      enabled: true, intervalMinutes: 360, maxTasksPerRun: 0, maxTaskAttempts: 3, maxContextChars: 8000, timeoutMs: 0,
       autoAuditQuality: true, auditMaxPagesPerRun: 5,
     },
   });

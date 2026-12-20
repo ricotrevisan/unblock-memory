@@ -449,6 +449,30 @@ test("runner failures: invalid output strikes toward quarantine, missing credent
   assert.equal(store.list(PEOPLE_SHADOW_KIND).filter(item => item.status === "quarantined").length, 2);
 });
 
+for (const [fault, expectedCalls] of [["timeout", 2], ["invalid_output", 4], ["schema_invalid", 4]] as const) {
+  test(`alternating ${fault} and provider_error trips the breaker before exhausting the queue`, async t => {
+    const f = await fixture();
+    t.after(f.cleanup);
+    const store = new WorkStore(f.dbPath);
+    t.after(() => store.close());
+    let calls = 0;
+    const runner: CompleteRunner = {
+      async complete<T>(): Promise<StewardCompleteResult<T>> {
+        const code = ++calls % 2 ? fault : "provider_error";
+        if (code === "schema_invalid") return { ok: true, data: {} as T, backend: "responses_api", usage: { requests: 1 } };
+        return { ok: false, code, error: code, retryable: false, usage: { requests: 1 } };
+      },
+    };
+    const result = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner,
+      owner: "o", maxStrikes: 1, maxConsecutiveFailures: 2 });
+    assert.equal(calls, expectedCalls);
+    assert.equal(result.rejected, fault === "schema_invalid" ? 2 : 0);
+    const items = store.list(PEOPLE_SHADOW_KIND);
+    assert.equal(items.filter(item => item.status === "quarantined" && item.strikes === 1).length, expectedCalls);
+    assert.equal(items.filter(item => item.status === "pending" && item.strikes === 0).length, 5 - expectedCalls);
+  });
+}
+
 test("usage accumulates on the row across failed and successful attempts", async t => {
   const f = await fixture();
   t.after(f.cleanup);

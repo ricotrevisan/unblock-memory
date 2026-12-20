@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { ensureMemoryCrystalsSchema } from "../src/memory-crystals.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import { openRecallLedger } from "../src/recall-ledger.js";
-import { listSkillProposals, readSkillDescription, sha256 } from "../src/skill-proposals-store.js";
+import { ensureSkillProposalsSchema, listSkillProposals, readSkillDescription, sha256, SkillProposalValidationError, upsertSkillProposal } from "../src/skill-proposals-store.js";
 import { ensureOvernightThinkingSchema } from "../src/steward-overnight.js";
 import type { StewardCompleteRequest, StewardCompleteResult, StewardRunner } from "../src/steward-runner.js";
 import {
@@ -368,6 +368,95 @@ test("a full pass with every phase leaves every live SKILL.md byte-for-byte unch
   assert.ok(listSkillProposals(f.db, { agentId: AGENT }).every(proposal => proposal.status === "pending"));
   assert.deepEqual(f.live(), before);
   assert.equal(result.usage?.requests, 3);
+});
+
+test("a readable NOTSKILL.md with missed activations is excluded before inference", async t => {
+  const f = fixture(t);
+  const path = join(f.root, "NOTSKILL.md");
+  writeFileSync(path, DEPLOY);
+  f.catalog[0]!.path = path;
+  seedMissedActivations({ ...f, skillPath: path });
+  const { runner, calls } = fakeRunner({ description: decline });
+  const result = await runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true }));
+  assert.equal(result.status, "ok");
+  assert.equal(result.modelCalls, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("an unsupported proposal schema fails before the first description call", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  ensureSkillProposalsSchema(f.db);
+  f.db.exec("UPDATE memory_schema SET version=999 WHERE component='skill_proposals'");
+  const { runner, calls } = fakeRunner({ description: decline });
+  const result = await runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true }));
+  assert.equal(result.status, "failed");
+  assert.match(result.reason, /Unsupported skill_proposals schema version/u);
+  assert.equal(result.modelCalls, 0);
+  assert.equal(calls.length, 0);
+});
+
+test("an invalid draft is rejected at construction and its evidence stays attempted", async t => {
+  const f = fixture(t);
+  f.route("hurt-1", "rk1", [f.skillPath]);
+  f.outcome("o1", f.skillPath, "hurt", "rk1");
+  const { runner } = fakeRunner({ pitfall: () => {
+    f.catalog[0]!.name = " "; // Invalidate the admitted entry while inference is in flight.
+    return { shouldPatch: true, rationale: "r", pitfalls: [{ text: "Check migrations", evidenceIds: ["outcome:o1"] }] };
+  } });
+  const options = f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1 });
+  const result = await runStewardSkillsPass(options);
+  assert.equal(result.status, "ok");
+  assert.deepEqual(result.rejected, [{ kind: "pitfall_patch", skillName: " ", reason: "invalid_input" }]);
+  assert.deepEqual(result.proposals, []);
+  f.catalog[0]!.name = "deploy";
+  assert.equal((await runStewardSkillsPass(options)).modelCalls, 0);
+});
+
+function siblingDrafts(f: ReturnType<typeof fixture>) {
+  for (const id of ["one", "two", "three"]) {
+    f.crystal(id, { title: `Invoice reconciliation ${id}`, summary: "Month-end accounting steps", corpora: ["memory"] });
+  }
+  let n = 0;
+  const { runner } = fakeRunner({ new_skill: req => ({ ...RELEASE_DRAFT(req), name: `procedure-${++n}` }) });
+  return f.options({ runner, enableNewSkills: true, maxNewSkillsPerRun: 0 });
+}
+
+test("draft validation after supersession restores the pending row and commits siblings and all attempts", async t => {
+  const f = fixture(t);
+  const options = siblingDrafts(f);
+  const old = upsertSkillProposal(f.db, { agentId: AGENT, kind: "new_skill", skillName: "procedure-2",
+    skillPath: "procedure-2/SKILL.md", title: "Original", rationale: "Earlier evidence", proposedContent: "# Original" });
+  f.db.function("invalid_draft", () => { throw new SkillProposalValidationError("private draft text"); });
+  f.db.exec(`CREATE TEMP TRIGGER invalid_draft AFTER UPDATE OF status ON skill_proposals
+    WHEN NEW.status='superseded' BEGIN SELECT invalid_draft(); END`);
+  const result = await runStewardSkillsPass(options);
+  assert.equal(result.status, "ok", JSON.stringify(result));
+  assert.deepEqual(result.errors, ["new_skill:procedure-2:invalid_input"]);
+  assert.deepEqual(result.proposals.map(p => p.skillName), ["procedure-1", "procedure-3"]);
+  const rows = listSkillProposals(f.db, { agentId: AGENT });
+  assert.equal(rows.length, 3);
+  assert.equal(rows.find(p => p.id === old.proposal.id)?.status, "pending");
+  const repeat = await runStewardSkillsPass(options);
+  assert.equal(repeat.status, "ok");
+  assert.equal(repeat.modelCalls, 0);
+});
+
+test("SQLite failure rolls back sibling proposals and leaves every attempted digest retryable", async t => {
+  const f = fixture(t);
+  const options = siblingDrafts(f);
+  ensureSkillProposalsSchema(f.db);
+  f.db.exec(`CREATE TRIGGER fail_insert BEFORE INSERT ON skill_proposals
+    WHEN NEW.skill_name='procedure-2' BEGIN SELECT RAISE(ABORT, 'insert failed'); END`);
+  const result = await runStewardSkillsPass(options);
+  assert.equal(result.status, "failed");
+  assert.match(result.reason, /insert failed/u);
+  assert.deepEqual(listSkillProposals(f.db, { agentId: AGENT }), []);
+  f.db.exec("DROP TRIGGER fail_insert");
+  const retry = await runStewardSkillsPass(options);
+  assert.equal(retry.status, "ok");
+  assert.equal(retry.modelCalls, 3);
+  assert.equal(retry.newSkills, 3);
 });
 
 test("per-phase caps are configurable and 0 means unlimited", async t => {

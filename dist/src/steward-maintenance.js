@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
-import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import { claimStewardRun, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseScheduledAttempt, scheduledRetryDueAt, } from "./steward-pass.js";
 import { isProviderWideFailure } from "./steward-runner.js";
 // Loaded by plain-Node workers and OODA: keep this module free of `openclaw`.
 export const MAINTENANCE_KIND = "steward_maintenance";
@@ -11,6 +12,8 @@ export const MAINTENANCE_DEFAULTS = {
     intervalMinutes: 360,
     /** Maximum pending maintenance tasks processed per pass (`0` = unlimited). */
     maxTasksPerRun: 0,
+    /** Deterministic failures on unchanged model input before deferral (`0` = unlimited). */
+    maxTaskAttempts: 3,
     /** Maximum document characters sent to the model per task (`0` = unlimited). */
     maxContextChars: 8000,
     /** Per model call timeout in ms (`0` = unlimited). */
@@ -97,10 +100,11 @@ Never assume you should edit or delete source files or session projections; your
 - Return decision="resolve" with a concise diagnostic note if it is confirmed ingestion noise, double-encoded message text, or empty scaffolding (note whether it's harmless noise vs an upstream ingestion quirk).
 - Return decision="defer" only when context is genuinely insufficient to classify.`;
 export async function runStewardMaintenancePass(options) {
-    const { agentId, workStore, manager, runner, qualityAudit, intervalMinutes = MAINTENANCE_DEFAULTS.intervalMinutes, maxTasksPerRun = MAINTENANCE_DEFAULTS.maxTasksPerRun, maxContextChars = MAINTENANCE_DEFAULTS.maxContextChars, timeoutMs = MAINTENANCE_DEFAULTS.timeoutMs, autoAuditQuality = MAINTENANCE_DEFAULTS.autoAuditQuality, auditMaxPagesPerRun = MAINTENANCE_DEFAULTS.auditMaxPagesPerRun, leaseMs = DEFAULTS.steward.leaseMs, heartbeatMs = Math.max(1, Math.floor(leaseMs / 3)), now = Date.now, } = options;
+    const { agentId, workStore, manager, runner, qualityAudit, intervalMinutes = MAINTENANCE_DEFAULTS.intervalMinutes, maxTasksPerRun = MAINTENANCE_DEFAULTS.maxTasksPerRun, maxTaskAttempts = MAINTENANCE_DEFAULTS.maxTaskAttempts, maxContextChars = MAINTENANCE_DEFAULTS.maxContextChars, timeoutMs = MAINTENANCE_DEFAULTS.timeoutMs, autoAuditQuality = MAINTENANCE_DEFAULTS.autoAuditQuality, auditMaxPagesPerRun = MAINTENANCE_DEFAULTS.auditMaxPagesPerRun, leaseMs = DEFAULTS.steward.leaseMs, heartbeatMs = Math.max(1, Math.floor(leaseMs / 3)), now = Date.now, } = options;
     for (const [name, value, min] of [
         ["intervalMinutes", intervalMinutes, 1],
         ["maxTasksPerRun", maxTasksPerRun, 0],
+        ["maxTaskAttempts", maxTaskAttempts, 0],
         ["maxContextChars", maxContextChars, 0],
         ["timeoutMs", timeoutMs, 0],
         ["auditMaxPagesPerRun", auditMaxPagesPerRun, 0],
@@ -139,7 +143,8 @@ export async function runStewardMaintenancePass(options) {
     if (options.signal?.aborted)
         return makeResult("aborted");
     const startedAt = now();
-    const targetDueAt = startedAt + intervalMinutes * MINUTE_MS;
+    const intervalMs = intervalMinutes * MINUTE_MS;
+    const targetDueAt = startedAt + intervalMs;
     const key = { kind: MAINTENANCE_KIND, scope: agentId, mode: "run" };
     let claim;
     const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs, now });
@@ -156,6 +161,7 @@ export async function runStewardMaintenancePass(options) {
             return makeResult(run.status);
         }
         const held = claim = run.claim;
+        const priorStrikes = workStore.get(held.kind, held.scope)?.strikes ?? 0;
         fence.startHeartbeat(held);
         const prior = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
         let auditCursor = prior !== undefined && Value.Check(WATERMARK, prior) ? prior.auditCursor : undefined;
@@ -199,23 +205,10 @@ export async function runStewardMaintenancePass(options) {
         }
         // Phase 2: Drain pending maintenance_tasks (deterministic stale cleanup + model-backed triage/dating).
         const tasks = await abortable(manager.listMaintenanceTasks({ status: "pending", limit: maxTasksPerRun }), signal);
-        let modelUnavailable = false;
+        let breakerTrip;
         let consecutiveProviderFailures = 0;
         const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
         const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
-        const recordModelFailure = (code, detail) => {
-            if (code === "missing_credentials" || code === "auth_denied") {
-                modelUnavailable = true;
-            }
-            else if (isProviderWideFailure(code, detail)) {
-                consecutiveProviderFailures++;
-                if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
-                    modelUnavailable = true;
-            }
-            else {
-                consecutiveProviderFailures = 0;
-            }
-        };
         for (const task of tasks) {
             signal.throwIfAborted();
             tasksExamined += 1;
@@ -232,7 +225,7 @@ export async function runStewardMaintenancePass(options) {
                     irrelevant += 1;
                 continue;
             }
-            if (!runner || modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs))
+            if (!runner || breakerTrip || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs))
                 continue;
             const detailMeta = task.type === "quality_review" ? parseQualityDetail(task.detail) : {};
             const virtualPath = `qmd://${task.collection}/${task.path}`;
@@ -254,10 +247,10 @@ export async function runStewardMaintenancePass(options) {
                 errors.push(`read:${task.id}:${redactSecrets(error instanceof Error ? error.message : String(error))}`);
                 continue;
             }
-            if (readResult.status === "not_found") {
+            if (readResult.status !== undefined && readResult.status !== "ok") {
                 // Never permanently close a task on a read miss: config drift, transient realpath errors, or index rebuilds can
                 // return not_found for live data. Only authoritative `indexPresence === "not_present_in_index"` auto-closes.
-                errors.push(`read_not_found:${task.id}`);
+                errors.push(readResult.status === "not_found" ? `read_not_found:${task.id}` : `read_error:${task.id}`);
                 continue;
             }
             const excerpt = clipText(readResult.text || detailMeta.excerpt || "", maxContextChars);
@@ -271,85 +264,77 @@ export async function runStewardMaintenancePass(options) {
                 task.detail ? `Detail: ${clipText(task.detail, maxContextChars)}` : undefined,
                 `\nDocument excerpt (${virtualPath}, starting at line ${fromLine}):\n${excerpt}`,
             ].filter(Boolean).join("\n");
-            if (task.type === "ambiguous_event_time") {
-                const completion = await abortable(runner.complete({
-                    purpose: `${MAINTENANCE_KIND}:ambiguous_event_time`,
-                    schema: AMBIGUOUS_TIME_SCHEMA,
-                    systemPrompt: AMBIGUOUS_TIME_SYSTEM,
-                    userPrompt: taskHeader,
-                    timeoutMs,
-                    signal,
-                }), signal);
-                usage = mergeCompletionUsage(usage, completion.usage);
-                modelCalls += 1;
-                if (!completion.ok) {
-                    signal.throwIfAborted();
-                    errors.push(`ambiguous_event_time:${task.id}:${completion.code}`);
-                    recordModelFailure(completion.code, completion.error);
-                    continue;
-                }
-                consecutiveProviderFailures = 0;
-                const v = completion.data;
-                const note = sanitizeNote(v.note, "auto-triaged by Steward maintenance consumer");
-                if (v.decision === "resolve") {
-                    const validTime = typeof v.eventTime === "string" && Number.isFinite(Date.parse(v.eventTime));
-                    const evidence = v.evidence ? sanitizeNote(v.evidence, "") : "";
-                    const scope = v.scope ?? (task.contentFingerprint ? "chunk" : "document");
-                    const canAnnotate = validTime && evidence.length > 0 && (scope === "document" || Boolean(task.contentFingerprint));
-                    if (canAnnotate) {
-                        manager.updateMaintenanceTask({
-                            id: task.id,
-                            status: "resolved",
-                            note,
-                            annotation: {
-                                scope,
-                                eventTime: v.eventTime,
-                                basis: v.basis ?? "agent_verified",
-                                evidence,
-                            },
-                        });
-                        resolved += 1;
-                        annotationsWritten += 1;
-                    }
-                    else {
-                        manager.updateMaintenanceTask({
-                            id: task.id,
-                            status: "deferred",
-                            note: sanitizeNote(`${note} (deferred: model did not provide a valid ISO timestamp + evidence)`, "deferred: invalid timestamp"),
-                        });
-                        deferred += 1;
-                    }
-                }
-                else {
-                    const nextStatus = statusFromDecision(v.decision);
-                    manager.updateMaintenanceTask({ id: task.id, status: nextStatus, note });
-                    if (nextStatus === "irrelevant")
-                        irrelevant += 1;
-                    else
-                        deferred += 1;
-                }
-                continue;
-            }
-            // exact_duplicate or quality_review
+            const schema = task.type === "ambiguous_event_time" ? AMBIGUOUS_TIME_SCHEMA : TRIAGE_VERDICT_SCHEMA;
+            const systemPrompt = task.type === "ambiguous_event_time" ? AMBIGUOUS_TIME_SYSTEM
+                : task.type === "exact_duplicate" ? DUPLICATE_SYSTEM : QUALITY_REVIEW_SYSTEM;
             const completion = await abortable(runner.complete({
                 purpose: `${MAINTENANCE_KIND}:${task.type}`,
-                schema: TRIAGE_VERDICT_SCHEMA,
-                systemPrompt: task.type === "exact_duplicate" ? DUPLICATE_SYSTEM : QUALITY_REVIEW_SYSTEM,
+                schema,
+                systemPrompt,
                 userPrompt: taskHeader,
                 timeoutMs,
                 signal,
             }), signal);
             usage = mergeCompletionUsage(usage, completion.usage);
             modelCalls += 1;
+            signal.throwIfAborted();
             if (!completion.ok) {
-                signal.throwIfAborted();
-                errors.push(`${task.type}:${task.id}:${completion.code}`);
-                recordModelFailure(completion.code, completion.error);
+                const { code } = completion;
+                errors.push(`${task.type}:${task.id}:${code}`);
+                if (code === "invalid_output" || code === "context_overflow" || code === "budget_exhausted") {
+                    // Hash the exact bounded prompt and schema so rediscovery timestamps never restart the allowance.
+                    const inputRevision = createHash("sha256")
+                        .update(JSON.stringify([task.contentFingerprint, systemPrompt, schema, taskHeader])).digest("hex");
+                    const failure = manager.recordMaintenanceTaskFailure?.({
+                        id: task.id, inputRevision, maxAttempts: maxTaskAttempts, note: code,
+                    });
+                    if (failure?.deferred)
+                        deferred += 1;
+                }
+                else if (code === "missing_credentials" || code === "auth_denied") {
+                    breakerTrip = code;
+                }
+                else if (code === "timeout" || code === "provider_error" || isProviderWideFailure(code, completion.error)) {
+                    consecutiveProviderFailures += 1;
+                    if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                        breakerTrip = code;
+                }
                 continue;
             }
             consecutiveProviderFailures = 0;
-            const nextStatus = statusFromDecision(completion.data.decision);
-            const note = sanitizeNote(completion.data.note, "auto-triaged by Steward maintenance consumer");
+            const v = completion.data;
+            const note = sanitizeNote(v.note, "auto-triaged by Steward maintenance consumer");
+            if (task.type === "ambiguous_event_time" && v.decision === "resolve") {
+                const validTime = typeof v.eventTime === "string" && Number.isFinite(Date.parse(v.eventTime));
+                const evidence = v.evidence ? sanitizeNote(v.evidence, "") : "";
+                const scope = v.scope ?? (task.contentFingerprint ? "chunk" : "document");
+                const canAnnotate = validTime && evidence.length > 0 && (scope === "document" || Boolean(task.contentFingerprint));
+                if (canAnnotate) {
+                    manager.updateMaintenanceTask({
+                        id: task.id,
+                        status: "resolved",
+                        note,
+                        annotation: {
+                            scope,
+                            eventTime: v.eventTime,
+                            basis: v.basis ?? "agent_verified",
+                            evidence,
+                        },
+                    });
+                    resolved += 1;
+                    annotationsWritten += 1;
+                }
+                else {
+                    manager.updateMaintenanceTask({
+                        id: task.id,
+                        status: "deferred",
+                        note: sanitizeNote(`${note} (deferred: model did not provide a valid ISO timestamp + evidence)`, "deferred: invalid timestamp"),
+                    });
+                    deferred += 1;
+                }
+                continue;
+            }
+            const nextStatus = statusFromDecision(v.decision);
             manager.updateMaintenanceTask({ id: task.id, status: nextStatus, note });
             if (nextStatus === "resolved")
                 resolved += 1;
@@ -360,12 +345,18 @@ export async function runStewardMaintenancePass(options) {
         }
         signal.throwIfAborted();
         const committedAt = now();
+        const strikes = breakerTrip ? priorStrikes + Number(isStrikeableScheduledFailure(breakerTrip)) : 0;
+        // The default six-hour retry cap would flatten backoff at the normal maintenance interval.
+        const dueAt = strikes > priorStrikes
+            ? Math.max(targetDueAt, scheduledRetryDueAt(committedAt, intervalMs, priorStrikes, Math.max(6 * 60 * MINUTE_MS, intervalMs * 4)))
+            : targetDueAt;
         const watermark = {
             schemaVersion: 1,
             ...(auditCursor ? { auditCursor } : {}),
         };
         workStore.commitWithDomain(held, {
-            nextDueAt: targetDueAt,
+            nextDueAt: dueAt,
+            strikes,
             keepArtifact: Boolean(auditCursor),
             usageJson: usage && JSON.stringify(usage),
             now: committedAt,
@@ -374,8 +365,8 @@ export async function runStewardMaintenancePass(options) {
                 workStore.stageArtifact(held, { stage: "cursor", artifactJson: JSON.stringify(watermark), now: committedAt });
             }
         });
-        nextDueAt = targetDueAt;
-        return makeResult("ok");
+        nextDueAt = dueAt;
+        return breakerTrip ? makeResult("failed", breakerTrip) : makeResult("ok");
     }
     catch (error) {
         if (fence.lost(error))

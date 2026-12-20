@@ -28,6 +28,7 @@ export type MaintenanceTask = {
     contentFingerprint: string;
     detail: string | null;
     resolutionNote: string | null;
+    failedAttempts: number;
     status: MaintenanceStatus;
     createdAt: string;
     updatedAt: string;
@@ -62,6 +63,15 @@ export declare class CurationStore {
         limit?: number;
         offset?: number;
     }): MaintenanceTask[];
+    recordTaskFailure(params: {
+        id: string;
+        inputRevision: string;
+        maxAttempts: number;
+        note: string;
+    }): {
+        failedAttempts: number;
+        deferred: boolean;
+    } | undefined;
     updateTask(params: {
         id: string;
         status: Exclude<MaintenanceStatus, "pending">;

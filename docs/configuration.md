@@ -1603,6 +1603,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.maintenance.enabled` | `true` | Starts the autonomous background `maintenance_tasks` drainer + incremental `quality_audit` pass |
 | `steward.maintenance.intervalMinutes` | `360` | `>= 1` minutes between scheduled maintenance passes |
 | `steward.maintenance.maxTasksPerRun` | `0` | `>= 0` pending maintenance tasks drained per pass (`0` = unlimited) |
+| `steward.maintenance.maxTaskAttempts` | `3` | `>= 0` deterministic model failures (`invalid_output`, `context_overflow`, `budget_exhausted`) on unchanged input before a pending task auto-defers (`0` = unlimited) |
 | `steward.maintenance.maxContextChars` | `8000` | `>= 0` document excerpt chars sent to the model per task (`0` = unlimited) |
 | `steward.maintenance.timeoutMs` | `0` | `>= 0` ms per model call (`0` = unlimited) |
 | `steward.maintenance.autoAuditQuality` | `true` | Run incremental `quality_audit` pages before draining `maintenance_tasks` when `qualityAudit.enabled` and decision credentials exist |

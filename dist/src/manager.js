@@ -1726,6 +1726,9 @@ export class QmdMemoryManager {
             this.#qualityAuditRunning = false;
         }
     }
+    recordMaintenanceTaskFailure(params) {
+        return this.#getCuration().recordTaskFailure(params);
+    }
     updateMaintenanceTask(params) {
         return this.#getCuration().updateTask(params);
     }

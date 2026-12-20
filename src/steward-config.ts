@@ -741,6 +741,7 @@ function resolveMaintenance(value: unknown): StewardMaintenanceConfig {
     enabled: f.bool("enabled"),
     intervalMinutes: f.int("intervalMinutes", 1),
     maxTasksPerRun: f.int("maxTasksPerRun"),
+    maxTaskAttempts: f.int("maxTaskAttempts"),
     maxContextChars: f.int("maxContextChars"),
     timeoutMs: f.int("timeoutMs"),
     autoAuditQuality: f.bool("autoAuditQuality"),

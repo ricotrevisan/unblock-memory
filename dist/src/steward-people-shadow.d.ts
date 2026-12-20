@@ -163,7 +163,7 @@ export type PeopleShadowPassOptions = {
     timeoutMs?: number;
     /** Maximum model calls this pass; `0` or omitted = unlimited. */
     maxItems?: number;
-    /** Stop the pass after this many consecutive provider/item failures (`0` = unlimited). */
+    /** Limit ambiguous provider failures and distinct person timeouts between valid completions (`0` = unlimited). */
     maxConsecutiveFailures?: number;
     /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
     maxPassMinutes?: number;

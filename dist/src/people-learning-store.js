@@ -85,6 +85,18 @@ function isSupersededAnalysis(existing, incoming) {
         return true;
     return existing.basis === incoming.basis && existing.status === "complete" && incoming.status !== "complete";
 }
+// A review timestamp can change without changing the assertion ID. Keep the first snapshot for each ID.
+function appendNewAssertions(existing, incoming) {
+    const seen = new Set(existing.map(a => a.id));
+    const merged = [...existing];
+    for (const assertion of incoming) {
+        if (seen.has(assertion.id))
+            continue;
+        seen.add(assertion.id);
+        merged.push(assertion);
+    }
+    return merged;
+}
 /**
  * Re-inventory of a stored run: union of sessions, roster session ids and assertions, keeping the original
  * `createdAt`; sessions no longer readable become source gaps. Drops `refreshedAt` (stamped only on change).
@@ -104,7 +116,7 @@ function mergeManifests(prior, manifest) {
             const old = priorRosterById.get(person.personId);
             return [person.personId, { ...person, sessionIds: [...new Set([...(old?.sessionIds ?? []), ...person.sessionIds])] }];
         })).values()];
-    const assertions = [...new Map([...prior.assertions, ...manifest.assertions].map(a => [a.id, a])).values()];
+    const assertions = appendNewAssertions(prior.assertions, manifest.assertions);
     const { refreshedAt: _incomingRefresh, ...incoming } = manifest;
     return {
         ...incoming,
@@ -549,8 +561,8 @@ export class PeopleLearningStore {
         if (!options.collectAssertions)
             return undefined;
         const discovered = options.collectAssertions(run.manifest);
-        const mergedAssertions = [...new Map([...run.manifest.assertions, ...discovered].map(a => [a.id, a])).values()];
-        if (jsonHash(mergedAssertions) === jsonHash(run.manifest.assertions))
+        const mergedAssertions = appendNewAssertions(run.manifest.assertions, discovered);
+        if (mergedAssertions.length === run.manifest.assertions.length)
             return undefined;
         const nextManifest = {
             ...run.manifest,

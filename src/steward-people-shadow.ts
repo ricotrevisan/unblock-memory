@@ -259,7 +259,7 @@ export type PeopleShadowPassOptions = {
   timeoutMs?: number;
   /** Maximum model calls this pass; `0` or omitted = unlimited. */
   maxItems?: number;
-  /** Stop the pass after this many consecutive provider/item failures (`0` = unlimited). */
+  /** Limit ambiguous provider failures and distinct person timeouts between valid completions (`0` = unlimited). */
   maxConsecutiveFailures?: number;
   /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
   maxPassMinutes?: number;
@@ -1320,9 +1320,10 @@ type PassContext = {
   startedAt: number;
   /** Cooperative pass budget in ms (`0` = unlimited). */
   maxPassMs: number;
-  /** Consecutive non-systemic failure breaker (`0` = unlimited). */
+  /** Provider error and per-person timeout breaker (`0` = unlimited). */
   maxConsecutiveFailures: number;
   consecutiveFailures: number;
+  timedOutPeople: Set<string>;
   minConfidence: Confidence;
   bootstrap: boolean;
   /** Publish mode only: validates edits with the People store's exact dossier rules. */
@@ -1338,11 +1339,12 @@ type ModelOutcome<T> = { ok: true; data: T; usage: StewardUsage | undefined } | 
  * late), bills usage on the row for every attempt, and settles every failure exactly like the assertion loop always
  * has (graceful interrupt → no strike, systemic provider failure → stop the pass, item fault → strike).
  */
-async function callModel<T>(ctx: PassContext, scope: string, claim: WorkClaim, priorUsage: string | null,
+async function callModel<T>(ctx: PassContext, task: AssertionTask | InteractionTask, claim: WorkClaim, priorUsage: string | null,
   request: { purpose: string; systemPrompt: string; cachedPrefix?: string; userPrompt: string; promptCacheKey?: string;
     schema: Parameters<PeopleShadowPassOptions["runner"]["complete"]>[0]["schema"] }):
   Promise<ModelOutcome<T>> {
   const { options, result, leaseMs } = ctx;
+  const { scope } = task;
   const maxStrikes = options.maxStrikes;
   result.attempted += 1;
   const fence = new AbortController();
@@ -1390,21 +1392,27 @@ async function callModel<T>(ctx: PassContext, scope: string, claim: WorkClaim, p
     result.failed += 1;
     result.items.push({ scope, outcome: "failed", detail });
     if (providerWide) return { ok: false, stop: true };
-    if (code === "provider_error") {
-      ctx.consecutiveFailures += 1;
-      const tripped = ctx.maxConsecutiveFailures > 0 && ctx.consecutiveFailures >= ctx.maxConsecutiveFailures;
-      return { ok: false, stop: tripped };
+    if (code === "timeout") {
+      // Several assertions can share one slow evidence packet. Count it once per streak.
+      const personId = "assertion" in task ? task.assertion.personId : task.personId;
+      const key = `${task.manifest.id}\0${personId}`;
+      if (ctx.timedOutPeople.has(key)) return { ok: false, stop: false };
+      ctx.timedOutPeople.add(key);
+    } else if (code !== "provider_error") {
+      return { ok: false, stop: false };
     }
-    ctx.consecutiveFailures = 0;
-    return { ok: false, stop: false };
+    ctx.consecutiveFailures += 1;
+    const tripped = ctx.maxConsecutiveFailures > 0 && ctx.consecutiveFailures >= ctx.maxConsecutiveFailures;
+    return { ok: false, stop: tripped };
   }
-  ctx.consecutiveFailures = 0;
   if (!Value.Check(request.schema, completion.data)) {
     tryFail(options.workStore, claim, "proposal failed schema validation", true, maxStrikes, usageJson);
     result.rejected += 1;
     result.items.push({ scope, outcome: "rejected", detail: "schema_invalid" });
     return { ok: false, stop: false };
   }
+  ctx.consecutiveFailures = 0;
+  ctx.timedOutPeople.clear();
   return { ok: true, data: completion.data as T, usage };
 }
 
@@ -1634,7 +1642,7 @@ async function runAssertionTask(ctx: PassContext, task: AssertionTask): Promise<
   }
 
   const evidencePrefix = buildEvidencePrefix(task.manifest, task.assertion.personId, evidence);
-  const called = await callModel<PeopleShadowProposal>(ctx, task.scope, claim, priorUsage, {
+  const called = await callModel<PeopleShadowProposal>(ctx, task, claim, priorUsage, {
     purpose: "people_shadow", systemPrompt: SYSTEM_PROMPTS[mode],
     cachedPrefix: evidencePrefix,
     userPrompt: buildAssertionPrompt(task.assertion),
@@ -1721,7 +1729,7 @@ async function runInteractionTask(ctx: PassContext, task: InteractionTask): Prom
   }
 
   if (releaseIfPaused()) return "next";
-  const called = await callModel<PeopleInteractionResult>(ctx, task.scope, claim, priorUsage, {
+  const called = await callModel<PeopleInteractionResult>(ctx, task, claim, priorUsage, {
     purpose: "people_interactions", systemPrompt: INTERACTION_SYSTEM_PROMPTS[mode],
     userPrompt: buildInteractionPrompt(task.manifest, task.personId, dossierNow.dossier, packet.evidence),
     schema: PEOPLE_INTERACTION_SCHEMA,
@@ -1832,7 +1840,7 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
       options, result, leaseMs: options.leaseMs ?? DEFAULT_LEASE_MS, mode, now, recipe, interactionRecipe,
       exportRoot: options.exportRoot ?? join(dirname(options.dbPath), "people-learning", "exports"),
       maxItems: options.maxItems && options.maxItems > 0 ? options.maxItems : Number.POSITIVE_INFINITY,
-      startedAt, maxPassMs, maxConsecutiveFailures, consecutiveFailures: 0,
+      startedAt, maxPassMs, maxConsecutiveFailures, consecutiveFailures: 0, timedOutPeople: new Set(),
       minConfidence: options.minConfidence ?? "medium",
       bootstrap: publishing && options.inventoryContext?.bootstrapDossiers === true,
       people, exportCache: new ExportCache(),

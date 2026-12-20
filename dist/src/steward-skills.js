@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { basename, isAbsolute } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
@@ -8,7 +8,7 @@ import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
-import { appendSkillPitfalls, applyApprovedProposalAsync, ensureSkillProposalsSchema, isAdmittedSkillPath, listSkillProposals, replaceSkillDescription, requeueAutoApprovedProposal, reviewSkillProposal, sha256, SKILL_FILE_NAME, SkillProposalError, supersedeSkillProposal, upsertSkillProposal, } from "./skill-proposals-store.js";
+import { appendSkillPitfalls, applyApprovedProposalAsync, ensureSkillProposalsSchema, isAdmittedSkillPath, listSkillProposals, replaceSkillDescription, requeueAutoApprovedProposal, reviewSkillProposal, sha256, SKILL_FILE_NAME, SkillProposalError, SkillProposalValidationError, supersedeSkillProposal, upsertSkillProposal, validateSkillProposalInput, } from "./skill-proposals-store.js";
 import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import { isProviderWideFailure } from "./steward-runner.js";
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
@@ -561,7 +561,7 @@ function renderSkillMarkdown(draft) {
 }
 /** Phase 1: description optimizer (needs a replay scorer). */
 async function runDescriptionOptimizerPhase(ctx, phase) {
-    const { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxSkillBodyChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable, modelDescription, attempted, drafts, rejected, errors } = ctx;
+    const { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxSkillBodyChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable, modelDescription, attempted, addDraft, rejected, errors } = ctx;
     const { scorer, decision, gates, minSamplesPerSkill, maxDescriptionsPerRun, maxReplayExamples, replayTimeoutMs, replayMinUsefulness, replayConcurrency, onReplay } = phase;
     if (!scorer) {
         errors.push("description_update:*:replay_unavailable");
@@ -644,7 +644,7 @@ async function runDescriptionOptimizerPhase(ctx, phase) {
             rejected.push({ kind: "description_update", skillName: skill.name, reason: "frontmatter_round_trip", replayMetrics: replay.metrics });
             continue;
         }
-        drafts.push({ agentId, kind: "description_update", skillName: skill.name, skillPath: skill.path,
+        addDraft({ agentId, kind: "description_update", skillName: skill.name, skillPath: skill.path,
             title: `Sharpen routing description for ${skill.name}`, rationale: clean(completion.data.rationale, 0) || "Replay-validated routing improvement",
             baseDescription: skill.description, proposedDescription: proposed, proposedContent: content,
             diffSummary: `description: recall ${(replay.metrics.baselineRecall * 100).toFixed(1)}% -> ${(replay.metrics.candidateRecall * 100).toFixed(1)}%, ` +
@@ -656,7 +656,7 @@ async function runDescriptionOptimizerPhase(ctx, phase) {
 }
 /** Phase 2: self-healing pitfall patches. */
 async function runPitfallPatchPhase(ctx, phase) {
-    const { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars, maxSkillBodyChars, complete, seen, modelFailed, isModelUnavailable, modelDescription, attempted, drafts, rejected, errors } = ctx;
+    const { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars, maxSkillBodyChars, complete, seen, modelFailed, isModelUnavailable, modelDescription, attempted, addDraft, rejected, errors } = ctx;
     const { minPitfallEvidence, maxPitfallsPerRun } = phase;
     let calls = 0;
     for (const skill of skills) {
@@ -694,7 +694,7 @@ async function runPitfallPatchPhase(ctx, phase) {
             continue;
         }
         const content = appendSkillPitfalls(live.content, grounded.map(pitfall => pitfall.text));
-        drafts.push({ agentId, kind: "pitfall_patch", skillName: skill.name, skillPath: skill.path,
+        addDraft({ agentId, kind: "pitfall_patch", skillName: skill.name, skillPath: skill.path,
             title: `Add ${grounded.length} pitfall${grounded.length === 1 ? "" : "s"} to ${skill.name}`,
             rationale: clean(completion.data.rationale, 0) || "Grounded in hurt outcomes", proposedContent: content,
             diffSummary: `+${grounded.length} pitfall bullet(s) under ## Pitfalls`, baseSha256: live.sha, recipeHash: RECIPE_HASH,
@@ -703,7 +703,7 @@ async function runPitfallPatchPhase(ctx, phase) {
 }
 /** Phase 3: episode-mined new skills. */
 async function runNewSkillMiningPhase(ctx, phase) {
-    const { db, agentId, signal, skills, maxEvidencePerSkill, maxEvidenceChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable, attempted, drafts, rejected } = ctx;
+    const { db, agentId, signal, skills, maxEvidencePerSkill, maxEvidenceChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable, attempted, addDraft, rejected } = ctx;
     const { catalog, allowedCorpora, allowedAudiences, newSkillMinHits, newSkillMinBrightness, coverageMinOverlap, maxNewSkillsPerRun, startedAt } = phase;
     const catalogTokens = skills.map(skill => tokens(`${skill.name.replace(/[-_]/gu, " ")} ${skill.description}`));
     const names = new Set(catalog.map(skill => skill.name.trim().toLowerCase()));
@@ -749,7 +749,7 @@ async function runNewSkillMiningPhase(ctx, phase) {
         }
         const content = renderSkillMarkdown({ name, title: clean(draft.title, 0), description, whenToUse: clean(draft.whenToUse, 0), steps,
             pitfalls: draft.pitfalls.map(pitfall => clean(pitfall, 0)).filter(Boolean), sources: cited });
-        drafts.push({ agentId, kind: "new_skill", skillName: name, skillPath: `${name}/${SKILL_FILE_NAME}`,
+        addDraft({ agentId, kind: "new_skill", skillName: name, skillPath: `${name}/${SKILL_FILE_NAME}`,
             title: `New skill: ${clean(draft.title, 0) || name}`, rationale: clean(draft.rationale, 0) || "Mined from a recurring procedure",
             proposedDescription: description, proposedContent: content, diffSummary: `new ${SKILL_FILE_NAME}, ${content.split("\n").length - 1} lines`,
             recipeHash: RECIPE_HASH, evidence: { inputDigest: digest, crystalId: crystal.id, crystalRevision: crystal.revision,
@@ -804,6 +804,8 @@ export async function runStewardSkillsPass(options) {
         }
         const held = claim = run.claim;
         fence.startHeartbeat(held);
+        const db = workStore.db;
+        ensureSkillProposalsSchema(db);
         const prior = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
         if (prior !== undefined && !Value.Check(WATERMARK, prior))
             throw new Error("Invalid steward skills watermark");
@@ -819,9 +821,8 @@ export async function runStewardSkillsPass(options) {
             attempted[subject] = digest;
             return true;
         };
-        const db = workStore.db;
         const skills = catalog.filter(skill => {
-            if (!skill.name?.trim() || typeof skill.description !== "string" || !isAbsolute(skill.path) || !skill.path.endsWith(SKILL_FILE_NAME))
+            if (!skill.name?.trim() || typeof skill.description !== "string" || !isAbsolute(skill.path) || basename(skill.path) !== SKILL_FILE_NAME)
                 return false;
             // Same admission check as `skill-apply`: never spend a model call on a proposal no apply could ever land.
             if (!options.allowedSkillSources || isAdmittedSkillPath(skill.path, options.allowedSkillSources))
@@ -836,6 +837,19 @@ export async function runStewardSkillsPass(options) {
         const gates = { minRecallGainPp, maxFalseActivationPp, maxCriticalRegressions, minPositivesEvaluated,
             minNegativesEvaluated, minSamplesEvaluated: minSamplesPerSkill, maxReplayFailureRate };
         const drafts = [];
+        const addDraft = (draft) => {
+            const input = { ...draft, nowMs: startedAt };
+            try {
+                validateSkillProposalInput(input);
+            }
+            catch (error) {
+                if (!(error instanceof SkillProposalValidationError))
+                    throw error;
+                rejected.push({ kind: draft.kind, skillName: draft.skillName, reason: "invalid_input" });
+                return;
+            }
+            drafts.push(input);
+        };
         const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
         const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
         let consecutiveProviderFailures = 0;
@@ -872,7 +886,7 @@ export async function runStewardSkillsPass(options) {
         const isModelUnavailable = () => modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs);
         const ctx = { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars,
             maxSkillBodyChars, maxDescriptionChars, complete, seen, modelFailed, isModelUnavailable, modelDescription,
-            attempted, drafts, rejected, errors };
+            attempted, addDraft, rejected, errors };
         if (enableDescriptionOptimizer && runner && skills.length) {
             await runDescriptionOptimizerPhase(ctx, {
                 scorer: options.scoreCatalog ?? (options.decision?.apiKey ? scoreSkillCatalog : undefined), decision: options.decision,
@@ -888,14 +902,29 @@ export async function runStewardSkillsPass(options) {
                 coverageMinOverlap, maxNewSkillsPerRun, startedAt });
         }
         signal.throwIfAborted();
-        ensureSkillProposalsSchema(db);
         const watermark = JSON.stringify({ schemaVersion: 1, attempted: { ...carriedForward(previous, skills), ...attempted } });
         const committedAt = now();
         const results = workStore.commitWithDomain(held, { nextDueAt: targetDueAt, keepArtifact: true,
             usageJson: usage && JSON.stringify(usage), now: committedAt }, tx => {
             // The attempted-input watermark commits atomically with the proposals it describes, under the same fence.
             workStore.stageArtifact(held, { stage: "watermark", artifactJson: watermark, now: committedAt });
-            return drafts.map(draft => upsertSkillProposal(tx, { ...draft, nowMs: startedAt }));
+            const saved = [];
+            for (const draft of drafts) {
+                tx.exec("SAVEPOINT steward_skill_draft");
+                try {
+                    saved.push(upsertSkillProposal(tx, draft));
+                }
+                catch (error) {
+                    if (!(error instanceof SkillProposalValidationError) || !tx.isTransaction)
+                        throw error;
+                    // Restore any superseded pending proposal while retaining this deterministic attempt.
+                    tx.exec("ROLLBACK TO SAVEPOINT steward_skill_draft; RELEASE SAVEPOINT steward_skill_draft");
+                    errors.push(redactSecrets(`${draft.kind}:${draft.skillName}:invalid_input`));
+                    continue;
+                }
+                tx.exec("RELEASE SAVEPOINT steward_skill_draft");
+            }
+            return saved;
         });
         for (const outcome of results) {
             proposals.push({ id: outcome.proposal.id, kind: outcome.proposal.kind, skillName: outcome.proposal.skillName, action: outcome.action });

@@ -1925,6 +1925,10 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     }
   }
 
+  recordMaintenanceTaskFailure(params: Parameters<CurationStore["recordTaskFailure"]>[0]) {
+    return this.#getCuration().recordTaskFailure(params);
+  }
+
   updateMaintenanceTask(params: {
     id: string;
     status: Exclude<MaintenanceStatus, "pending">;

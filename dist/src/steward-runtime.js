@@ -504,6 +504,9 @@ export function createStewardRuntime(api, options) {
                     break;
                 const maintenanceManager = {
                     listMaintenanceTasks: params => manager.listMaintenanceTasks(params),
+                    ...(manager.recordMaintenanceTaskFailure
+                        ? { recordMaintenanceTaskFailure: params => manager.recordMaintenanceTaskFailure(params) }
+                        : {}),
                     updateMaintenanceTask: params => manager.updateMaintenanceTask(params),
                     readFile: params => manager.readFile(params),
                     ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality(params) } : {}),
@@ -529,6 +532,7 @@ export function createStewardRuntime(api, options) {
                     } : {}),
                     intervalMinutes: maintenance.intervalMinutes,
                     maxTasksPerRun: maintenance.maxTasksPerRun,
+                    maxTaskAttempts: maintenance.maxTaskAttempts,
                     maxContextChars: maintenance.maxContextChars,
                     timeoutMs: maintenance.timeoutMs,
                     autoAuditQuality: maintenance.autoAuditQuality,
@@ -1333,6 +1337,9 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                     : undefined;
                 const maintenanceManager = {
                     listMaintenanceTasks: params => manager.listMaintenanceTasks(params),
+                    ...(manager.recordMaintenanceTaskFailure
+                        ? { recordMaintenanceTaskFailure: params => manager.recordMaintenanceTaskFailure(params) }
+                        : {}),
                     updateMaintenanceTask: params => manager.updateMaintenanceTask(params),
                     readFile: params => manager.readFile(params),
                     ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality(params) } : {}),
@@ -1358,6 +1365,7 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                         } : {}),
                         intervalMinutes: options.config.maintenance.intervalMinutes,
                         maxTasksPerRun: options.config.maintenance.maxTasksPerRun,
+                        maxTaskAttempts: options.config.maintenance.maxTaskAttempts,
                         maxContextChars: options.config.maintenance.maxContextChars,
                         timeoutMs: options.config.maintenance.timeoutMs,
                         autoAuditQuality: options.config.maintenance.autoAuditQuality,

@@ -974,11 +974,16 @@ test("steward.skills is on by default (review-only), mirrors SKILLS_DEFAULTS, an
   assert.equal(hosted.ok, true, JSON.stringify(hosted.errors));
   assert.deepEqual(resolveConfig(hosted.value).steward.skills, tuned.steward.skills, "explicit 0 = unlimited values are preserved");
   const maintenanceTuned = { steward: { maintenance: {
-    enabled: false, intervalMinutes: 30, maxTasksPerRun: 0, maxContextChars: 0, timeoutMs: 0, autoAuditQuality: false, auditMaxPagesPerRun: 0,
+    enabled: false, intervalMinutes: 30, maxTasksPerRun: 0, maxTaskAttempts: 0, maxContextChars: 0, timeoutMs: 0, autoAuditQuality: false, auditMaxPagesPerRun: 0,
   } } };
   const maintenanceHosted = validate(maintenanceTuned);
   assert.equal(maintenanceHosted.ok, true, JSON.stringify(maintenanceHosted.errors));
   assert.deepEqual(resolveConfig(maintenanceHosted.value).steward.maintenance, maintenanceTuned.steward.maintenance);
+  for (const maxTaskAttempts of [-1, 1.5]) {
+    const config = { steward: { maintenance: { maxTaskAttempts } } };
+    assert.equal(validate(config).ok, false);
+    assert.throws(() => resolveConfig(config), /maxTaskAttempts/u);
+  }
   for (const invalid of [
     { extra: true }, { enabled: "true" }, { intervalMinutes: 0 }, { lookbackDays: -1 }, { enableNewSkills: 1 },
     { minRecallGainPp: 101 }, { maxFalseActivationPp: -101 }, { maxDescriptionsPerRun: 1.5 }, { replayConcurrency: -1 },
