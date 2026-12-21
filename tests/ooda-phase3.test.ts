@@ -535,15 +535,21 @@ test("CLI resolves OODA_CONFIG and cwd sockets, rejects wrong targets, and repor
     else signal.addEventListener("abort", abort, { once: true });
   }));
   const since = JSON.stringify({ since: 0 });
-  const timed = assert.rejects(run("--timeout-ms", "1500", "extract", "run", "--params", since), /timed out|TimeoutError|operation was aborted/i);
-  await entered.promise;
+  const timed = assert.rejects(run("--timeout-ms", "4000", "extract", "run", "--params", since), /timed out|TimeoutError|operation was aborted/i);
+  await Promise.race([
+    entered.promise,
+    timed.then(() => { throw new Error("CLI timed out before extract.run reached mocked fetch"); }),
+  ]);
   await timed;
   await cancelled.promise;
 
   entered = latch(); cancelled = latch();
   const interrupted = run("extract", "run", "--params", since, "--timeout-ms", "0");
   const rejected = assert.rejects(interrupted, /Interrupted/);
-  await entered.promise;
+  await Promise.race([
+    entered.promise,
+    rejected.then(() => { throw new Error("CLI exited before extract.run reached mocked fetch"); }),
+  ]);
   interrupted.child.kill("SIGINT");
   await rejected;
   await cancelled.promise;
