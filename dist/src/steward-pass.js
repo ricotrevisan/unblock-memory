@@ -2,6 +2,10 @@ import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import { isProviderWideFailure } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
+// Loaded by plain-Node workers and offline tools (`memory-steward overnight`): keep this module free of `openclaw`.
+export const RETIRED_WORK_KINDS = ["outcome_ledger"];
+export const retiredWork = (kind) => RETIRED_WORK_KINDS.some(name => name === kind)
+    ? { status: "retired", kind } : undefined;
 /** Own the lease only. The pass decides what to publish, how to release failures and what to report. */
 export async function withStewardRun(options, pass, run) {
     const { workStore, owner, leaseMs = DEFAULTS.steward.leaseMs, ignoreDueAt, now = Date.now } = options;

@@ -2,6 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
+import { configuredResponseCohort } from "./response-audit.js";
 import { brightnessRecipeHash } from "./memory-brightness.js";
 import { RecallLedgerWriter } from "./recall-ledger.js";
 import { queryUserText } from "./response-text.js";
@@ -97,6 +98,7 @@ export function buildMemoryWhispererOptions(options) {
         ...(brightness ? {
             brightness: {
                 ...brightness,
+                responseCohort: configuredResponseCohort(config),
                 dbPathForAgent,
                 baselineMinInteractions: config.insideOut.baselineMinInteractions,
             },
@@ -104,7 +106,7 @@ export function buildMemoryWhispererOptions(options) {
         ...(whisperer.recipeHash ? { recipeHash: whisperer.recipeHash } : {}),
     };
 }
-/** Canonical skill paths only (what `skill_open_events` / `memory_outcomes` record), first entry per canonical file. */
+/** Canonical skill paths only (what `skill_open_events` records), first entry per canonical file. */
 export async function canonicalSkillCatalog(runtime, params) {
     const canonical = new Map();
     for (const entry of await runtime.listSkills(params)) {

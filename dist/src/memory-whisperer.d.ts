@@ -54,6 +54,7 @@ type CrystalWhisperOptions = {
 };
 /** Optional: re-order usefulness-qualified finalists by Brightness evidence (never on the `off` recipe). */
 type BrightnessWhisperOptions = BrightnessConfig & {
+    responseCohort?: string;
     dbPathForAgent: (agentId: string) => string;
     baselineMinInteractions?: number;
 };

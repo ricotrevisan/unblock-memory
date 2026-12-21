@@ -266,8 +266,8 @@
       "help": "Background, proposal-only review of People Learning manifests. Never publishes; compare with `openclaw memory-steward shadow-report`."
     },
     "steward.outcomeLedger.enabled": {
-      "label": "Outcome Ledger",
-      "help": "Deterministic (no model call) background scoring of whether memory hits, skills and person whispers helped, were ignored or hurt. Inspect with `openclaw memory-steward outcomes`."
+      "label": "Outcome Ledger (retired)",
+      "help": "Deprecated no-op. Inspect raw signals with openclaw memory-steward outcomes."
     },
     "steward.endpoint": {
       "label": "Steward Endpoint",
@@ -2307,6 +2307,7 @@
             }
           },
           "outcomeLedger": {
+            "description": "Deprecated. All eight settings are accepted for compatibility and ignored.",
             "type": "object",
             "additionalProperties": false,
             "properties": {
@@ -2320,7 +2321,7 @@
               "lookbackMs": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "First-sweep history and Inside Out baseline window in ms. 0 = all history."
+                "description": "Deprecated no-op."
               },
               "maxRowsPerPass": {
                 "type": "integer",
@@ -2329,7 +2330,7 @@
               "publicationChunkSize": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Rows per fenced publication transaction; does not limit the pass."
+                "description": "Deprecated no-op."
               },
               "matchWindowMs": {
                 "type": "integer",
@@ -2342,7 +2343,7 @@
               "lateEvidenceRescanMs": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "History re-scored behind the watermark to pick up late Response Audit / Inside Out evidence, in ms. 0 = the full lookbackMs; unset = up to two days (all history when lookbackMs is 0)."
+                "description": "Deprecated no-op."
               }
             }
           },
@@ -2589,7 +2590,7 @@
               "ltmPromoteMinHelped": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Deprecated and ignored. The outcome ledger does not record Crystal verdicts. Default 0."
+                "description": "Deprecated and ignored. File outcomes do not promote Crystals. Default 0."
               },
               "ltmPromoteMinHits": {
                 "type": "integer",
@@ -2619,7 +2620,7 @@
           "overnight": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Overnight Thinking pass: Voltaire Drift (re-investigate moved or recurring questions with a fresh deep_thought and record truth shifts), Shortfall Post-Mortems (diagnose hurt outcomes) and Anticipatory Pre-Answering (verify recurring questions before their usual hour). Needs the Steward model; Voltaire and pre-answering also need steward.deepThought. Enabled by default.",
+            "description": "Overnight Thinking pass: Voltaire Drift (re-investigate moved or recurring questions with a fresh deep_thought and record truth shifts), Shortfall Post-Mortems (diagnose qualifying audited shortfalls) and Anticipatory Pre-Answering (verify recurring questions before their usual hour). Needs the Steward model; Voltaire and pre-answering also need steward.deepThought. Enabled by default.",
             "properties": {
               "enabled": {
                 "type": "boolean"
@@ -2668,6 +2669,17 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Default 5; 0 = unlimited."
+              },
+              "includeResponseExcerpts": {
+                "type": "boolean",
+                "default": false,
+                "description": "Include redacted visible answers and human corrections from eligible audited chats in shortfall diagnosis."
+              },
+              "maxExcerptChars": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 1200,
+                "description": "Combined response excerpt character budget after redaction. 0 = unlimited."
               },
               "maxPostmortemsPerRun": {
                 "type": "integer",
@@ -2760,7 +2772,7 @@
           "skills": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Self-writing skills (review-only): replay-validated routing description updates, grounded ## Pitfalls patches from hurt outcomes and post-mortems, and new SKILL.md drafts mined from procedural memory crystals. Every draft is a pending row in skill_proposals; the Steward never writes a live SKILL.md. Review with `openclaw memory-steward skills`, `skill-review <id> --approve|--reject` and `skill-apply <id>`, which writes only inside configured skills corpus roots. Needs the Steward model and a skills corpus; description replay also needs decisionModel. Enabled by default.",
+            "description": "Self-writing skills (review-only): replay-validated routing description updates, grounded ## Pitfalls patches from distinct audited shortfalls, and new SKILL.md drafts mined from procedural memory crystals. Every draft is a pending row in skill_proposals; the Steward never writes a live SKILL.md. Review with `openclaw memory-steward skills`, `skill-review <id> --approve|--reject` and `skill-apply <id>`, which writes only inside configured skills corpus roots. Needs the Steward model and a skills corpus; description replay also needs decisionModel. Enabled by default.",
             "properties": {
               "enabled": {
                 "type": "boolean"
@@ -2864,7 +2876,7 @@
               "minPitfallEvidence": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Hurt outcomes + post-mortems a skill needs before a pitfall patch is drafted. Default 2."
+                "description": "Distinct cited shortfall incidents required to draft and auto-apply a pitfall patch. Default 2."
               },
               "maxEvidencePerSkill": {
                 "type": "integer",

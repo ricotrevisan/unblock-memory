@@ -111,7 +111,7 @@ type StewardCaptainsLogConfig = {
   /** 0..3 absolute intensity below which a person-relative spike never counts (a rare-but-trivial blip stays quiet). */
   minRelativeIntensity: number;
 };
-/** Deterministic (no model call) outcome scoring of memory hits, skills and person whispers into `memory_outcomes`. */
+/** @deprecated Accepted for rolling upgrades only. No settings in this section affect runtime. */
 type StewardOutcomeLedgerConfig = {
   enabled: boolean;
   intervalMinutes: number;
@@ -216,6 +216,8 @@ type StewardOvernightConfig = {
   quietHoursEndHour?: number;
   voltaireEnabled: boolean;
   postmortemsEnabled: boolean;
+  includeResponseExcerpts: boolean;
+  maxExcerptChars: number;
   preAnswerEnabled: boolean;
   /** Recall history window (`0` = unlimited). */
   lookbackDays: number;
@@ -372,6 +374,8 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     intervalMinutes: 720,
     voltaireEnabled: true,
     postmortemsEnabled: true,
+    includeResponseExcerpts: DEFAULTS.steward.overnightIncludeResponseExcerpts,
+    maxExcerptChars: DEFAULTS.steward.overnightMaxExcerptChars,
     preAnswerEnabled: true,
     lookbackDays: 30,
     minRecurrence: 2,
@@ -675,6 +679,8 @@ function resolveOvernight(value: unknown): StewardOvernightConfig {
     }),
     voltaireEnabled: f.bool("voltaireEnabled"),
     postmortemsEnabled: f.bool("postmortemsEnabled"),
+    includeResponseExcerpts: f.bool("includeResponseExcerpts"),
+    maxExcerptChars: f.int("maxExcerptChars"),
     preAnswerEnabled: f.bool("preAnswerEnabled"),
     lookbackDays: f.int("lookbackDays"),
     minRecurrence: f.int("minRecurrence", 1),

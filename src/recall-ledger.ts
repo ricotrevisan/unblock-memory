@@ -176,6 +176,7 @@ export type SkillRoutingRecord = SkillEventContext & {
   mode: "direct" | "search" | "fallback";
   candidateCount: number;
   emitted: readonly string[];
+  fresh?: readonly string[];
   scores: readonly { path: string; name: string; score: number }[];
   inputTokens?: number;
   outputTokens?: number;
@@ -362,6 +363,7 @@ CREATE INDEX IF NOT EXISTS idx_recall_hits_leaf_time ON recall_hits (raw_leaf_id
 CREATE INDEX IF NOT EXISTS idx_recall_hits_doc_time ON recall_hits (doc_hash, hit_at_ms) WHERE doc_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_recall_hits_session_time ON recall_hits (target_session_id, hit_at_ms) WHERE target_session_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_recall_hits_disp_time ON recall_hits (disposition, hit_at_ms);
+CREATE INDEX IF NOT EXISTS idx_recall_reads_agent_run ON recall_reads(agent_id,run_id);
 CREATE INDEX IF NOT EXISTS idx_recall_reads_time ON recall_reads (read_at_ms);
 CREATE INDEX IF NOT EXISTS idx_recall_reads_path_time ON recall_reads (source_path, read_at_ms);
 CREATE INDEX IF NOT EXISTS idx_recall_hits_path_time ON recall_hits (source_path, hit_at_ms);
@@ -378,6 +380,7 @@ CREATE TABLE IF NOT EXISTS skill_routing_events (
   catalog_revision TEXT,
   mode TEXT NOT NULL CHECK(mode IN ('direct','search','fallback')),
   candidate_count INTEGER NOT NULL,
+  fresh_json TEXT CHECK(fresh_json IS NULL OR json_valid(fresh_json)),
   emitted_json TEXT NOT NULL CHECK(json_valid(emitted_json)),
   scores_json TEXT NOT NULL CHECK(json_valid(scores_json)),
   input_tokens INTEGER,
@@ -450,6 +453,11 @@ CREATE TABLE IF NOT EXISTS fallback_search_events (
   account_id           TEXT,
   sender_id            TEXT
 ) STRICT;
+CREATE INDEX IF NOT EXISTS idx_recall_queries_agent_session ON recall_queries (agent_id, session_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_recall_turns_agent_session ON recall_turns (agent_id, session_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_skill_open_events_agent_session ON skill_open_events (agent_id, session_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_skill_routing_events_agent_session ON skill_routing_events (agent_id, session_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_recall_reads_agent_session ON recall_reads (agent_id, session_id, read_at_ms);
 CREATE INDEX IF NOT EXISTS idx_fallback_search_agent_time ON fallback_search_events (agent_id, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_fallback_search_time ON fallback_search_events (created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_fallback_search_agent_run ON fallback_search_events (agent_id, run_id);
@@ -461,7 +469,7 @@ const ADDITIVE_COLUMNS = {
   recall_queries: { input_tokens: "INTEGER", output_tokens: "INTEGER", recipe_hash: RECIPE_HASH_TYPE, input_family: "TEXT" },
   recall_hits: { pre_brightness_rank: "INTEGER", brightness_score: "REAL", brightness_boost: "REAL",
     emotion_salience: "REAL", emotion_bonus: "REAL" },
-  skill_routing_events: { recipe_hash: RECIPE_HASH_TYPE, request_text: "TEXT", chat_type: "TEXT", provider: "TEXT", account_id: "TEXT",
+  skill_routing_events: { fresh_json: "TEXT CHECK(fresh_json IS NULL OR json_valid(fresh_json))", recipe_hash: RECIPE_HASH_TYPE, request_text: "TEXT", chat_type: "TEXT", provider: "TEXT", account_id: "TEXT",
     sender_id: "TEXT" },
   // Sender attribution for person erasure; ledgers created by the first turn-telemetry build gain them on next open.
   recall_turns: { provider: "TEXT", account_id: "TEXT", sender_id: "TEXT" },
@@ -470,7 +478,12 @@ const ADDITIVE_COLUMNS = {
 /** Indexes added after v1 shipped: an existing v1 database gains them on its next open (all `IF NOT EXISTS`). */
 // Brightness reads hits by `source_path`; retention deletes skill events by `created_at_ms` across agents.
 // Turn and fallback-search tables (and their indexes) are additive too: an older v1 ledger gains them on its next open.
-const ADDITIVE_INDEXES = ["recall_queries_agent_run", "idx_recall_hits_path_time", "idx_skill_routing_time", "idx_skill_open_time",
+const ADDITIVE_INDEXES = ["idx_recall_reads_agent_run", "idx_recall_reads_agent_session",
+  "idx_skill_routing_events_agent_session",
+  "idx_skill_open_events_agent_session",
+  "idx_recall_turns_agent_session",
+  "idx_recall_queries_agent_session",
+  "recall_queries_agent_run", "idx_recall_hits_path_time", "idx_skill_routing_time", "idx_skill_open_time",
   "idx_recall_turns_agent_time", "idx_recall_turns_time", "idx_fallback_search_agent_time", "idx_fallback_search_time",
   "idx_fallback_search_turn", "idx_skill_routing_agent_run", "idx_skill_open_agent_run",
   "idx_recall_turns_agent_run", "idx_fallback_search_agent_run"];
@@ -695,9 +708,9 @@ function writeRecallBatchIntoDb(
 
   const insertRouting = db.prepare(`INSERT INTO skill_routing_events (
     event_key, created_at_ms, agent_id, session_id, session_key, run_id, surface, catalog_revision,
-    mode, candidate_count, emitted_json, scores_json, input_tokens, output_tokens, elapsed_ms, outcome, recipe_hash,
+    mode, candidate_count, emitted_json, fresh_json, scores_json, input_tokens, output_tokens, elapsed_ms, outcome, recipe_hash,
     request_text, chat_type, provider, account_id, sender_id
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING`);
   const insertOpen = db.prepare(`INSERT INTO skill_open_events (
     created_at_ms, agent_id, session_id, session_key, run_id, skill_path, tool_name, was_whispered, was_pinned
   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -741,7 +754,7 @@ function writeRecallBatchIntoDb(
           const r = event.record;
           written += Number(insertRouting.run(
             r.eventKey, r.createdAtMs, r.agentId, r.sessionId ?? null, r.sessionKey ?? null, r.runId ?? null,
-            r.surface ?? null, r.catalogRevision ?? null, r.mode, r.candidateCount, JSON.stringify(r.emitted),
+            r.surface ?? null, r.catalogRevision ?? null, r.mode, r.candidateCount, JSON.stringify(r.emitted), r.fresh ? JSON.stringify(r.fresh) : null,
             JSON.stringify(r.scores), truncIntOrNull(r.inputTokens), truncIntOrNull(r.outputTokens), finiteOrNull(r.elapsedMs), r.outcome,
             r.recipeHash?.trim() || "default", r.requestText?.trim() ? r.requestText : null,
             r.chatType?.trim() ? r.chatType.trim().toLowerCase() : null,

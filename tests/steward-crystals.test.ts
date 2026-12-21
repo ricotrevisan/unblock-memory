@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import { ensureMemoryAnalysisSchema, readCluster, readClusters, type MemoryAnalysisSummary, type MemoryClusterList } from "../src/analysis.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { legacyOutcomes } from "./helpers/outcome-signals.js";
 import { upsertCrystal } from "../src/memory-crystals.js";
 import { CRYSTALS_KIND, runCrystalsPass, type CrystalSynthesis, type CrystalsAnalysis, type CrystalsPassOptions } from "../src/steward-crystals.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
@@ -480,7 +480,7 @@ test("only opt-in, positive Crystal hit thresholds promote; file outcomes never 
   f.db.exec(`UPDATE memory_crystals SET hit_count=5 WHERE cluster_id='hits';
     UPDATE memory_crystals SET hit_count=3 WHERE cluster_id='stale';
     UPDATE memory_crystals SET stale_after_ms=NULL WHERE cluster_id IN ('no-expiry','helped','hits');`);
-  new OutcomeLedgerStore(f.db);
+  legacyOutcomes(f.db);
   const outcome = f.db.prepare(`INSERT INTO memory_outcomes
     (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
     VALUES (?,?,?,?,?,0.9,?,'{}',?)`);

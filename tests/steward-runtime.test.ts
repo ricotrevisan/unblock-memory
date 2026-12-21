@@ -12,15 +12,14 @@ import { overnightLocalParts } from "../src/steward-overnight.js";
 import { syncFleetCommons, type FleetCommonsEntry } from "../src/fleet-commons.js";
 import { createFleetOrganismHub } from "../src/fleet-organism-hub.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
-import { OUTCOME_LEDGER_KIND } from "../src/outcome-ledger.js";
+import { grade, openedSkill } from "./helpers/outcome-signals.js";
 import { PeopleStore } from "../src/people-database.js";
-import { writeRecallBatch, type RecallLedgerEvent } from "../src/recall-ledger.js";
+import { openRecallLedger, writeRecallBatch, type RecallLedgerEvent } from "../src/recall-ledger.js";
 import { listSkillProposals, sha256, upsertSkillProposal, type SkillProposalInput } from "../src/skill-proposals-store.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
 import { EXPECTATIONS_KIND } from "../src/steward-expectations.js";
 import { createStewardRunner, type StewardCompleteRequest, type StewardCompleteResult, type StewardRunner } from "../src/steward-runner.js";
-import { responseCohort } from "../src/response-audit.js";
+import { configuredResponseCohort, responseCohort } from "../src/response-audit.js";
 import { ResponseAuditStore } from "../src/response-store.js";
 import { type StewardMemoryAccess } from "../src/steward-runtime.js";
 import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
@@ -67,7 +66,7 @@ function harness(t: TestContext, steward: unknown = {}, overrides: (root: string
   let runnerRequests = 0;
   const runtimeOptions = {
     config: resolveStewardConfig(steward),
-    // No model credential: model-backed passes skip, the deterministic Outcome Ledger must still run.
+    // No model credential: model-backed passes skip, deterministic work can still run.
     createRunner: () => { runnerRequests += 1; return undefined; },
     dbPathForAgent: () => dbPath,
     listAgents: () => ["main"],
@@ -109,22 +108,26 @@ function deliveredMemory(at: number, runId: string): RecallLedgerEvent[] {
   ];
 }
 
-test("the default-on Outcome Ledger runs without a model runner and gates on its own interval", async t => {
+test("retired ledger never schedules, cleans idle work once, and leaves live leases intact", async t => {
   const h = harness(t, disableAllStewards({ outcomeLedger: { enabled: true } }));
-  assert.equal(h.runtime.enabled, true, "the ledger alone enables the background loop");
+  assert.equal(h.runtime.enabled, false);
   writeRecallBatch(h.dbPath, deliveredMemory(Date.now() - 2 * HOUR, "turn-1"));
-
-  await h.runtime.tick();
-  assert.ok(h.runnerRequests() > 0);
-  const first = h.runtime.lastOutcomeLedgerResults().get("main");
-  assert.equal(first?.status, "ok", JSON.stringify(first));
-  assert.equal(first.status === "ok" && first.measured, 1);
-  await h.runtime.tick();
-  assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "not_due");
-  assert.deepEqual(h.warnings, []);
   const check = new WorkStore(h.dbPath);
   t.after(() => check.close());
-  assert.equal(check.get(OUTCOME_LEDGER_KIND, "main")?.owner, null, "the pass released its lease");
+  const kind = "outcome_ledger";
+  for (const scope of ["idle","expired","live"]) {
+    const now = Date.now() - (scope === "expired" ? HOUR : 0);
+    check.enqueue({ kind, scope, mode:"run", now });
+    if (scope !== "idle") assert.ok(check.claim({ kind,scope,mode:"run",owner:"old",leaseMs:60_000,now }));
+  }
+  await h.runtime.tick();
+  assert.deepEqual(check.list(kind).map(item => item.scope),["live"]);
+  check.enqueue({ kind,scope:"later",mode:"run" });
+  await h.runtime.tick();
+  assert.ok(check.get(kind,"later"));
+  assert.deepEqual(h.warnings, []);
+  assert.deepEqual(await h.run("run","--kind",kind),{ status:"retired",kind });
+  await assert.rejects(h.run("run","--kind",kind,"--dry-run","true"),/Dry run/);
 
   const all = await h.run("outcomes", "--agent", "main");
   assert.equal(all.totalOutcomes, 1);
@@ -136,11 +139,11 @@ test("the default-on Outcome Ledger runs without a model runner and gates on its
   assert.equal((await h.run("outcomes", "--recipe", "other")).totalOutcomes, 0);
 
   const status = await h.run("status");
-  assert.equal(status.outcomeLedger, true);
-  assert.deepEqual((status.counts as Record<string, unknown>)[OUTCOME_LEDGER_KIND], { pending: 1 });
+  assert.equal(status.outcomeLedger, false);
+  assert.deepEqual((status.counts as Record<string, unknown>)[kind], undefined);
 
-  const requeued = await h.run("requeue", "--kind", OUTCOME_LEDGER_KIND, "--scope", "main");
-  assert.equal(requeued.status, "requeued");
+  const requeued = await h.run("requeue", "--kind", kind, "--scope", "main");
+  assert.equal(requeued.status, "retired");
 });
 
 test("blockers lists open [BLOCKED] entries and validates its limit; disabling the ledger skips it", async t => {
@@ -153,7 +156,6 @@ test("blockers lists open [BLOCKED] entries and validates its limit; disabling t
   await assert.rejects(h.run("outcomes", "--since-hours", "0"), /--since-hours/u);
   await assert.rejects(h.run("blockers", "--agent", "ghost"), /Unknown steward agent/u);
   await h.runtime.tick();
-  assert.equal(h.runtime.lastOutcomeLedgerResults().size, 0);
   assert.equal((await h.run("status")).outcomeLedger, false);
 });
 
@@ -221,7 +223,6 @@ test("the default-on Expectations pass runs in tick() without a runner, on its o
   const result = h.runtime.lastExpectationsResults().get("main");
   assert.equal(result?.status, "deterministic_only", JSON.stringify(result));
   assert.equal(result?.deterministic?.peopleTodos.upserted, 1);
-  assert.equal(h.runtime.lastOutcomeLedgerResults().size, 0);
   assert.deepEqual(h.warnings, []);
   await h.runtime.tick();
   assert.equal(h.runtime.lastExpectationsResults().get("main")?.status, "not_due", "gated on its own interval");
@@ -257,7 +258,6 @@ test("disabling steward.expectations skips the pass; status reports it off", asy
   seedBlocker(h.dbPath);
   await h.runtime.tick();
   assert.equal(h.runtime.lastExpectationsResults().size, 0);
-  assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "ok");
   assert.equal((await h.run("status")).expectations, false);
   assert.deepEqual((await h.run("expectations")).expectations, [], "the read-only view still works with the pass off");
 });
@@ -269,11 +269,10 @@ test("recipe hashes stamped on recall and skill exposures flow through the backg
   const [memory, read] = deliveredMemory(at, "turn-a");
   writeRecallBatch(h.dbPath, [
     { ...memory!, record: { ...(memory!.record as object), recipeHash: "mem-b" } } as RecallLedgerEvent, read!,
-    { kind: "skill_routing", record: { agentId: "main", eventKey: "route-1", sessionId: "session", runId: "turn-s", createdAtMs: at,
-      recipeHash: "skill-b", mode: "direct", candidateCount: 1, scores: [], emitted: ["/skills/deploy/SKILL.md"], outcome: "emitted" } },
+    { kind: "skill_routing", record: { agentId: "main", eventKey: "route-1", sessionId: "skill-session", runId: "turn-s", createdAtMs: at,
+      recipeHash: "skill-b", mode: "direct", candidateCount: 1, scores: [], fresh: ["/skills/deploy/SKILL.md"], emitted: ["/skills/deploy/SKILL.md"], outcome: "emitted" } },
   ]);
   await h.runtime.tick();
-  assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "ok");
   const outcomes = await h.run("outcomes", "--agent", "main");
   assert.deepEqual(Object.keys(outcomes.byRecipe as object).sort(), ["mem-b", "skill-b"]);
   assert.equal((await h.run("outcomes", "--recipe", "mem-b")).whisperUsedRate, 1);
@@ -327,7 +326,7 @@ test("a slow due pass on one agent does not hold a different agent's pass behind
   let release!: () => void, began!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const started = new Promise<void>(resolve => { began = resolve; });
-  const h = harness(t, { ...OTHER_PASSES_OFF, maxActiveBackground: 2, outcomeLedger: { enabled: true },
+  const h = harness(t, { ...OTHER_PASSES_OFF, maxActiveBackground: 2,
     expectations: { enabled: true, sweep: false } }, root => {
     const path = (agent: string) => join(root, `${agent}-agent.sqlite`);
     const db = createAgentDatabase(path("main"));
@@ -350,7 +349,10 @@ test("a slow due pass on one agent does not hold a different agent's pass behind
   const tick = h.runtime.tick();
   try {
     await started;
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "ok");
+    for (let i = 0; i < 100 && !h.runtime.lastExpectationsResults().has("other"); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(h.runtime.lastExpectationsResults().has("other"));
     assert.equal(h.runtime.lastExpectationsResults().get("main"), undefined);
   } finally { release(); await tick; }
 });
@@ -358,24 +360,24 @@ test("a slow due pass on one agent does not hold a different agent's pass behind
 test("Gateway wakes an agent at its persisted due time between the regular discovery ticks", async t => {
   const start = Date.now(), due = start + 2 * 60_000;
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
-  const h = harness(t, { ...OTHER_PASSES_OFF, outcomeLedger: { enabled: true, intervalMinutes: 60 }, skills: { enabled: false } },
+  const h = harness(t, { ...OTHER_PASSES_OFF, expectations: { enabled: true, intervalMinutes: 60 }, skills: { enabled: false } },
     root => ({
       startupJitterMaxMs: 0, listAgents: () => ["main", "other"],
       dbPathForAgent: agent => join(root, `${agent}-memory.sqlite`),
     }));
   const other = new WorkStore(join(h.root, "other-memory.sqlite"));
-  try { other.enqueue({ kind: OUTCOME_LEDGER_KIND, scope: "other", mode: "run", recipeHash: "default", dueAt: due, now: start }); }
+  try { other.enqueue({ kind: EXPECTATIONS_KIND, scope: "other", mode: "run", dueAt: due, now: start }); }
   finally { other.close(); }
   try {
     h.handlers.get("gateway_start")!();
     await h.runtime.tick(); // Wait for the startup sweep before advancing the clock.
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "ok");
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "not_due");
+    assert.equal(h.runtime.lastExpectationsResults().get("main")?.status, "deterministic_only");
+    assert.equal(h.runtime.lastExpectationsResults().get("other")?.status, "not_due");
     t.mock.timers.tick(due - start);
-    for (let i = 0; i < 10 && h.runtime.lastOutcomeLedgerResults().get("other")?.status !== "ok"; i++) {
+    for (let i = 0; i < 10 && h.runtime.lastExpectationsResults().get("other")?.status !== "deterministic_only"; i++) {
       await new Promise(resolve => setImmediate(resolve));
     }
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "ok");
+    assert.equal(h.runtime.lastExpectationsResults().get("other")?.status, "deterministic_only");
   } finally { await h.runtime.stop(); }
 });
 
@@ -403,16 +405,16 @@ test("Gateway retries a declined Overnight pass at the start of quiet hours, not
 test("Gateway discovers a CLI requeue on its next discovery tick even for a long-interval pass", async t => {
   const start = Date.now();
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
-  const h = harness(t, { ...OTHER_PASSES_OFF, skills: { enabled: false }, outcomeLedger: { enabled: true, intervalMinutes: 360 } },
+  const h = harness(t, { ...OTHER_PASSES_OFF, skills: { enabled: false }, expectations: { enabled: true, intervalMinutes: 360 } },
     () => ({ startupJitterMaxMs: 0 }));
   try {
     h.handlers.get("gateway_start")!();
     await h.runtime.tick();
     using db = new DatabaseSync(h.dbPath, { readOnly: true });
-    const dueAt = () => db.prepare("SELECT due_at FROM work_items WHERE kind=? AND scope='main'").get(OUTCOME_LEDGER_KIND)?.due_at;
+    const dueAt = () => db.prepare("SELECT due_at FROM work_items WHERE kind=? AND scope='main'").get(EXPECTATIONS_KIND)?.due_at;
     assert.equal(dueAt(), start + 6 * HOUR);
     t.mock.timers.tick(1);
-    assert.equal((await h.run("requeue", "--kind", OUTCOME_LEDGER_KIND, "--scope", "main")).status, "requeued");
+    assert.equal((await h.run("requeue", "--kind", EXPECTATIONS_KIND, "--scope", "main")).status, "requeued");
     assert.equal(dueAt(), start + 1);
     t.mock.timers.tick(HOUR - 1);
     for (let i = 0; i < 10 && dueAt() === start + 1; i++) await new Promise(resolve => setImmediate(resolve));
@@ -580,8 +582,10 @@ test("memory-steward overnight is read-only (never creating a database) and --ru
   const hourNow = new Date().getHours();
   // A quiet window that excludes the current hour: the scheduled pass must wait, an operator --run must not.
   const quiet = { quietHoursStartHour: (hourNow + 2) % 24, quietHoursEndHour: (hourNow + 3) % 24 };
+  const pluginConfig = resolveConfig({ responseAudit: { enabled: true, senderIds: ["sender"] } });
+  const cohort = configuredResponseCohort(pluginConfig)!;
   const h = harness(t, disableAllStewards({ overnight: { enabled: true, ...quiet } }),
-  () => ({ createRunner: () => runnerAvailable ? postmortemRunner(calls) : undefined }));
+  () => ({ pluginConfig, createRunner: () => runnerAvailable ? postmortemRunner(calls) : undefined }));
   const exitCode = process.exitCode;
   t.after(() => { process.exitCode = exitCode; });
   const empty = await h.run("overnight", "--agent", "main");
@@ -593,11 +597,9 @@ test("memory-steward overnight is read-only (never creating a database) and --ru
   assert.equal(existsSync(h.dbPath), false);
 
   runnerAvailable = true;
-  const ledger = new OutcomeLedgerStore(h.dbPath);
-  try {
-    ledger.db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-      VALUES ('o-hurt','main','memory_hit','qmd://memory/old.md','hurt',0.9,'turn-1','{}',?)`).run(Date.now() - HOUR);
-  } finally { ledger.close(); }
+  new ResponseAuditStore(h.dbPath).close();
+  using db = new DatabaseSync(h.dbPath);
+  grade(db,"o-hurt",Date.now()-HOUR,"session","correction",true,cohort);
   assert.equal(((await h.run("overnight")).summary as { pendingHurtOutcomes?: number }).pendingHurtOutcomes, 1);
 
   await h.runtime.tick();
@@ -612,7 +614,7 @@ test("memory-steward overnight is read-only (never creating a database) and --ru
   const report = await h.run("overnight", "--limit", "5");
   assert.equal((report.summary as { postmortems: number }).postmortems, 1);
   assert.deepEqual((report.postmortems as { outcomeId: string; rootCause: string }[]).map(({ outcomeId, rootCause }) => [outcomeId, rootCause]),
-    [["o-hurt", "stale_memory"]]);
+    [[`episode:${cohort}:o-hurt`, "stale_memory"]]);
   assert.equal((await h.run("overnight", "--run", "true")).status, "empty", "--run ignores the schedule; the hurt turn is diagnosed once");
   assert.equal((await h.run("status")).overnight, true);
   assert.deepEqual(h.warnings, []);
@@ -1303,13 +1305,19 @@ test("an unconfigured index is a normal empty Overnight pass on the tick and CLI
 test("manual skills --run leaves an eligible pending patch for scheduled auto-apply", async t => {
   let ws!: ReturnType<typeof skillsWorkspace>;
   const h = harness(t, disableAllStewards({ skills: { enabled: true, autoApplyEnabled: true, minPitfallEvidence: 1 } }), root => {
-    ws = skillsWorkspace(root);
+    ws = skillsWorkspace(root, { responseAudit: { enabled: true, senderIds: ["sender"] } });
     return { pluginConfig: ws.pluginConfig, workspaceDirForAgent: () => ws.workspace, createRunner: () => postmortemRunner([]),
       memory: () => ({ async getMemorySearchManager() { return { manager: null }; }, async skillCatalog() { return []; } }) };
   });
+  const cohort = configuredResponseCohort(ws.pluginConfig);
+  assert.ok(cohort);
+  using db = openRecallLedger(h.dbPath);
+  const at = Date.now() - HOUR;
+  openedSkill(db, ws.live, "turn", at);
+  grade(db, "1", at, "turn", "correction", false, cohort);
   const content = LIVE_SKILL + "\n## Pitfalls\n\n- Check flags.\n";
   seedProposals(h.dbPath, { ...descriptionUpdate(ws.live), kind: "pitfall_patch", proposedDescription: null,
-    proposedContent: content, evidence: { evidenceIds: ["outcome:1"] } });
+    proposedContent: content, evidence: { evidenceIds: [`incident:${cohort}:1`] } });
   assert.equal((await h.run("skills", "--run", "true")).status, "ok");
   assert.equal(readFileSync(ws.live, "utf8"), LIVE_SKILL);
   assert.equal(((await h.run("skills", "--status", "pending")).proposals as unknown[]).length, 1);
@@ -1332,12 +1340,25 @@ test("only enabled Response Audit attaches a matching historical episode to sche
     new ResponseAuditStore(h.dbPath).close();
     using db = new DatabaseSync(h.dbPath);
     const cohort = responseCohort(pluginConfig.responseAudit, pluginConfig.decisionModel.model, pluginConfig.decisionModel.endpoint);
-    db.prepare(`INSERT INTO response_results (cohort,id,session_id,input_hash,episode_at,active,status,assessed_at,result)
-      VALUES (?,'audit','session','hash',?,1,'ok',?,'{}')`).run(cohort, at + 20, at + 30);
-    await h.runtime.tick();
-    assert.equal(db.prepare("SELECT json_extract(signals_json,'$.responseEpisodeId') id FROM memory_outcomes").get()?.id,
-      enabled ? "audit" : null);
-    await h.runtime.tick();
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "not_due");
+    grade(db,"audit",at+20,"session","correction",false,cohort);
+    const report = await h.run("outcomes");
+    assert.equal(report.shortfallsPer100Turns, enabled ? 100 : null);
+    assert.equal((report.byVerdict as { hurt:number }).hurt, Number(enabled));
   }
+});
+
+test("generic CLI run releases its manager even on failure and never borrows for the retired ledger", async t => {
+  const fake = fakeMemory();
+  let accesses = 0;
+  const h = harness(t, disableAllStewards({ crystals: { enabled: true } }), () => ({
+    memory: () => { accesses++; return fake.memory; },
+  }));
+  assert.equal((await h.run("run", "--kind", "outcome_ledger")).status, "retired");
+  assert.equal(accesses, 0);
+  assert.equal((await h.run("run", "--kind", "memory_crystals")).status, "ok");
+  assert.equal(fake.calls.managers, 1);
+  assert.deepEqual(fake.calls.released, ["main"]);
+  fake.memory.getMemorySearchManager = async () => { throw new Error("index failure"); };
+  await assert.rejects(h.run("run", "--kind", "memory_crystals"), /index failure/);
+  assert.deepEqual(fake.calls.released, ["main", "main"]);
 });

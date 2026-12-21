@@ -1,3 +1,4 @@
+import { retiredWork } from "./steward-pass.js";
 import { lstatSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -76,9 +77,9 @@ export function readOodaReport(method: OfflineMethod, env: AgentEnv, config: Unb
       case "steward.status": {
         const kind = textParam(params, "kind") ?? null;
         const items = tableExists(db, "work_items") ? db.prepare(
-          "SELECT kind,status,count(*) n FROM work_items WHERE (? IS NULL OR kind=?) GROUP BY kind,status").all(kind, kind) : [];
+          "SELECT kind,status,count(*) n FROM work_items WHERE (? IS NULL OR kind=?) GROUP BY kind,status").all(kind, kind).filter(row => !retiredWork(String(row.kind))) : [];
         const quarantined = tableExists(db, "work_items") ? db.prepare(
-          "SELECT kind,scope,strikes,last_error AS lastError FROM work_items WHERE status='quarantined' AND (? IS NULL OR kind=?) ORDER BY kind,scope").all(kind, kind) : [];
+          "SELECT kind,scope,strikes,last_error AS lastError FROM work_items WHERE status='quarantined' AND (? IS NULL OR kind=?) ORDER BY kind,scope").all(kind, kind).filter(row => !retiredWork(String(row.kind))) : [];
         return { agentId, enabled: config.steward.enabled, counts: items, quarantined };
       }
       case "extract.report": return extractionReport(db, numberParam(params, "limit", 0), textParam(params, "after"));

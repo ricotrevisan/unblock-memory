@@ -18,7 +18,8 @@ import {
 } from "../src/fleet-organism.js";
 import { openInsideOutStore } from "../src/inside-out-store.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
-import { OutcomeLedgerStore, type OutcomeSubjectKind } from "../src/outcome-ledger.js";
+import { openRecallLedger } from "../src/recall-ledger.js";
+import { grade, memoryHit, signalDatabase } from "./helpers/outcome-signals.js";
 import { PeopleStore } from "../src/people-store.js";
 import { writeRecallBatch, type FallbackSearchEventRecord, type RecallLedgerEvent, type RecallTurnRecord } from "../src/recall-ledger.js";
 import { reviewSkillProposal, sha256, upsertSkillProposal } from "../src/skill-proposals-store.js";
@@ -27,7 +28,7 @@ import { purgeCapable } from "./helpers/purge-capable.js";
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 10, 27);
-const IDS = { nodeId: "charizard", agentId: "main", nowMs: NOW };
+const IDS = { nodeId: "charizard", agentId: "main", nowMs: NOW, responseCohort: "current" };
 const CLIENT = "Acme Confidential";
 const PERSON = "Morgan Secretname";
 const CHANNEL = "C0123456789";
@@ -41,20 +42,29 @@ function temp(t: TestContext) {
 }
 
 type Exposure = {
-  kind: OutcomeSubjectKind; verdict: "helped" | "hurt" | "ignored"; turn?: string;
+  kind: "memory_hit" | "skill" | "person_whisper"; verdict: "helped" | "hurt" | "ignored"; turn?: string;
   delivered?: boolean; opened?: boolean; shortfall?: boolean; at?: number; agentId?: string;
 };
 function exposures(db: DatabaseSync, recipe: string, rows: readonly Exposure[]) {
-  const insert = db.prepare(`INSERT INTO memory_outcomes
-    (id,agent_id,subject_kind,subject_id,recipe_hash,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-    VALUES (lower(hex(randomblob(16))),?,?,?,?,?,1,?,?,?)`);
-  rows.forEach((row, index) => insert.run(
-    row.agentId ?? IDS.agentId, row.kind, PATH, recipe, row.verdict, row.turn ?? `turn-${index}`,
-    JSON.stringify({
-      delivered: row.delivered, opened: row.opened, responseOutcome: row.shortfall ? "reported_shortfall" : undefined,
-      citations: [{ path: PATH, quote: MESSAGE }],
-    }), row.at ?? NOW - 100,
-  ));
+  const graded = new Set<string>();
+  for (const [index,row] of rows.entries()) {
+    const run = recipe + (row.turn ?? String(index)), at = row.at ?? NOW - HOUR + 100;
+    const agent = row.agentId ?? "main";
+    if (row.kind === "memory_hit") memoryHit(db,run,PATH,at,row.verdict === "helped",agent,recipe);
+    if (row.kind === "skill") {
+      db.prepare(`INSERT INTO skill_routing_events(event_key,created_at_ms,agent_id,session_id,run_id,mode,candidate_count,
+        emitted_json,fresh_json,scores_json,outcome,recipe_hash) VALUES (?,?,?,?,?,'direct',1,?,?,'[]','emitted',?)`)
+        .run(run,at,agent,run,run,JSON.stringify([PATH]),JSON.stringify([PATH]),recipe);
+      if (row.opened) db.prepare(`INSERT INTO skill_open_events(created_at_ms,agent_id,session_id,run_id,skill_path,tool_name,was_whispered,was_pinned)
+        VALUES (?,?,?,?,?,'read',1,1)`).run(at,agent,run,run,PATH);
+    }
+    if (row.kind === "person_whisper") {
+      db.exec("CREATE TABLE IF NOT EXISTS person_whisper_receipts(run_id TEXT,person_id TEXT,injected_at TEXT,recipe_hash TEXT)");
+      db.prepare("INSERT INTO person_whisper_receipts VALUES (?,?,?,?)").run(run,PERSON,new Date(at).toISOString(),recipe);
+    }
+    if (!graded.has(run) && agent === "main") grade(db,run,at,run,row.shortfall || row.verdict === "hurt" ? "correction" : "unknown");
+    graded.add(run);
+  }
 }
 
 const SKILL_PATH = "/home/alice/skills/acme-renewals/SKILL.md";
@@ -84,7 +94,7 @@ function richDb(t: TestContext) {
   people.close();
   const db = openInsideOutStore(path);
   try {
-    new OutcomeLedgerStore(db).close();
+    openRecallLedger(path).close();
     new MemoryCrystalsStore(db).close();
     new DeepThoughtStore(db).close();
     new WorkStore(db).close();
@@ -129,6 +139,7 @@ function richDb(t: TestContext) {
     seedSkillProposals(db);
     db.prepare(`INSERT INTO work_items (kind,scope,mode,status,strikes,last_error,updated_at)
       VALUES ('crystals',?,'item','quarantined',3,?,?)`).run(PATH, MESSAGE, NOW);
+    db.exec("INSERT INTO work_items(kind,scope,mode,status,strikes,updated_at) VALUES ('outcome_ledger','old','run','quarantined',3,1)");
     db.prepare(`INSERT INTO memory_crystals (id,agent_id,tier,title,summary,audience_key,corpora_json,status,input_digest,created_ms,verified_ms)
       VALUES ('one','main','stm',?,?,?,'[]','active','digest',?,?), ('two','main','ltm',?,?,?,'[]','active','digest',?,?)`)
       .run(CLIENT, MESSAGE, CHANNEL, NOW, NOW, PERSON, MESSAGE, CHANNEL, NOW, NOW);
@@ -147,7 +158,7 @@ function richDb(t: TestContext) {
       { kind: "skill", verdict: "helped", agentId: "other-agent" },
       { kind: "skill", verdict: "helped", at: NOW },
     ]);
-    exposures(db, `Recipe copied from ${PATH}`, [{ kind: "person_whisper", verdict: "ignored" }]);
+    exposures(db, `Recipe copied from ${PATH}`, [{ kind: "memory_hit", verdict: "ignored" }]);
   } finally {
     db.close();
   }
@@ -247,9 +258,8 @@ test("Prometheus groups each family once and escapes quotes, slashes and newline
 
 test("three reporting nodes roll up A/B arms using KPI-specific populations", () => {
   const node = (nodeId: string, recipes: Record<string, Exposure[]>) => {
-    const db = new DatabaseSync(":memory:");
+    const db = signalDatabase();
     try {
-      new OutcomeLedgerStore(db).close();
       for (const [recipe, rows] of Object.entries(recipes)) exposures(db, recipe, rows);
       return buildNodeTelemetrySnapshot(db, { ...IDS, nodeId });
     } finally {
@@ -272,7 +282,7 @@ test("three reporting nodes roll up A/B arms using KPI-specific populations", ()
   ];
   const [actr, emotion, outcome] = aggregateAbLeaderboard(snapshots);
   assert.deepEqual(actr, {
-    sinceHours: 24, recipeHash: "actr_v1", total: 7, helped: 2, ignored: 5, hurt: 0,
+    sinceHours: 24, recipeHash: "actr_v1", total: 7, helped: 0, ignored: 4, hurt: 3,
     whisperUsedRate: 0.25, skillOpenRate: 0.5, shortfallsPer100Turns: 20, interactiveFallbackPer100Turns: null,
     nodeCount: 2, nodes: ["blastoise", "charizard"],
     coverageFromMs: NOW - 24 * HOUR, coverageToMs: NOW,
@@ -525,9 +535,8 @@ test("the leaderboard weights interactive fallback rates by interactive turns an
   assert.deepEqual([row!.recipeHash, row!.interactiveFallbackPer100Turns, row!.nodes, row!.total],
     ["brightness:actr_v1", 25, ["blastoise", "charizard"], 0]);
   // Outcomes-only snapshots (0.23.6 nodes) keep null.
-  const db = new DatabaseSync(":memory:");
+  const db = signalDatabase();
   try {
-    new OutcomeLedgerStore(db).close();
     exposures(db, "actr_v1", [{ kind: "memory_hit", verdict: "helped", delivered: true }]);
     assert.equal(aggregateAbLeaderboard([buildNodeTelemetrySnapshot(db, IDS)])[0]!.interactiveFallbackPer100Turns, null);
   } finally { db.close(); }

@@ -376,7 +376,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             // A missing run id must never collapse distinct routing events onto one key.
             eventKey: JSON.stringify([agentId, scope, nonBlank(runId) ?? randomUUID()]), createdAtMs: Date.now(),
             recipeHash, surface: surface ?? whispererSurface(context), mode: "fallback",
-            candidateCount: 0, scores: [], emitted, outcome: "no_candidates",
+            candidateCount: 0, scores: [], emitted, fresh: [], outcome: "no_candidates",
         };
         let routeRecorded = false;
         const flushRoute = () => {
@@ -387,14 +387,14 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             recordSkillEvent({ kind: "skill_routing", record: route });
         };
         let deferCommit = false;
-        const emit = (entries, added = false, renderedOut, commitState) => {
+        const emit = (entries, additions = [], renderedOut, commitState) => {
             const rendered = renderedOut ?? [];
             const block = renderedOut ? renderSkills(entries, limits.maxInjectedChars) : renderSkills(entries, limits.maxInjectedChars, rendered);
             if (!block) {
                 commitState?.();
                 return;
             }
-            const outcome = added ? "emitted" : "active_reused";
+            const outcome = additions.length ? "emitted" : "active_reused";
             const result = { appendContext: block };
             let committed = false;
             const commitDelivery = () => {
@@ -402,8 +402,10 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                     return;
                 committed = true;
                 commitState?.();
-                if (route)
+                if (route) {
                     emitted.push(...rendered);
+                    route.fresh = additions.map(entry => entry.canonicalPath).filter(path => rendered.includes(path));
+                }
                 state.rendered ??= new Set();
                 for (const path of rendered)
                     state.rendered.add(path);
@@ -469,7 +471,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                     state.skills?.set(entry.canonicalPath, entry);
                 }
             };
-            return emit(combined, additions.length > 0, rendered, persist);
+            return emit(combined, additions, rendered, persist);
         };
         const run = async () => {
             try {

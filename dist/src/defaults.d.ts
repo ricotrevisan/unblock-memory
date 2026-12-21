@@ -261,6 +261,9 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxActiveBackground: number;
         maxPassMinutes: number;
         overnightDailyLogMaxSources: number;
+        outcomeMatchWindowMs: number;
+        overnightIncludeResponseExcerpts: boolean;
+        overnightMaxExcerptChars: number;
         outcomePublicationChunkSize: number;
         leaseMs: number;
         shutdownGraceMs: number;

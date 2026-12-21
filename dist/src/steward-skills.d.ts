@@ -48,7 +48,7 @@ export declare const SKILLS_DEFAULTS: {
     readonly replayTimeoutMs: 0;
     /** Replay activation threshold (`undefined` = production `skillWhisperer.minDecisionUsefulness`). */
     readonly replayMinUsefulness: number;
-    /** Hurt outcomes + postmortems a skill needs before a pitfall patch is drafted. */
+    /** Distinct audited shortfall incidents a skill needs before a pitfall patch is drafted. */
     readonly minPitfallEvidence: 2;
     /** Evidence items sent per skill (`0` = unlimited). */
     readonly maxEvidencePerSkill: 12;
@@ -95,6 +95,7 @@ export type StewardSkillsPassOptions = {
     workStore: WorkStore;
     runner?: Pick<StewardRunner, "complete">;
     catalog: readonly SkillCatalogEntry[];
+    responseCohort?: string;
     modelId?: string;
     syntheticInput?: SyntheticInputFilterConfig;
     /** Replay scorer; defaults to production `scoreSkillCatalog` (which needs `decision.apiKey`). */
@@ -236,7 +237,7 @@ export declare function replaySkillDescription(params: {
  */
 export declare function replayGateFailure(metrics: SkillReplayMetrics, gates: ReplayGates): string | undefined;
 export declare function runStewardSkillsPass(options: StewardSkillsPassOptions): Promise<StewardSkillsPassResult>;
-export type AutoApplySkillProposalsOptions = {
+export type AutoApplySkillProposalsOptions = Pick<StewardSkillsPassOptions, "responseCohort" | "lookbackDays" | "allowedChatTypes" | "syntheticInput"> & {
     db: DatabaseSync;
     agentId: string;
     allowedSources: readonly SkillSource[];

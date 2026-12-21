@@ -98,7 +98,7 @@ type StewardCaptainsLogConfig = {
     /** 0..3 absolute intensity below which a person-relative spike never counts (a rare-but-trivial blip stays quiet). */
     minRelativeIntensity: number;
 };
-/** Deterministic (no model call) outcome scoring of memory hits, skills and person whispers into `memory_outcomes`. */
+/** @deprecated Accepted for rolling upgrades only. No settings in this section affect runtime. */
 type StewardOutcomeLedgerConfig = {
     enabled: boolean;
     intervalMinutes: number;
@@ -203,6 +203,8 @@ type StewardOvernightConfig = {
     quietHoursEndHour?: number;
     voltaireEnabled: boolean;
     postmortemsEnabled: boolean;
+    includeResponseExcerpts: boolean;
+    maxExcerptChars: number;
     preAnswerEnabled: boolean;
     /** Recall history window (`0` = unlimited). */
     lookbackDays: number;

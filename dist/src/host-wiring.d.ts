@@ -45,7 +45,7 @@ type SkillCatalogRuntime<P> = {
     listSkills(params: P): Promise<SkillCatalogEntry[]>;
     resolveSkillPath(params: P, path: string): string | undefined;
 };
-/** Canonical skill paths only (what `skill_open_events` / `memory_outcomes` record), first entry per canonical file. */
+/** Canonical skill paths only (what `skill_open_events` records), first entry per canonical file. */
 export declare function canonicalSkillCatalog<P>(runtime: SkillCatalogRuntime<P>, params: P): Promise<SkillCatalogEntry[]>;
 /** Expand the repo-wide `0 = unlimited` convention for session expansion tokens before handing corpora to the runtime. */
 export declare function normalizeRuntimeCorpora(corpora: UnblockMemoryConfig["corpora"]): UnblockMemoryConfig["corpora"];

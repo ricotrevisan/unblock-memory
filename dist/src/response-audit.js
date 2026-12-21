@@ -13,6 +13,13 @@ import { jsonHash } from "./json-hash.js";
 import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
 import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
+export function configuredResponseCohort(pluginConfig) {
+    const decision = pluginConfig?.decisionModel;
+    if (!pluginConfig?.responseAudit?.enabled || !decision?.enabled || typeof decision.model !== "string" ||
+        !decision.model.trim() || typeof decision.endpoint !== "string" || !decision.endpoint.trim())
+        return undefined;
+    return responseCohort(pluginConfig.responseAudit, decision.model, decision.endpoint);
+}
 export function responseCohort(config, model = DEFAULT_DECISION_MODEL, endpoint) {
     return responseRubricVersion(model, endpoint) + ":" + jsonHash({
         extractor: RESPONSE_EXTRACTOR_VERSION, historyMessages: config.historyMessages,

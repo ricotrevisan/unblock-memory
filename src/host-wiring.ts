@@ -5,6 +5,7 @@ import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
 import type { SkillCatalogEntry } from "./manager.js";
+import { configuredResponseCohort } from "./response-audit.js";
 import { brightnessRecipeHash } from "./memory-brightness.js";
 import type { MemoryWhispererOptions } from "./memory-whisperer.js";
 import type { RecallLedgerSink } from "./memory-tools.js";
@@ -124,6 +125,7 @@ export function buildMemoryWhispererOptions(options: {
     ...(brightness ? {
       brightness: {
         ...brightness,
+        responseCohort: configuredResponseCohort(config),
         dbPathForAgent,
         baselineMinInteractions: config.insideOut.baselineMinInteractions,
       },
@@ -137,7 +139,7 @@ type SkillCatalogRuntime<P> = {
   resolveSkillPath(params: P, path: string): string | undefined;
 };
 
-/** Canonical skill paths only (what `skill_open_events` / `memory_outcomes` record), first entry per canonical file. */
+/** Canonical skill paths only (what `skill_open_events` records), first entry per canonical file. */
 export async function canonicalSkillCatalog<P>(runtime: SkillCatalogRuntime<P>, params: P): Promise<SkillCatalogEntry[]> {
   const canonical = new Map<string, SkillCatalogEntry>();
   for (const entry of await runtime.listSkills(params)) {

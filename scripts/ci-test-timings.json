@@ -47,7 +47,6 @@
     "tests/memory-whisperer.test.ts": 2910,
     "tests/my-turn.test.ts": 2240,
     "tests/noise-parser.test.ts": 90,
-    "tests/outcome-ledger.test.ts": 1950,
     "tests/people-hooks.test.ts": 3160,
     "tests/people-learning.test.ts": 5240,
     "tests/people-primer.test.ts": 6650,

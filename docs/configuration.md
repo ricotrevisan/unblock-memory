@@ -288,6 +288,12 @@ labels its own Memory Whisperer exposures (`brightness:actr_v1`,
 }
 ```
 
+`outcome_v1` reads evidence for the finalist paths. An explicit matching read
+adds 0.80, or 0.95 with an acknowledged success. A delivered hit with an
+acknowledgment adds 0.80. An attributable shortfall overrides these with −1.35.
+An unconfirmed delivery is neutral. Evidence decays over 30 days. Core memories
+add 0.35 and explicitly linked surprises can also contribute.
+
 `emotion_v1` adds unsigned salience to `outcome_v1`. It takes the strongest
 Captain's Log salience recorded for a daily note (any path ending in `/YYYY-MM-DD.md`
 outside a session corpus, including native QMD URIs such as
@@ -1234,7 +1240,7 @@ removed. It makes no decision model calls.
   again, `link-people` never relinks it, and refreshes skip it. Purge refreshes
   People links first, so replies linked since the last refresh are included. It also
   scrubs emotion values derived from those replies: Captain's Log entries grounded on
-  a purged message lose their salience fields (the log text stays), and Outcome Ledger
+  a purged message lose their salience fields (the log text stays), and legacy `memory_outcomes`
   rows in an affected session lose `insideOutValence`, `insideOutIntensity`,
   `insideOutDelta` and `sharpDrop` (verdicts stay); the counts are reported as
   `captainsLogEntries` and `outcomes`. Response Audit drift is attributed to a person
@@ -1251,7 +1257,7 @@ baseline. Soft-deleting a person in PeopleSQL does not remove Inside Out data.
 ## Steward
 
 The Steward is an embedded sub-agent with independent features (`deep_thought`,
-People Learning, Captain's Log, the Outcome Ledger, Expectations, Memory Crystals and
+People Learning, Captain's Log, Expectations, Memory Crystals and
 Overnight Thinking), all **enabled by default**.
 Fleet configs without a `steward` section load cleanly and automatically get every
 feature; set `steward.enabled: false` (or disable any sub-feature individually) to opt out.
@@ -1297,7 +1303,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   `openclaw memory-steward shadow-report --agent main`; `memory-steward status`
   lists backlog and quarantined items, and `memory-steward requeue --scope <scope>`
   re-drives one item (`--kind people_interactions`, `captains_log`,
-  `outcome_ledger`, `expectations`, `memory_crystals`, `overnight_thinking` or `steward_skills` for other work kinds). Leases are renewed during model calls; a
+  `expectations`, `memory_crystals`, `overnight_thinking` or `steward_skills` for other work kinds). Leases are renewed during model calls; a
   Gateway stop releases them without strikes. On nightly manifests, interaction
   learning (`people_interactions`) also proposes net-new dossier claims; it is on by
   default in `publish` mode and off in `shadow` mode unless
@@ -1318,27 +1324,26 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   `openclaw memory-steward blockers --agent main [--limit <n>]` lists open
   `[BLOCKED]` entries, newest first. `blockers` and `outcomes` open the database
   read-only and never create or migrate it.
-- **Outcome Ledger**: a deterministic background pass (no model call, so it runs
-  without a Steward credential) that scores each delivered memory hit, whispered
-  skill and person whisper as `helped`, `ignored` or `hurt` from reads, skill opens
-  and Response Audit outcomes, into `memory_outcomes`. Only an agent-attributed
-  Response Audit `reported_shortfall` makes a turn negative (`hurt`, and
-  `shortfallsPer100Turns`). The ledger records the reply's `insideOutValence` and
-  `insideOutIntensity` in `signals_json` for telemetry only. Inside Out computes
-  personal baselines. Older rows may also contain `insideOutDelta`, `baselineCount`
-  and `sharpDrop`. Rows that earlier versions marked `hurt` for a
-  valence drop alone are restated idempotently on the next pass (`attributionRepair`).
-  Memory candidates that were neither delivered nor read (`below_threshold`,
-  `rank_limit`, `cooldown`, …) are not scored, so `whisperUsedRate` is used hits
-  over delivered hits. Response Audit evidence is attached only when Response Audit
-  is enabled, and only from its configured cohort. The first sweep covers
-  `lookbackMs`; later sweeps resume from the watermark and re-score at most the
-  previous two days (bounded by `lookbackMs`; tune with `lateEvidenceRescanMs`) to
-  pick up late audit results and Inside Out grades. Every memory hit and skill route
-  carries the `recipeHash` its whisperer was configured with (`"default"` unless set).
+- **Outcome signals** come directly from retained recall hits, reads, skill routes,
+  opens, person receipts and the enabled Response Audit cohort. Attribution requires
+  a compatible session and run within 30 minutes, ending at the next turn.
+  Ambiguous episodes contribute only to aggregate audit counts. A drop in human
+  sentiment never assigns blame. Recall retention defaults to 90 days, so longer
+  reporting windows cannot recover pruned exposures.
   `openclaw memory-steward outcomes --agent main [--since-hours <n>] [--recipe <hash>]`
-  prints `whisperUsedRate`, `skillOpenRate`, `shortfallsPer100Turns` and per-recipe
-  breakdowns.
+  and OODA `steward.outcomes` include verdict totals and a `signals` breakdown.
+  `whisperUsedRate` is the share of proactively delivered hits explicitly read.
+  Manual search hits have their own counts. `skillOpenRate` is the share of mature
+  fresh routes opened in their run. Reused pins are excluded. Legacy routes use
+  only emitted paths that were scored, excluding `active_reused` entirely.
+  `shortfallsPer100Turns` counts distinct reported shortfalls per 100 valid active
+  audited episodes. `signals.audit.auditCoverage` is the fraction of those episodes
+  bound to a run. Global counts include unbound episodes. Recipe counts use
+  episodes attributable to that arm. Rates with no denominator are `null`.
+  The Outcome Ledger is retired. Its settings are validated for compatibility
+  and have no effect. Requests to run or requeue `outcome_ledger` return `retired`.
+  New databases never create `memory_outcomes`. The deprecated
+  `steward.outcomeLedger.retentionDays` no longer prunes legacy rows. Operator erasure remains active.
 - **Expectations** (the 6th primitive, memory of the future): an hourly pass that
   keeps one `expectations` row per open commitment, prediction, blocker,
   decision-outcome hypothesis or todo. It is the sole owner of open loops (Captain's
@@ -1408,8 +1413,12 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   `group` (MPDM) and DM shifts and shifts over `sessions` or `extracted` reach
   neither; add them to those lists to opt in. An audience's kind comes from every
   `recall_queries` chat type it was seen in (all of them must be listed), and an
-  audience never seen in recall is never eligible. *Shortfall Post-Mortems* diagnose each new `hurt` Outcome Ledger verdict
-  once into `shortfall_postmortems` (root cause plus one concrete fix).
+  audience never seen in recall is never eligible. *Shortfall Post-Mortems* diagnose
+  a shortfall once per episode with an exposed memory, opened skill or delivered
+  person whisper. A high-confidence memory gap also qualifies without exposure.
+  Both episode and assessment dates count toward the lookback. Unchanged terminal
+  attempts stay skipped even on manual runs. A diagnosis and fix are stored in
+  `shortfall_postmortems` when confidence meets the configured minimum.
   *Anticipatory Pre-Answering* investigates questions asked in the coming
   `lookaheadMinutes` weekday/hour slot on at least `minRecurrence` distinct days, so a
   verified answer already waits as a derived observation. Investigations need
@@ -1421,7 +1430,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   fenced pass per agent drafts `pending` rows in `skill_proposals` and **never
   writes a live `SKILL.md`**. The pass has three phases. *Description updates* cover
   skills with missed activations (opened without a whisper) or poor precision
-  (whispered, then ignored or hurt). Each gets a candidate routing description, and
+  (fresh routes left unopened after the match window, or opened skills linked to a shortfall). Each gets a candidate routing description, and
   only a candidate that beats the live one on a replay of real historical prompts
   through the production `scoreSkillCatalog` router (`decisionModel` credentials) is
   proposed. It must gain at least `minRecallGainPp` recall, add at most
@@ -1430,8 +1439,10 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   negatives and `minSamplesPerSkill` examples that were actually scored; otherwise the
   replay is `indeterminate`, never a pass. Labels are reconciled per skill and run
   first, so a `hurt` turn is a negative even when the skill was opened. *Pitfall patches* add grounded `## Pitfalls` bullets from at least
-  `minPitfallEvidence` `hurt` outcomes and shortfall post-mortems, and every bullet
-  must cite the supplied evidence; each `hurt` item carries the failing turn's redacted,
+  `minPitfallEvidence` distinct shortfall incidents where the skill was opened.
+  A post-mortem enriches its incident and adds no vote. Every bullet must cite
+  evidence, and the patch must cite enough distinct incidents before proposal
+  and automatic installation. Each incident carries the failing turn's redacted,
   bounded queries (from `allowedChatTypes` only). *New skills* draft complete `SKILL.md` files from
   procedural memory crystals (LTM, or a not-yet-stale STM crystal with `newSkillMinHits`
   hits or `newSkillMinBrightness`) that no catalog skill already covers. Every corpus a
@@ -1520,14 +1531,14 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.captainsLog.minSalienceScore` | `0.7` | `0`–`1` salience score at which a graded message is cued as high-salience |
 | `steward.captainsLog.minAbsoluteIntensity` | `2.2` | `0`–`3` Inside Out intensity at which a message is high-salience regardless of the person's history |
 | `steward.captainsLog.minRelativeIntensity` | `1.5` | `0`–`3` absolute intensity a message needs before a person-relative spike counts, so a rare-but-trivial blip stays quiet |
-| `steward.outcomeLedger.enabled` | `true` | Starts the deterministic Outcome Ledger loop on Gateway start (needs no Steward credential) |
-| `steward.outcomeLedger.intervalMinutes` | `60` | `>= 1` minutes between passes |
-| `steward.outcomeLedger.lookbackMs` | `604800000` | `>= 1` ms of history scored on the first sweep and used for Inside Out personal baselines; later sweeps resume from the watermark, re-scoring at most `min(lookbackMs, 2 days)` behind it for late evidence |
-| `steward.outcomeLedger.maxRowsPerPass` | `0` | `>= 0` exposures scored per pass; a capped pass resumes from its cursor (`0` = unlimited) |
-| `steward.outcomeLedger.publicationChunkSize` | `200` | `>= 1` outcomes per fenced write transaction; does not cap the pass |
-| `steward.outcomeLedger.matchWindowMs` | `1800000` | `>= 1` ms after an exposure during which use and outcome evidence may arrive |
-| `steward.outcomeLedger.retentionDays` | `0` | `>= 0` days `memory_outcomes` rows are kept (`0` = unlimited) |
-| `steward.outcomeLedger.lateEvidenceRescanMs` | Unset | `>= 0` ms re-scored behind the watermark each sweep for late Response Audit / Inside Out evidence (`0` = the full `lookbackMs`; unset = `min(lookbackMs, 2 days)`) |
+| `steward.outcomeLedger.enabled` | `true` | Deprecated no-op. Accepted for compatibility |
+| `steward.outcomeLedger.intervalMinutes` | `60` | Deprecated no-op. Accepted for compatibility |
+| `steward.outcomeLedger.lookbackMs` | `604800000` | Deprecated no-op. Accepted for compatibility |
+| `steward.outcomeLedger.maxRowsPerPass` | `0` | Deprecated no-op. Accepted for compatibility |
+| `steward.outcomeLedger.publicationChunkSize` | `200` | Deprecated no-op. Accepted for compatibility |
+| `steward.outcomeLedger.matchWindowMs` | `1800000` | Deprecated no-op. Accepted for compatibility |
+| `steward.outcomeLedger.retentionDays` | `0` | Deprecated no-op. Accepted for compatibility |
+| `steward.outcomeLedger.lateEvidenceRescanMs` | Unset | Deprecated no-op. Accepted for compatibility |
 | `steward.expectations.enabled` | `true` | Starts the Expectations loop on Gateway start; deterministic sync & TTL expiry need no Steward credential |
 | `steward.expectations.intervalMinutes` | `60` | `>= 1` minutes between passes (a transient model failure retries after at most 15 minutes) |
 | `steward.expectations.lookbackMinutes` | `70` | `>= 0` minutes of session activity read per pass (`0` = all history), extended back to the last capture after downtime |
@@ -1557,7 +1568,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.crystals.maxMembersPerCluster` | `12` | `>= 0` evidence excerpts sent per synthesis, gathered across 50-row analysis pages (`0` = every member) |
 | `steward.crystals.stmStaleAfterMinutes` | `20160` | STM lifetime in minutes, renewed by new evidence or verification after a hit (`0` = no expiry) |
 | `steward.crystals.autoPromoteLtm` | `false` | Enable hit-based promotion to LTM |
-| `steward.crystals.ltmPromoteMinHelped` | `0` | Deprecated and ignored; the outcome ledger does not record Crystal verdicts |
+| `steward.crystals.ltmPromoteMinHelped` | `0` | Deprecated and ignored. File outcomes do not promote Crystals |
 | `steward.crystals.ltmPromoteMinHits` | `5` | Minimum whispered hits for promotion when enabled (`0` = disabled) |
 | `steward.crystals.allowedCorpora` | `["memory", "knowledge"]` | Corpora crystals may cite — the only source of truth, nothing else is hardcoded. The default excludes `sessions`; add `"sessions"` to opt session transcripts in (e.g. on a 1:1 personal-assistant node). Unresolved native `source-…` collections are never eligible |
 | `steward.crystals.timeoutMs` | `0` | `>= 0` ms per model call (`0` = unlimited) |
@@ -1566,11 +1577,13 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.overnight.intervalMinutes` | `720` | `>= 1` minutes between passes |
 | `steward.overnight.quietHoursStartHour` / `quietHoursEndHour` | Unset | `0..23`, set both or neither: run only inside `[start, end)` local hours (`22`/`6` wraps midnight; equal values = all day) |
 | `steward.overnight.voltaireEnabled` / `postmortemsEnabled` / `preAnswerEnabled` | `true` | Toggle each phase |
-| `steward.overnight.lookbackDays` | `30` | `>= 0` days of recall history and `hurt` outcomes considered (`0` = unlimited) |
+| `steward.overnight.includeResponseExcerpts` | `false` | Opt in to redacted visible answers and human corrections for eligible Response Audit chats also allowed by `recallChatTypes` |
+| `steward.overnight.maxExcerptChars` | `1200` | Combined character budget for answer and feedback after redaction (`0` = unlimited) |
+| `steward.overnight.lookbackDays` | `30` | `>= 0` days of recall history and audited shortfalls considered (`0` = unlimited) |
 | `steward.overnight.minRecurrence` | `2` | `>= 1` repeats for a recurring question, or distinct days for a pre-answer rhythm |
 | `steward.overnight.lookaheadMinutes` | `720` | `>= 0` pre-answer window (`0` = every weekday/hour slot) |
 | `steward.overnight.maxVoltairePerRun` / `maxPostmortemsPerRun` / `maxPreAnswersPerRun` | `5` / `5` / `3` | `>= 0` per-run caps (`0` = unlimited) |
-| `steward.overnight.minConfidence` | `"medium"` | Lowest diff confidence (`high`, `medium`, `low`) that records a shift |
+| `steward.overnight.minConfidence` | `"medium"` | Lowest confidence (`high`, `medium`, `low`) that records a shift or post-mortem |
 | `steward.overnight.recallChatTypes` | `["channel", "group"]` | `recall_queries` chat types mined for recurring questions; add `"direct"` to also re-investigate DM questions (kept in their own audience). Rows recorded without a chat type infer it from the session key: a `:direct:`/`:group:`/`:channel:` segment, `:dm:` (direct), or the untyped main DM session `agent:<id>:main` / `main` (direct); synthetic keys such as `:cron:` or `:subagent:` stay untyped and are skipped |
 | `steward.overnight.saveDerivedObservations` | `true` | Persist complete investigations as derived observations for instant whispers |
 | `steward.overnight.writeDailyLogNotes` | `true` | Append shift notes allowed by `dailyLogChatTypes` and `dailyLogCorpora` to `<workspace>/memory/YYYY-MM-DD.md` |
@@ -1591,7 +1604,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.skills.replayConcurrency` | `4` | `>= 0` concurrent replay judgments (`0` = all at once) |
 | `steward.skills.replayTimeoutMs` | `0` | `>= 0` ms per replay judgment (`0` = the decision model's unbounded default) |
 | `steward.skills.replayMinUsefulness` | Skill Whisperer threshold | `0..1` replay activation threshold |
-| `steward.skills.minPitfallEvidence` | `2` | `>= 1` hurt outcomes + post-mortems before a pitfall patch is drafted |
+| `steward.skills.minPitfallEvidence` | `2` | `>= 1` distinct incidents required to draft, cite and automatically install a pitfall patch |
 | `steward.skills.maxEvidencePerSkill` / `maxEvidenceChars` / `maxSkillBodyChars` / `maxDescriptionChars` | `12` / `1200` / `8000` / `0` | `>= 0` model input and output budgets (`0` = unlimited) |
 | `steward.skills.allowedCorpora` | `["memory", "knowledge"]` | Corpora every cited crystal member must come from; add `"sessions"` or `"extracted"` to opt in |
 | `steward.skills.allowedAudiences` | `["workspace"]` | Crystal audiences allowed into new-skill mining (`"*"` = any) |
@@ -1618,10 +1631,14 @@ Expectations approves sending eligible session excerpts (one audience per reques
 and the open expectations of that audience. Enabling Memory Crystals approves sending up to
 `maxMembersPerCluster` workspace memory excerpts per cluster; enabling Overnight
 Thinking approves `deep_thought` investigations of recurring questions in their own
-audience, sending both conclusions to compare, and sending each `hurt` outcome's
-subject and signals. Leaving self-writing skills on approves sending each candidate
+audience, sending both conclusions to compare, and sending shortfall signals
+and eligible recall queries. With `steward.overnight.includeResponseExcerpts`
+enabled, the endpoint also receives the redacted visible answer and human feedback
+from a matching audited episode. Overnight never persists the raw excerpt packet.
+Excerpt-assisted diagnoses and fixes may quote private text and stay operator-local.
+Shared skill drafting receives only their structured root cause and confidence. Leaving self-writing skills on approves sending each candidate
 skill's `SKILL.md`, its missed or falsely-activated request prompts (from
-`allowedChatTypes` only), its `hurt` outcome signals and post-mortems, and eligible
+`allowedChatTypes` only), its shortfall audit signals and post-mortems, and eligible
 crystal titles, summaries and source paths to the Steward endpoint. It also approves
 replaying those prompts against both descriptions through the `decisionModel`
 endpoint.** Both

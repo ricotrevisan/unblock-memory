@@ -5,7 +5,6 @@ import { type HostDecisionCredential } from "./decision-client.js";
 import { type DeepThoughtDeps } from "./deep-thought.js";
 import { type FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { SkillCatalogEntry } from "./manager.js";
-import { type OutcomeLedgerPassResult } from "./outcome-ledger.js";
 import { type SlackDirectoryReader } from "./people-directory.js";
 import { type SkillSource } from "./skill-proposals-store.js";
 import { type CaptainsLogPassResult } from "./steward-captains-log.js";
@@ -60,7 +59,7 @@ export type StewardMemoryAccess = {
     /** Close one agent's manager after a CLI `--run`, so its file watchers never keep the CLI process alive. */
     release?(agentId: string): Promise<void>;
     /**
-     * The live skill catalog with canonical absolute `SKILL.md` paths (the paths `skill_open_events` / `memory_outcomes`
+     * The live skill catalog with canonical absolute `SKILL.md` paths (the paths `skill_open_events`
      * record), without starting a memory sync. Absent = the Skills pass skips.
      */
     skillCatalog?(params: {
@@ -78,8 +77,7 @@ export type StewardRuntimeOptions = {
      */
     hostCredential?: HostDecisionCredential;
     /**
-     * Lazily built on the first background tick; undefined skips model-backed work (the Outcome Ledger and the
-     * deterministic Expectations ingestion still run).
+     * Lazily built on the first background tick; undefined skips model-backed work. Deterministic Expectations ingestion still runs.
      */
     createRunner(): Pick<StewardRunner, "complete"> | undefined;
     /** Test seam; defaults to a dedicated `WorkStore` connection on the agent's memory database. */
@@ -111,10 +109,9 @@ export declare function createStewardRuntime(api: Pick<OpenClawPluginApi, "confi
     owner: string;
     tick: () => Promise<void>;
     stop: () => Promise<void>;
-    runNow(agentId: string, signal: AbortSignal, kind?: string, dryRun?: boolean): Promise<unknown>;
+    runNow(agentId: string, signal: AbortSignal, kind?: string, dryRun?: boolean, getMemory?: (() => StewardMemoryAccess | undefined) | undefined): Promise<unknown>;
     lastResults: () => Map<string, PeopleShadowPassResult>;
     lastCaptainsLogResults: () => Map<string, CaptainsLogPassResult>;
-    lastOutcomeLedgerResults: () => Map<string, OutcomeLedgerPassResult>;
     lastExpectationsResults: () => Map<string, ExpectationsPassResult>;
     lastCrystalsResults: () => Map<string, CrystalsPassResult>;
     lastOvernightResults: () => Map<string, OvernightThinkingPassResult>;
@@ -122,5 +119,5 @@ export declare function createStewardRuntime(api: Pick<OpenClawPluginApi, "confi
     lastMaintenanceResults: () => Map<string, StewardMaintenancePassResult>;
     enabled: boolean;
 };
-export declare function registerStewardCli(api: OpenClawPluginApi, options: StewardRuntimeOptions & Paths, dbPathForAgent: (agentId: string) => string, openWorkStore: (dbPath: string) => WorkStore, transcriptDbForAgent: (cfg: OpenClawConfig, agentId: string) => string, workspaceDirForAgent: (cfg: OpenClawConfig, agentId: string) => string): void;
+export declare function registerStewardCli(api: OpenClawPluginApi, options: StewardRuntimeOptions & Paths, dbPathForAgent: (agentId: string) => string, openWorkStore: (dbPath: string) => WorkStore, transcriptDbForAgent: (cfg: OpenClawConfig, agentId: string) => string, workspaceDirForAgent: (cfg: OpenClawConfig, agentId: string) => string, runNow: ReturnType<typeof createStewardRuntime>["runNow"]): void;
 export {};

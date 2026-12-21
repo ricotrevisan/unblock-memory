@@ -8,7 +8,7 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { WhispererDiagnostics } from "../src/diagnostics.js";
-import { runOutcomeLedgerPass, summarizeOutcomeMetrics } from "../src/outcome-ledger.js";
+import { summarizeOutcomeSignals } from "../src/outcome-signals.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
 import { openRecallLedger, RecallLedgerWriter } from "../src/recall-ledger.js";
 import { openMemoryDatabase } from "../src/memory-database.js";
@@ -249,12 +249,8 @@ test("outcomes keep the recipe of each recall and skill exposure across experime
 
   const workStore = new WorkStore(dbPath);
   try {
-    const pass = await runOutcomeLedgerPass({
-      agentId: "main", owner: "test", workStore, recipeHash: "scoring-recipe",
-      matchWindowMs: 100, now: () => createdAtMs + 1_000,
-    });
-    assert.equal(pass.status, "ok", JSON.stringify(pass));
-    const { byRecipe } = summarizeOutcomeMetrics(workStore.db, { agentId: "main" });
+    const { byRecipe } = summarizeOutcomeSignals(workStore.db, { agentId: "main", nowMs: createdAtMs + 3_600_000 });
+    assert.equal(workStore.db.prepare("SELECT count(*) n FROM skill_routing_events WHERE json_array_length(fresh_json)=1").get()?.n,2);
     assert.deepEqual(Object.keys(byRecipe).sort().map(recipe => {
       const { totalOutcomes, whisperUsedRate, skillOpenRate } = byRecipe[recipe];
       return [recipe, totalOutcomes, whisperUsedRate, skillOpenRate];
@@ -973,4 +969,11 @@ test("real registerSkillWhisperer dropped by aggregate whispererMaxInjectedChars
   const admitted = await openHarness.runPrompt(prompt("Deploy this release"), ctx("cap-2", "cap-session"));
   assert.match(admitted?.appendContext ?? "", /<skills>[\s\S]+<skill name="deploy"/u);
   assert.deepEqual(store.list("cap-session").map(row => row.name), ["deploy"]);
+  await openHarness.runPrompt(prompt("Deploy again"), ctx("cap-3", "cap-session"));
+  await ledger.flush();
+  using db = openMemoryDatabase(dbPath);
+  const rows = db.prepare("SELECT emitted_json,fresh_json FROM skill_routing_events ORDER BY id").all();
+  assert.deepEqual(rows.map(r => [JSON.parse(String(r.emitted_json)),JSON.parse(String(r.fresh_json))]),
+    [[[],[]],[[entries[0]!.path],[entries[0]!.path]],[[entries[0]!.path],[]]]);
+
 });

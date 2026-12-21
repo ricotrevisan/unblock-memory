@@ -5,6 +5,10 @@ import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkHeartb
 
 // Loaded by plain-Node workers and offline tools (`memory-steward overnight`): keep this module free of `openclaw`.
 
+export const RETIRED_WORK_KINDS = ["outcome_ledger"] as const;
+export const retiredWork = (kind?: string) => RETIRED_WORK_KINDS.some(name => name === kind)
+  ? { status: "retired" as const, kind } : undefined;
+
 export type StewardClaim = NonNullable<ReturnType<WorkStore["claim"]>>;
 
 /** Own the lease only. The pass decides what to publish, how to release failures and what to report. */

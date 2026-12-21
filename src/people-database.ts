@@ -624,7 +624,9 @@ export class PeopleStore {
       // The second index serves cross-scope matches (inside-out-store PERSON_MATCH).
       // Additive, self-healing indexes: the dossier-change one serves the latest-rowid revision lookup,
       // the people ones serve both listActivePeople shapes in index order.
-      this.#db.exec(`CREATE INDEX IF NOT EXISTS person_identities_person
+      this.#db.exec(`CREATE INDEX IF NOT EXISTS person_whisper_receipts_injected ON person_whisper_receipts(injected_at, run_id);
+        CREATE INDEX IF NOT EXISTS person_whisper_receipts_run ON person_whisper_receipts(run_id, person_id, injected_at);
+        CREATE INDEX IF NOT EXISTS person_identities_person
         ON person_identities(person_id, provider, account_scope, external_id);
         CREATE INDEX IF NOT EXISTS person_identities_provider_external
         ON person_identities(provider, external_id);

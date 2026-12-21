@@ -758,6 +758,11 @@ function assertDescriptionRoundTrip(proposal) {
         throw new SkillProposalError("invalid_input", `Skill proposal ${proposal.id}: proposedContent does not declare proposedDescription`);
     }
 }
+export const AUTO_APPLY_REVIEWER = "steward:auto-apply";
+export function hasPitfallIncidents(proposal, minimum, live) {
+    const ids = proposal.evidence.evidenceIds;
+    return Array.isArray(ids) && new Set(ids.filter(id => typeof id === "string" && (!live || live.has(id)) && /^incident:\S+:[^:\s]+$/u.test(id))).size >= minimum;
+}
 function approvedProposal(db, input) {
     const current = requireProposal(db, input.id, input.agentId);
     if (current.status !== "approved")
@@ -857,6 +862,10 @@ export async function applyApprovedProposalAsync(db, input, signal) {
 function applyUnderLock(db, input, target) {
     // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
     const current = approvedProposal(db, input);
+    if (current.reviewedBy === AUTO_APPLY_REVIEWER && current.kind === "pitfall_patch" &&
+        (!input.liveIncidents || !hasPitfallIncidents(current, input.minPitfallEvidence ?? 2, input.liveIncidents(current.skillPath)))) {
+        throw new SkillProposalError("invalid_input", "Insufficient distinct shortfall incidents");
+    }
     if (targetOf(current, input) !== target)
         throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
     const plan = planApply(current, target);

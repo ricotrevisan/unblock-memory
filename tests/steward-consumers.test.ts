@@ -4,11 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
+import { grade, openedSkill } from "./helpers/outcome-signals.js";
+import { openRecallLedger } from "../src/recall-ledger.js";
 import { CurationStore } from "../src/curation.js";
 import { PeopleStore } from "../src/people-database.js";
 import { reconcilePeopleTodos } from "../src/people-todos-consumer.js";
 import {
-  ensureSkillProposalsSchema, getSkillProposal, listSkillProposals, revertAppliedProposalAsync, reviewSkillProposal, sha256,
+  applyApprovedProposalAsync, ensureSkillProposalsSchema, getSkillProposal, listSkillProposals, revertAppliedProposalAsync, reviewSkillProposal, sha256,
   upsertSkillProposal, type SkillSource,
 } from "../src/skill-proposals-store.js";
 import { MAINTENANCE_KIND, runStewardMaintenancePass, type MaintenanceMemoryManager } from "../src/steward-maintenance.js";
@@ -157,7 +159,10 @@ test("autoApplySkillProposals applies qualified proposals, saves base_content, s
   const driftedOriginal = `---\nname: drifted\ndescription: "V1."\n---\n\n# Drifted\n`;
   writeFileSync(driftedFile, driftedOriginal);
 
-  const db = new DatabaseSync(join(dir, "memory.sqlite"));
+  const db = openRecallLedger(join(dir, "memory.sqlite"));
+  const at = Date.now() - 1000;
+  openedSkill(db, driftedFile, "turn", at);
+  for (const id of ["o1", "o2"]) grade(db, id, at, "turn", "correction", false, "c");
   t.after(() => db.close());
   const allowedSources: SkillSource[] = [{ root: skillsDir, pattern: "**/SKILL.md" }];
   const goodMetrics = {
@@ -179,7 +184,7 @@ test("autoApplySkillProposals applies qualified proposals, saves base_content, s
     agentId: "main", kind: "pitfall_patch", skillName: "drifted", skillPath: driftedFile,
     title: "Add pitfalls", rationale: "2 hurt outcomes",
     proposedContent: `${driftedOriginal}\n## Pitfalls\n\n- Watch out.\n`, baseSha256: sha256(driftedOriginal),
-    evidence: { hurtCount: 2, citedIds: ["o1", "o2"] },
+    evidence: { evidenceIds: ["incident:c:o1", "incident:c:o2"] },
   }).proposal;
 
   const newSkillContent = `---\nname: "rollback"\ndescription: "Roll back a release."\n---\n\n# Rollback\n`;
@@ -204,7 +209,7 @@ test("autoApplySkillProposals applies qualified proposals, saves base_content, s
     maxReplayFailureRate: SKILLS_DEFAULTS.maxReplayFailureRate,
   };
   const outcome = await autoApplySkillProposals({
-    db, agentId: "main", allowedSources,
+    db, agentId: "main", responseCohort: "c", allowedSources,
     kinds: ["description_update", "pitfall_patch", "new_skill"],
     maxPerRun: 0, gates, minPitfallEvidence: 2, signal: ac.signal,
   });
@@ -252,7 +257,10 @@ test("autoApplySkillProposals resumes stranded auto-approved rows, rejects empty
   writeFileSync(strandedFile, baseStranded);
   writeFileSync(weakFile, baseWeak);
 
-  const db = new DatabaseSync(join(dir, "memory.sqlite"));
+  const db = openRecallLedger(join(dir, "memory.sqlite"));
+  const at = Date.now() - 1000;
+  openedSkill(db, strandedFile, "turn", at);
+  for (const id of ["o1", "o2"]) grade(db, id, at, "turn", "correction", false, "c");
   t.after(() => db.close());
   const allowedSources: SkillSource[] = [{ root: skillsDir, pattern: "**/SKILL.md" }];
 
@@ -261,7 +269,7 @@ test("autoApplySkillProposals resumes stranded auto-approved rows, rejects empty
     agentId: "main", kind: "pitfall_patch", skillName: "stranded", skillPath: strandedFile,
     title: "Stranded patch", rationale: "2 hurt outcomes",
     proposedContent: nextStranded, baseSha256: sha256(baseStranded),
-    evidence: { evidenceIds: ["o1", "o2"] },
+    evidence: { evidenceIds: ["incident:c:o1", "incident:c:o2"] },
   }).proposal;
   reviewSkillProposal(db, { id: strandedProp.id, agentId: "main", decision: "approved", reviewedBy: "steward:auto-apply" });
 
@@ -284,13 +292,23 @@ test("autoApplySkillProposals resumes stranded auto-approved rows, rejects empty
     maxReplayFailureRate: SKILLS_DEFAULTS.maxReplayFailureRate,
   };
   const outcome = await autoApplySkillProposals({
-    db, agentId: "main", allowedSources,
+    db, agentId: "main", responseCohort: "c", allowedSources,
     kinds: ["description_update", "pitfall_patch", "new_skill"],
     maxPerRun: 0, gates, minPitfallEvidence: 2, signal: ac.signal,
   });
   assert.equal(outcome.applied.length, 1);
   assert.equal(outcome.applied[0]?.id, strandedProp.id);
   assert.equal(getSkillProposal(db, weakProp.id, "main")?.status, "pending", "empty evidenceIds must not pass gate");
+  const legacy = JSON.stringify({ evidenceIds: ["outcome:x","postmortem:y"], hurtCount: 1, postmortemCount: 1 });
+  db.prepare("UPDATE skill_proposals SET evidence_json=? WHERE id=?").run(legacy, weakProp.id);
+  const retry = () => autoApplySkillProposals({ db, agentId: "main", allowedSources, kinds:["pitfall_patch"],
+    maxPerRun: 0, gates, minPitfallEvidence: 2, signal: ac.signal });
+  assert.deepEqual((await retry()).applied, []);
+  reviewSkillProposal(db, { id: weakProp.id, agentId: "main", decision:"approved", reviewedBy:"steward:auto-apply" });
+  await assert.rejects(applyApprovedProposalAsync(db,{ id: weakProp.id, agentId:"main", allowedSources },ac.signal), /distinct shortfall incidents/);
+  assert.deepEqual((await retry()).applied, []);
+  assert.equal(getSkillProposal(db, weakProp.id, "main")?.status, "pending", "stranded legacy auto-approved proposal is requeued for human review");
+  assert.equal(readFileSync(weakFile,"utf8"),baseWeak);
 
   // Simulate crash after revert already wrote baseStranded back to disk before DB commit succeeded.
   writeFileSync(strandedFile, baseStranded);

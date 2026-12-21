@@ -17,7 +17,10 @@ import { DEFAULTS } from "../src/defaults.js";
 import { EXTRACTED_COLLECTION, extractedPath } from "../src/extraction-index.js";
 import { ExtractionStore } from "../src/extraction-store.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
-import { OutcomeLedgerStore, runOutcomeLedgerPass } from "../src/outcome-ledger.js";
+import { grade, memoryHit } from "./helpers/outcome-signals.js";
+import { openRecallLedger } from "../src/recall-ledger.js";
+import { configuredResponseCohort } from "../src/response-audit.js";
+import { resolveConfig } from "../src/config.js";
 import { purgeRecallPerson } from "../src/recall-ledger.js";
 import { registerUnblockMemory, resolveFlushPlan } from "../src/plugin.js";
 import { QmdMemoryManager } from "../src/manager.js";
@@ -784,8 +787,7 @@ test("steward: memory-steward CLI always registers; deep_thought and the shadow 
   const captainsLogOnlyHooks = register({ steward: disableAllStewards({ captainsLog: { enabled: true } }) }).hooks;
   assert.equal(captainsLogOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
     "the default-on Captain's Log pass alone still starts the background Steward loop");
-  assert.equal(ledgerOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
-    "the default-on Outcome Ledger alone still starts the background Steward loop");
+  assert.deepEqual(ledgerOnlyHooks, quietHooks, "the retired ledger never starts a loop");
   assert.equal(expectationsOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
     "the default-on Expectations pass alone still starts the background Steward loop (no runner needed)");
   assert.equal(crystalsOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
@@ -1175,11 +1177,9 @@ test("integration: recipeHash stamped on memory_search and skill exposures flows
     assert.deepEqual(db.prepare("SELECT recipe_hash FROM skill_routing_events").all().map(row => row.recipe_hash), ["skill-b"]);
   } finally { db.close(); }
 
-  const store = new WorkStore(plugin.dbPath);
-  try {
-    const pass = await runOutcomeLedgerPass({ agentId: "bill", owner: "integration", workStore: store, now: () => Date.now() + 3_600_000 });
-    assert.equal(pass.status, "ok", JSON.stringify(pass));
-  } finally { store.close(); }
+  // The fresh skill has now had its full opening window.
+  using mature = new DatabaseSync(plugin.dbPath);
+  mature.exec("UPDATE skill_routing_events SET created_at_ms=created_at_ms-3600000");
   const outcomes = await plugin.cli("outcomes", "--agent", "bill");
   assert.deepEqual(Object.keys(outcomes.byRecipe as object).sort(), ["mem-b", "skill-b"]);
   assert.equal((await plugin.cli("outcomes", "--agent", "bill", "--recipe", "skill-b")).totalOutcomes, 1);
@@ -1202,11 +1202,13 @@ const memoryEntries = (result: { appendContext: string } | undefined) => {
 };
 
 test("integration: brightness outcome_v1 re-orders live Memory Whisperer finalists and stamps brightness:outcome_v1 on recall_queries", async t => {
+  const responseAudit = { enabled: true, senderIds: ["sender"] };
   judgeByExcerpt(t, excerpt => excerpt.startsWith("Alpha") ? 0.92 : 0.9);
   const plugin = await integrationPlugin(t, {
     corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }],
     decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
     recallLedger: { enabled: true },
+    responseAudit,
     // One-line A/B arm flip: no recipeHash set, so the recipe labels its own exposures.
     memoryWhisperer: { enabled: true, corpora: ["memory"], mode: "legacy", api: { endpoint: "" }, brightness: { recipe: "outcome_v1" } },
     expectationsWhisperer: { enabled: false },
@@ -1224,17 +1226,14 @@ test("integration: brightness outcome_v1 re-orders live Memory Whisperer finalis
       },
     } }),
   });
-  // Outcome Ledger evidence: Beta helped recent turns, Alpha hurt one.
-  const store = new WorkStore(plugin.dbPath);
-  try {
-    const ledger = new OutcomeLedgerStore(store.db);
-    const insert = ledger.db.prepare(`INSERT INTO memory_outcomes
-      (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-      VALUES (?,'bill','memory_hit',?,?,1,'turn','{}',?)`);
-    insert.run("o-1", beta, "helped", Date.now() - 3_600_000);
-    insert.run("o-2", beta, "helped", Date.now() - 7_200_000);
-    insert.run("o-3", alpha, "hurt", Date.now() - 3_600_000);
-  } finally { store.close(); }
+  {
+    using history = openRecallLedger(plugin.dbPath);
+    memoryHit(history,"old1",beta,Date.now()-3_600_000,true,"bill");
+    memoryHit(history,"old2",beta,Date.now()-7_200_000,true,"bill");
+    const at = Date.now()-3_600_000;
+    memoryHit(history,"old3",alpha,at,false,"bill");
+    grade(history,"old3",at,"old3","correction",false,configuredResponseCohort(resolveConfig({ responseAudit })));
+  }
 
   const result = await plugin.prompt({ prompt: "When does the release train leave?", messages: [] }, channelTurn("bright-1"));
   assert.deepEqual(memoryEntries(result).map(entry => entry.source), [beta, alpha],
@@ -1243,10 +1242,10 @@ test("integration: brightness outcome_v1 re-orders live Memory Whisperer finalis
 
   const db = new DatabaseSync(plugin.dbPath, { readOnly: true });
   try {
-    assert.deepEqual(db.prepare("SELECT source, recipe_hash, outcome FROM recall_queries").all().map(row => ({ ...row })),
+    assert.deepEqual(db.prepare("SELECT source, recipe_hash, outcome FROM recall_queries WHERE recipe_hash!='default'").all().map(row => ({ ...row })),
       [{ source: "whisperer", recipe_hash: "brightness:outcome_v1", outcome: "emitted" }]);
     const hits = db.prepare(`SELECT source_path, pre_brightness_rank, final_rank, brightness_score, brightness_boost,
-      emotion_salience, emotion_bonus FROM recall_hits WHERE disposition='emitted' ORDER BY final_rank`).all();
+      emotion_salience, emotion_bonus FROM recall_hits WHERE disposition='emitted' AND final_rank IS NOT NULL ORDER BY final_rank`).all();
     assert.deepEqual(hits.map(row => [row.source_path, row.pre_brightness_rank, row.final_rank]), [[beta, 2, 1], [alpha, 1, 2]]);
     assert.ok(Number(hits[0]!.brightness_score) > 0);
     assert.ok(Number(hits[1]!.brightness_score) < 0);

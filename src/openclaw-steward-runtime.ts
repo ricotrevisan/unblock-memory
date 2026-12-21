@@ -21,6 +21,7 @@ export function registerStewardRuntime(api: OpenClawPluginApi, options: StewardR
       return ensurePeopleLearningManifests({ cfg, config, agentId, signal });
     } }) : undefined,
   } satisfies Parameters<typeof createStewardRuntime>[1];
-  registerStewardCli(api, resolved, resolved.dbPathForAgent, resolved.openWorkStore, resolved.transcriptDbForAgent, resolved.workspaceDirForAgent);
-  return createStewardRuntime(api, resolved);
+  const runtime = createStewardRuntime(api, resolved);
+  registerStewardCli(api, resolved, resolved.dbPathForAgent, resolved.openWorkStore, resolved.transcriptDbForAgent, resolved.workspaceDirForAgent, runtime.runNow);
+  return runtime;
 }

@@ -203,7 +203,11 @@ export declare function createFileExclusively(target: string, content: string, m
 export declare function tryPublicationLock(path: string): () => void;
 /** Async publishers let another publisher on this thread finish while they wait. */
 export declare function waitForPublicationLock(path: string, signal?: AbortSignal): Promise<() => void>;
+export declare const AUTO_APPLY_REVIEWER = "steward:auto-apply";
+export declare function hasPitfallIncidents(proposal: SkillProposal, minimum: number, live?: ReadonlySet<string>): boolean;
 type ApplyInput = {
+    liveIncidents?: (path: string) => ReadonlySet<string>;
+    minPitfallEvidence?: number;
     id: string;
     agentId: string;
     allowedSources: readonly SkillSource[];

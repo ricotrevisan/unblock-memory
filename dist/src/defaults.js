@@ -53,7 +53,7 @@ const unlimited = new Set([
     "safetyWhisperer.maxTrackedSessions", "safetyWhisperer.maxRunsPerSession", "safetyWhisperer.defaultHistoryMessages",
     "review.maxCitations", "review.maxCitationPathChars",
     "steward.maxActiveBackground", "steward.maxPassMinutes", "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs",
-    "steward.overnightDailyLogMaxSources", "steward.work.maxStrikes",
+    "steward.overnightDailyLogMaxSources", "steward.overnightMaxExcerptChars", "steward.work.maxStrikes",
     "steward.provider.maxTransientRetries", "steward.provider.maxConsecutiveFailures", "steward.provider.maxSchemaRetries", "steward.provider.maxResponseBytes",
     "manager.watchRetries", "manager.maxDuplicateGroups",
     "extraction.intervalMinutes", "extraction.historyMessages", "extraction.maxBatches",

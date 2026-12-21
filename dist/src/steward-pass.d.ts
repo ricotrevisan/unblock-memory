@@ -1,5 +1,10 @@
 import { type StewardErrorCode, type StewardUsage } from "./steward-runner.js";
 import { type WorkClaim, type WorkStore } from "./work-store.js";
+export declare const RETIRED_WORK_KINDS: readonly ["outcome_ledger"];
+export declare const retiredWork: (kind?: string) => {
+    status: "retired";
+    kind: string | undefined;
+} | undefined;
 export type StewardClaim = NonNullable<ReturnType<WorkStore["claim"]>>;
 /** Own the lease only. The pass decides what to publish, how to release failures and what to report. */
 export declare function withStewardRun<T>(options: {

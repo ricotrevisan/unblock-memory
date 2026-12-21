@@ -50,6 +50,7 @@ var __disposeResources = (this && this.__disposeResources) || (function (Suppres
     var e = new Error(message);
     return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 });
+import { retiredWork } from "./steward-pass.js";
 import { lstatSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -132,8 +133,8 @@ export function readOodaReport(method, env, config, params, offline) {
                 components: tableExists(db, "memory_schema") ? db.prepare("SELECT component,version FROM memory_schema ORDER BY component").all() : [] };
             case "steward.status": {
                 const kind = textParam(params, "kind") ?? null;
-                const items = tableExists(db, "work_items") ? db.prepare("SELECT kind,status,count(*) n FROM work_items WHERE (? IS NULL OR kind=?) GROUP BY kind,status").all(kind, kind) : [];
-                const quarantined = tableExists(db, "work_items") ? db.prepare("SELECT kind,scope,strikes,last_error AS lastError FROM work_items WHERE status='quarantined' AND (? IS NULL OR kind=?) ORDER BY kind,scope").all(kind, kind) : [];
+                const items = tableExists(db, "work_items") ? db.prepare("SELECT kind,status,count(*) n FROM work_items WHERE (? IS NULL OR kind=?) GROUP BY kind,status").all(kind, kind).filter(row => !retiredWork(String(row.kind))) : [];
+                const quarantined = tableExists(db, "work_items") ? db.prepare("SELECT kind,scope,strikes,last_error AS lastError FROM work_items WHERE status='quarantined' AND (? IS NULL OR kind=?) ORDER BY kind,scope").all(kind, kind).filter(row => !retiredWork(String(row.kind))) : [];
                 return { agentId, enabled: config.steward.enabled, counts: items, quarantined };
             }
             case "extract.report": return extractionReport(db, numberParam(params, "limit", 0), textParam(params, "after"));

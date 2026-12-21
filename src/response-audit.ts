@@ -24,6 +24,13 @@ import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
 import { isSqliteBusy } from "./sqlite-busy.js";
 import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
 
+export function configuredResponseCohort(pluginConfig?: Pick<UnblockMemoryConfig, "responseAudit" | "decisionModel">) {
+  const decision = pluginConfig?.decisionModel;
+  if (!pluginConfig?.responseAudit?.enabled || !decision?.enabled || typeof decision.model !== "string" ||
+      !decision.model.trim() || typeof decision.endpoint !== "string" || !decision.endpoint.trim()) return undefined;
+  return responseCohort(pluginConfig.responseAudit, decision.model, decision.endpoint);
+}
+
 export function responseCohort(config: UnblockMemoryConfig["responseAudit"], model = DEFAULT_DECISION_MODEL, endpoint?: string) {
   return responseRubricVersion(model, endpoint) + ":" + jsonHash({
     extractor: RESPONSE_EXTRACTOR_VERSION, historyMessages: config.historyMessages,

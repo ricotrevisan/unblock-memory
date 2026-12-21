@@ -786,7 +786,13 @@ function assertDescriptionRoundTrip(proposal: SkillProposal): void {
   }
 }
 
-type ApplyInput = { id: string; agentId: string; allowedSources: readonly SkillSource[]; targetDirForNewSkills?: string;
+export const AUTO_APPLY_REVIEWER = "steward:auto-apply";
+export function hasPitfallIncidents(proposal: SkillProposal, minimum: number, live?: ReadonlySet<string>) {
+  const ids = proposal.evidence.evidenceIds;
+  return Array.isArray(ids) && new Set(ids.filter(id => typeof id === "string" && (!live || live.has(id)) && /^incident:\S+:[^:\s]+$/u.test(id))).size >= minimum;
+}
+
+type ApplyInput = { liveIncidents?: (path: string) => ReadonlySet<string>; minPitfallEvidence?: number; id: string; agentId: string; allowedSources: readonly SkillSource[]; targetDirForNewSkills?: string;
   dryRun?: boolean; nowMs?: number;
   /** How long to wait for another process's apply of the same file (default 30 s; `0` = wait indefinitely). */
   lockWaitMs?: number;
@@ -881,6 +887,10 @@ export async function applyApprovedProposalAsync(db: DatabaseSync, input: ApplyI
 function applyUnderLock(db: DatabaseSync, input: ApplyInput, target: string): ApplySkillProposalResult {
   // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
   const current = approvedProposal(db, input);
+  if (current.reviewedBy === AUTO_APPLY_REVIEWER && current.kind === "pitfall_patch" &&
+      (!input.liveIncidents || !hasPitfallIncidents(current, input.minPitfallEvidence ?? 2, input.liveIncidents(current.skillPath)))) {
+    throw new SkillProposalError("invalid_input", "Insufficient distinct shortfall incidents");
+  }
   if (targetOf(current, input) !== target) throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
   const plan = planApply(current, target);
   const expectedSha = sha256(current.proposedContent);

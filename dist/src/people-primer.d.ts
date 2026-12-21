@@ -67,7 +67,7 @@ export declare function primePersonDossier(params: {
     questions: {
         graded: number;
         qualifying: number;
-        coverage: "unknown" | "evidence_found" | "uncertain";
+        coverage: "unknown" | "uncertain" | "evidence_found";
         evidence: {
             evidenceId: string;
             vectorScore: number;

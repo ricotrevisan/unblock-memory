@@ -5,13 +5,13 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { ensureMemoryCrystalsSchema } from "../src/memory-crystals.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { grade } from "./helpers/outcome-signals.js";
 import { openRecallLedger } from "../src/recall-ledger.js";
 import { applyApprovedProposal, reviewSkillProposal, supersedeSkillProposal, ensureSkillProposalsSchema, listSkillProposals, readSkillDescription, sha256, SkillProposalValidationError, upsertSkillProposal } from "../src/skill-proposals-store.js";
 import { ensureOvernightThinkingSchema } from "../src/steward-overnight.js";
 import type { StewardCompleteRequest, StewardCompleteResult, StewardRunner } from "../src/steward-runner.js";
 import {
-  replayGateFailure, replaySkillDescription, runStewardSkillsPass, SKILLS_DEFAULTS, SKILLS_WORK_KIND,
+  autoApplySkillProposals, replayGateFailure, replaySkillDescription, runStewardSkillsPass, SKILLS_DEFAULTS, SKILLS_WORK_KIND,
   type ReplayExample, type SkillCatalogScorer, type StewardSkillsPassOptions,
 } from "../src/steward-skills.js";
 import { WorkStore } from "../src/work-store.js";
@@ -114,7 +114,6 @@ function fixture(t: TestContext) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const db: DatabaseSync = openRecallLedger(join(root, "memory.sqlite"));
   t.after(() => db.close());
-  new OutcomeLedgerStore(db);
   ensureOvernightThinkingSchema(db);
   ensureMemoryCrystalsSchema(db);
   const workStore = new WorkStore(db);
@@ -132,12 +131,14 @@ function fixture(t: TestContext) {
       VALUES (?,?,?,?,?,'read',?,0)`).run(at, AGENT, `s-${runId}`, runId, path, whispered ? 1 : 0);
   };
   const route = (runId: string, eventKey: string, emitted: string[], at = START - 55 * MINUTE) => {
-    db.prepare(`INSERT INTO skill_routing_events (event_key,created_at_ms,agent_id,session_id,run_id,mode,candidate_count,emitted_json,scores_json,outcome)
-      VALUES (?,?,?,?,?,'direct',1,?,'[]','emitted')`).run(eventKey, at, AGENT, `s-${runId}`, runId, JSON.stringify(emitted));
+    db.prepare(`INSERT INTO skill_routing_events (event_key,created_at_ms,agent_id,session_id,run_id,mode,candidate_count,emitted_json,fresh_json,scores_json,outcome,chat_type,request_text)
+      VALUES (?,?,?,?,?,'direct',1,?,?,'[]','emitted','channel',?)`).run(eventKey, at, AGENT, `s-${runId}`, runId, JSON.stringify(emitted), JSON.stringify(emitted),
+        db.prepare("SELECT 1 FROM recall_queries WHERE run_id=?").get(runId) ? null : "Deploy the application");
   };
-  const outcome = (id: string, path: string, verdict: "helped" | "ignored" | "hurt", eventKey: string, signals: object = {}, at = START - 40 * MINUTE) => {
-    db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-      VALUES (?,?,'skill',?,?,0.9,?,?,?)`).run(id, AGENT, path, verdict, `route:${eventKey}`, JSON.stringify(signals), at);
+  const outcome = (id: string, path: string, verdict: "helped" | "hurt", eventKey: string) => {
+    const run = String(db.prepare("SELECT run_id FROM skill_routing_events WHERE event_key=?").get(eventKey)?.run_id);
+    if (!db.prepare("SELECT 1 FROM skill_open_events WHERE run_id=?").get(run)) open(run,path,true);
+    grade(db,id,START - 40 * MINUTE,`s-${run}`,verdict === "hurt" ? "correction" : "success");
   };
   const crystal = (id: string, patch: { title: string; summary: string; corpora: string[]; tier?: "stm" | "ltm"; audience?: string;
     hitCount?: number; brightness?: number }) => {
@@ -150,7 +151,7 @@ function fixture(t: TestContext) {
   };
   const live = () => ({ content: readFileSync(skillPath, "utf8"), mtimeMs: statSync(skillPath).mtimeMs });
   const options = (patch: Partial<StewardSkillsPassOptions>): StewardSkillsPassOptions => ({
-    agentId: AGENT, owner: "test-owner", workStore, catalog, decision: DECISION, now: () => START, ignoreDueAt: true,
+    agentId: AGENT, owner: "test-owner", responseCohort: "current", workStore, catalog, decision: DECISION, now: () => START, ignoreDueAt: true,
     enableDescriptionOptimizer: false, enablePitfallPatches: false, enableNewSkills: false, ...patch,
   });
   return { root, db, workStore, skillPath, catalog, query, open, route, outcome, crystal, live, options };
@@ -164,7 +165,7 @@ function seedMissedActivations(f: ReturnType<typeof fixture>, chatType: string |
   }
   for (let i = 0; i < 4; i++) {
     f.query(`other-${i}`, `summarize the weather report ${i}`, chatType);
-    f.open(`other-${i}`, "/elsewhere/weather/SKILL.md", true);
+    f.open(`other-${i}`, "/elsewhere/weather/SKILL.md", false);
   }
 }
 
@@ -247,24 +248,31 @@ test("pitfall patches are grounded in hurt outcomes + shortfall postmortems, red
   const f = fixture(t);
   f.query("hurt-1", "deploy the billing service");
   f.route("hurt-1", "rk1", [f.skillPath]);
-  f.outcome("o1", f.skillPath, "hurt", "rk1", { note: "token: sk-supersecret123456 leaked", reverted: true });
+  f.outcome("o1", f.skillPath, "hurt", "rk1");
   f.query("hurt-2", "deploy the auth service");
   f.route("hurt-2", "rk2", [f.skillPath]);
-  f.outcome("o2", f.skillPath, "hurt", "rk2", { reverted: true });
+  f.outcome("o2", f.skillPath, "hurt", "rk2");
   f.outcome("o3", f.skillPath, "helped", "rk2");
   f.db.prepare(`INSERT INTO shortfall_postmortems (id,agent_id,outcome_id,evidence_turn_id,subject_kind,subject_id,root_cause,diagnosis,recommended_fix,confidence,analyzed_at_ms)
-    VALUES ('p1',?,'o1','route:rk1','skill',?,'wrong_skill','Deploy ran before migrations','Document running migrations first','high',?)`)
+    VALUES ('p1',?,'episode:current:o1','route:rk1','skill',?,'wrong_skill','Deploy ran before migrations sk-supersecret123456','Document running migrations first','high',?)`)
     .run(AGENT, f.skillPath, START - 30 * MINUTE);
+  f.db.prepare(`INSERT INTO shortfall_postmortems VALUES
+    ('p2',?,'episode:current:o2','route:rk2','skill',?,'noisy_whisper','Private Thursday','Private Friday','high',?,1)`)
+    .run(AGENT, f.skillPath, START);
   // o3 was re-scored `helped`: its earlier shortfall postmortem must not ground a pitfall any more.
   f.db.prepare(`INSERT INTO shortfall_postmortems (id,agent_id,outcome_id,evidence_turn_id,subject_kind,subject_id,root_cause,diagnosis,recommended_fix,confidence,analyzed_at_ms)
-    VALUES ('p3',?,'o3','route:rk2','skill',?,'wrong_skill','Stale diagnosis','Stale fix','high',?)`)
+    VALUES ('p3',?,'episode:current:o3','route:rk2','skill',?,'wrong_skill','Stale diagnosis','Stale fix','high',?)`)
     .run(AGENT, f.skillPath, START - 20 * MINUTE);
   const before = f.live();
   const { runner, calls } = fakeRunner({ pitfall: req => {
     const { evidence } = JSON.parse(req.userPrompt) as { evidence: Array<{ id: string }> };
-    assert.deepEqual(evidence.map(item => item.id).sort(), ["outcome:o1", "outcome:o2", "postmortem:p1"]);
+    assert.deepEqual(evidence.map(item => item.id).sort(), ["incident:current:o1", "incident:current:o2"]);
+    assert.match(req.userPrompt,/Deploy ran before migrations/);
+    assert.match(req.userPrompt,/Document running migrations first/);
+    assert.match(req.userPrompt,/noisy_whisper/);
+    assert.doesNotMatch(req.userPrompt,/Stale diagnosis|Private Thursday|Private Friday/);
     return { shouldPatch: true, rationale: "Two hurt deploys", pitfalls: [
-      { text: "Run database migrations before `make deploy`; deploying first breaks the canary.", evidenceIds: ["outcome:o1", "postmortem:p1"] },
+      { text: "Run database migrations before `make deploy`; deploying first breaks the canary.", evidenceIds: ["incident:current:o1", "incident:current:o2"] },
       { text: "Invented pitfall with no evidence", evidenceIds: ["outcome:nope"] },
     ] };
   } });
@@ -278,7 +286,7 @@ test("pitfall patches are grounded in hurt outcomes + shortfall postmortems, red
   assert.ok(proposal!.proposedContent.startsWith(DEPLOY.trimEnd()));
   assert.match(proposal!.proposedContent, /## Pitfalls\n\n- Run database migrations before `make deploy`; deploying first breaks the canary\.\n$/u);
   assert.doesNotMatch(proposal!.proposedContent, /Invented pitfall/u);
-  assert.deepEqual((proposal!.evidence.evidenceIds as string[]).sort(), ["outcome:o1", "postmortem:p1"]);
+  assert.deepEqual((proposal!.evidence.evidenceIds as string[]).sort(), ["incident:current:o1", "incident:current:o2"]);
   assert.deepEqual(f.live(), before, "the live SKILL.md is never modified by the pass");
 });
 
@@ -286,6 +294,7 @@ test("pitfall patches wait for minPitfallEvidence", async t => {
   const f = fixture(t);
   f.route("hurt-1", "rk1", [f.skillPath]);
   f.outcome("o1", f.skillPath, "hurt", "rk1");
+  f.db.prepare("INSERT INTO shortfall_postmortems VALUES ('pm',?,'episode:current:o1','turn','response_episode','o1','other','d','f','high',?,0)").run(AGENT, START);
   const { runner, calls } = fakeRunner({ pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [] }) });
   const result = await runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true }));
   assert.equal(result.modelCalls, 0);
@@ -358,7 +367,7 @@ test("a full pass with every phase leaves every live SKILL.md byte-for-byte unch
   const before = f.live();
   const { runner } = fakeRunner({
     description: () => ({ shouldPropose: true, description: "Ship a release to production", rationale: "r" }),
-    pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [{ text: "Check migrations first", evidenceIds: ["outcome:o1"] }] }),
+    pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [{ text: "Check migrations first", evidenceIds: ["incident:current:o1","incident:current:o2"] }] }),
     new_skill: RELEASE_DRAFT,
   });
   const result = await runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer,
@@ -402,7 +411,7 @@ test("an invalid draft is rejected at construction and its evidence stays attemp
   f.outcome("o1", f.skillPath, "hurt", "rk1");
   const { runner } = fakeRunner({ pitfall: () => {
     f.catalog[0]!.name = " "; // Invalidate the admitted entry while inference is in flight.
-    return { shouldPatch: true, rationale: "r", pitfalls: [{ text: "Check migrations", evidenceIds: ["outcome:o1"] }] };
+    return { shouldPatch: true, rationale: "r", pitfalls: [{ text: "Check migrations", evidenceIds: ["incident:current:o1"] }] };
   } });
   const options = f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1 });
   const result = await runStewardSkillsPass(options);
@@ -507,7 +516,7 @@ test("replay prompts are redacted and bounded before both the drafter and the re
     f.query(`miss-${i}`, `ship release ${i} using sk-livesecret${i}abcdefghijkl and token: hunter2 ${"padding ".repeat(80)}`);
     f.open(`miss-${i}`, f.skillPath, false);
   }
-  for (let i = 0; i < 4; i++) { f.query(`other-${i}`, `summarize the weather report ${i}`); f.open(`other-${i}`, "/elsewhere/weather/SKILL.md", true); }
+  for (let i = 0; i < 4; i++) { f.query(`other-${i}`, `summarize the weather report ${i}`); f.open(`other-${i}`, "/elsewhere/weather/SKILL.md", false); }
   const requests: string[] = [];
   const scorer: SkillCatalogScorer = async params => { requests.push(params.currentRequest); return keywordScorer(params); };
   const { runner, calls } = fakeRunner({ description: () => ({ shouldPropose: true, description: "Ship a release to production", rationale: "r" }) });
@@ -601,7 +610,7 @@ test("description digests cover each skill's own evidence, so new unrelated prom
   assert.deepEqual(drafted, ["deploy"], "the top-ranked skill goes first");
   // A brand-new unrelated prompt changes the shared negative pool, not either skill's own evidence.
   f.query("new-other", "plan the team offsite");
-  f.open("new-other", "/elsewhere/offsite/SKILL.md", true);
+  f.open("new-other", "/elsewhere/offsite/SKILL.md", false);
   await pass();
   assert.deepEqual(drafted, ["deploy", "rollback"], "the next pass reaches the lower-ranked skill");
   await pass();
@@ -628,7 +637,7 @@ test("each pass loads replay prompts in a bounded number of grouped ledger reads
     const executions: string[] = [];
     Object.assign(f.db, { prepare: (sql: string) => {
       const statement = prepare(sql);
-      if (!/\bFROM recall_queries\b/u.test(sql)) return statement;
+      if (!/\bFROM\s+recall_queries\b/u.test(sql)) return statement;
       for (const method of ["get", "all", "iterate"] as const) {
         const original = statement[method].bind(statement) as (...args: unknown[]) => unknown;
         Object.assign(statement, { [method]: (...args: unknown[]) => { executions.push(sql); return original(...args); } });
@@ -647,13 +656,13 @@ test("each pass loads replay prompts in a bounded number of grouped ledger reads
     return executions;
   };
   const small = await measure(0), grown = await measure(6);
-  // One grouped read per ledger: the recall_queries pass, plus the routing pass whose candidate-run subquery names
+  // One grouped read per ledger plus a single clock scan: the recall_queries pass, plus the routing pass whose candidate-run subquery names
   // recall_queries too. Each runs exactly once, never once per run, whatever the number of runs.
   for (const executions of [small, grown]) {
-    assert.equal(executions.length, 2, executions.join("\n---\n"));
-    assert.equal(new Set(executions).size, 2, "no statement is re-executed per run");
-    assert.deepEqual(executions.map(sql => /\bFROM (recall_queries|skill_routing_events) WHERE\b/u.exec(sql)?.[1]),
-      ["recall_queries", "skill_routing_events"]);
+    assert.equal(executions.length, 3, executions.join("\n---\n"));
+    assert.equal(new Set(executions).size, 3, "no statement is re-executed per run");
+    assert.deepEqual(executions.map(sql => /\bFROM\s+(recall_queries|skill_routing_events)\s+WHERE\b/u.exec(sql)?.[1]),
+      ["recall_queries", "skill_routing_events", "recall_queries"]);
   }
   assert.equal(grown.length, small.length, "doubling the missed runs adds no ledger read");
 });
@@ -667,7 +676,7 @@ test("rows without a chat_type infer it from the session key; untyped keys stay 
     }
     for (let i = 0; i < 4; i++) {
       rawQuery(f, { key: `${prefix}-w${i}`, runId: `${prefix}-w${i}`, prompt: `weather ${prefix} ${i}`, chatType: null, sessionKey });
-      f.open(`${prefix}-w${i}`, "/elsewhere/weather/SKILL.md", true);
+      f.open(`${prefix}-w${i}`, "/elsewhere/weather/SKILL.md", false);
     }
   };
   seed(null, "untyped");
@@ -724,11 +733,11 @@ test("pitfall evidence carries the failing turn's bounded, redacted query contex
     ({ evidence } = JSON.parse(req.userPrompt) as { evidence: Array<{ id: string; text: string }> });
     return { shouldPatch: false, rationale: "r", pitfalls: [] };
   } });
-  await runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true, maxEvidenceChars: 400 }));
+  await runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1, maxEvidenceChars: 400 }));
   const byId = Object.fromEntries(evidence.map(item => [item.id, JSON.parse(item.text.replace(/…$/u, "")) as Record<string, unknown>]));
-  assert.equal(byId["outcome:o1"]?.request, "deploy billing with [redacted]");
-  assert.deepEqual(byId["outcome:o1"]?.turnQueries, ["billing migration order password=[redacted]"]);
-  assert.equal(byId["outcome:o2"]?.request, undefined, "a DM turn is never quoted under the default allowedChatTypes");
+  assert.equal(byId["incident:current:o1"]?.request, "deploy billing with [redacted]");
+  assert.deepEqual(byId["incident:current:o1"]?.turnQueries, ["billing migration order password=[redacted]"]);
+  assert.equal(byId["incident:current:o2"]?.request, undefined, "a DM turn is never quoted under the default allowedChatTypes");
   assert.doesNotMatch(JSON.stringify(evidence), /sk-billingsecret|letmein|private dm/u);
   assert.ok(evidence.every(item => item.text.length <= 401));
 });
@@ -862,7 +871,7 @@ test("too few replay examples is detected before any model spend and is not wate
   // Negatives arrive later; the skill's own evidence (and so its digest) is unchanged, yet it is evaluated now.
   for (let i = 0; i < 4; i++) {
     f.query(`other-${i}`, `summarize the weather report ${i}`);
-    f.open(`other-${i}`, "/elsewhere/weather/SKILL.md", true);
+    f.open(`other-${i}`, "/elsewhere/weather/SKILL.md", false);
   }
   const second = await runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true }));
   assert.equal(second.status, "ok", JSON.stringify(second));
@@ -1055,6 +1064,7 @@ test("Skills skips item limits and isolated invalid output without starving capp
 
 test("pitfall provider faults retry, item limits wait for a new model", async t => {
   const f = fixture(t);
+  f.route("hurt", "rk", [f.skillPath]);
   f.outcome("bad", f.skillPath, "hurt", "rk");
   const calls: string[] = [];
   const runner: Pick<StewardRunner, "complete"> = { async complete(req) {
@@ -1147,7 +1157,7 @@ test("applied pitfall bullets do not retrigger an unchanged hurt sample", async 
   f.route("hurt", "rk", [f.skillPath]);
   f.outcome("o1", f.skillPath, "hurt", "rk");
   const { runner, calls } = fakeRunner({ pitfall: () => ({ shouldPatch: true, rationale: "fix",
-    pitfalls: ["check flags FIRST.", "Verify staging.", "verify   staging."].map(text => ({ text, evidenceIds: ["outcome:o1"] })) }) });
+    pitfalls: ["check flags FIRST.", "Verify staging.", "verify   staging."].map(text => ({ text, evidenceIds: ["incident:current:o1"] })) }) });
   const run = () => runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1 }));
   assert.equal((await run()).pitfallPatches, 1);
   const [proposal] = listSkillProposals(f.db, { agentId: AGENT });
@@ -1290,7 +1300,7 @@ test("a description apply displaces a pitfall patch, which rebases and converges
   f.route("hurt", "rk", [f.skillPath]);
   f.outcome("o1", f.skillPath, "hurt", "rk");
   const { runner, calls } = fakeRunner({
-    pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [{ text: "Verify staging.", evidenceIds: ["outcome:o1"] }] }),
+    pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [{ text: "Verify staging.", evidenceIds: ["incident:current:o1"] }] }),
   });
   const run = () => runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1 }));
   const apply = (id: string) => {
@@ -1324,7 +1334,7 @@ test("a superseded pitfall already added by hand needs no proposal or model", as
   f.route("hurt", "rk", [f.skillPath]);
   f.outcome("o1", f.skillPath, "hurt", "rk");
   const { runner, calls } = fakeRunner({ pitfall: () => ({ shouldPatch: true, rationale: "r",
-    pitfalls: [{ text: "Verify staging.", evidenceIds: ["outcome:o1"] }] }) });
+    pitfalls: [{ text: "Verify staging.", evidenceIds: ["incident:current:o1"] }] }) });
   const run = () => runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1 }));
   const first = await run();
   writeFileSync(f.skillPath, DEPLOY + "\n## Pitfalls\n\n* VERIFY staging.\n");
@@ -1342,7 +1352,7 @@ test("the replay breaker stops judgments while pitfall and new skill drafting st
   f.crystal("c1", { title: "Invoice reconciliation", summary: "Reconcile invoices against the ledger", corpora: ["knowledge"] });
   const { runner } = fakeRunner({
     description: () => ({ shouldPropose: true, description: "Ship a release to production", rationale: "r" }),
-    pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [{ text: "Check migrations", evidenceIds: ["outcome:o1"] }] }),
+    pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [{ text: "Check migrations", evidenceIds: ["incident:current:o1"] }] }),
     new_skill: RELEASE_DRAFT,
   });
   const opts = f.options({ runner, scoreCatalog: async () => { throw new Error("down"); }, replayConcurrency: 1,
@@ -1362,3 +1372,110 @@ test("an exhausted pass budget prevents even the first description draft", async
   assert.equal(result.status, "ok");
   assert.equal(calls.length, 0);
 });
+
+test("two available incidents but one distinct citation never creates a patch or redrafts", async t => {
+  const f = fixture(t);
+  for (const id of ["a","b"]) {
+    f.route(id,id,[f.skillPath]);
+    f.outcome(id,f.skillPath,"hurt",id);
+  }
+  const {runner,calls} = fakeRunner({pitfall:() => ({shouldPatch:true,rationale:"r",pitfalls:[
+    {text:"Check flags",evidenceIds:["incident:current:a","incident:current:a","postmortem:b"]},
+  ]})});
+  const run = () => runStewardSkillsPass(f.options({runner,enablePitfallPatches:true}));
+  assert.equal((await run()).rejected[0]?.reason,"ungrounded");
+  assert.equal((await run()).modelCalls,0);
+  assert.equal(calls.length,1);
+  assert.deepEqual(listSkillProposals(f.db,{agentId:AGENT}),[]);
+});
+
+test("mature fresh misses count, pinned opens and pinned deliveries remain neutral", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  for (const id of ["pin","opened-pin","new","recent"]) {
+    f.query(id,"request "+id);
+    f.route(id,id,[f.skillPath], START-(id === "recent" ? 1 : 55*MINUTE));
+  }
+  f.open("opened-pin",f.skillPath,false);
+  f.db.exec(`UPDATE skill_routing_events SET fresh_json='[]',outcome='active_reused' WHERE run_id LIKE '%pin';
+    UPDATE skill_open_events SET was_pinned=1 WHERE run_id='opened-pin'`);
+  const { runner,calls } = fakeRunner({ description:decline });
+  const run = () => runStewardSkillsPass(f.options({runner,enableDescriptionOptimizer:true,scoreCatalog:keywordScorer}));
+  assert.equal((await run()).modelCalls,1);
+  const prompt = JSON.parse(calls[0]!.userPrompt);
+  assert.deepEqual(prompt.falseActivations,["request new"]);
+  assert.equal(prompt.missedRequests.length,6);
+  assert.equal((await run()).modelCalls,0);
+});
+
+test("a shortfall withdrawn during drafting cannot publish a pitfall", async t => {
+  const f = fixture(t);
+  f.route("hurt-1", "rk1", [f.skillPath]);
+  f.outcome("o1", f.skillPath, "hurt", "rk1");
+  f.outcome("o2", f.skillPath, "hurt", "rk1");
+  const { runner } = fakeRunner({ pitfall: () => {
+    f.db.exec("UPDATE response_results SET active=0 WHERE id='o2'");
+    return { shouldPatch: true, rationale: "Fix", pitfalls: [
+      { text: "Check migrations", evidenceIds: ["incident:current:o1", "incident:current:o2"] },
+    ] };
+  } });
+  const run = () => runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true }));
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 1, pitfallPatches: 0 });
+  assert.equal(listSkillProposals(f.db, { agentId: AGENT }).length, 0);
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 0, pitfallPatches: 0 });
+});
+
+test("a pinned shortfall is pitfall evidence but cannot veto another run's positive or label a false activation", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  for (const run of ["pin", "fresh"]) {
+    f.query(run, "ship the emergency release");
+    f.route(run, run, [f.skillPath]);
+    f.outcome(run, f.skillPath, run === "pin" ? "hurt" : "helped", run);
+  }
+  f.db.exec(`UPDATE skill_routing_events SET fresh_json='[]',outcome='active_reused' WHERE run_id='pin';
+    UPDATE skill_open_events SET was_pinned=1 WHERE run_id='pin'`);
+  const { runner, calls } = fakeRunner({
+    description: () => ({ shouldPropose: true, description: "Ship a release to production", rationale: "r" }),
+    pitfall: () => ({ shouldPatch: false, rationale: "r", pitfalls: [] }),
+  });
+  const run = () => runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true,
+    enablePitfallPatches: true, minPitfallEvidence: 1 }));
+  assert.equal((await run()).modelCalls, 2);
+  assert.deepEqual(JSON.parse(calls[0]!.userPrompt).falseActivations, []);
+  assert.match(calls[1]!.userPrompt, /incident:current:pin/);
+  const [proposal] = listSkillProposals(f.db, { agentId: AGENT });
+  assert.partialDeepStrictEqual(proposal?.replayMetrics, { positives: 7, negatives: 4 });
+  assert.equal((await run()).modelCalls, 0);
+});
+
+for (const mode of ["pending", "stranded", "human", "during apply"] as const) {
+  test(`pitfall installation rechecks cited incidents for ${mode}`, async t => {
+    const f = fixture(t);
+    f.route("hurt", "rk", [f.skillPath]);
+    for (const id of ["a", "b", "uncited"]) f.outcome(id, f.skillPath, "hurt", "rk");
+    const { runner } = fakeRunner({ pitfall: () => ({ shouldPatch: true, rationale: "fix", pitfalls: [
+      { text: "Check migrations", evidenceIds: ["incident:current:a", "incident:current:b"] },
+    ] }) });
+    assert.equal((await runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true }))).pitfallPatches, 1);
+    const [proposal] = listSkillProposals(f.db, { agentId: AGENT });
+    const id = proposal!.id, allowedSources = [{ root: join(f.root, "skills"), pattern: "*/SKILL.md" }];
+    if (mode === "stranded") reviewSkillProposal(f.db, { id, agentId: AGENT, decision: "approved", reviewedBy: "steward:auto-apply" });
+    const apply = () => autoApplySkillProposals({ db: f.db, agentId: AGENT, allowedSources, kinds: ["pitfall_patch"],
+      maxPerRun: 0, gates: GATES, minPitfallEvidence: 2, signal: new AbortController().signal, nowMs: START, responseCohort: "current" });
+    const inFlight = mode === "during apply" ? apply() : undefined;
+    f.db.exec("UPDATE response_results SET active=0 WHERE id='b'");
+    assert.deepEqual((await (inFlight ?? apply())).applied, []);
+    assert.equal(f.live().content, DEPLOY);
+    if (mode === "during apply") return;
+    if (mode === "human") {
+      reviewSkillProposal(f.db, { id, agentId: AGENT, decision: "approved", reviewedBy: "operator" });
+      assert.equal(applyApprovedProposal(f.db, { agentId: AGENT, id, allowedSources }).status, "applied");
+    } else {
+      f.db.exec("UPDATE response_results SET active=1 WHERE id='b'");
+      assert.deepEqual((await apply()).applied.map(row => row.id), [id]);
+    }
+    assert.match(f.live().content, /Check migrations/);
+    assert.deepEqual((await apply()).applied, []);
+  });
+}

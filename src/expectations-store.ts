@@ -245,8 +245,10 @@ export function redactSecrets(text: string): string {
   const step1 = text.replace(/https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/giu, "[redacted]")
     .replace(/-----BEGIN [\w ]*PRIVATE KEY-----[\s\S]*?(?:-----END [\w ]*PRIVATE KEY-----|$)/gu, "[redacted]")
     .replace(/\b(?:Bearer|Authorization\s*:\s*Basic)\s+[^\s"',;\]}]+|\b(?:sk-|xox[baprs]-|gh[pousr]_|github_pat_)[A-Za-z0-9_-]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}/giu, "[redacted]");
-  return redactCredentialAssignments(step1)
-    .replace(/(\b[a-z][\w+.-]{0,32}:\/\/)[^\s/@:]+:[^\s/@]+@/giu, "$1[redacted]@");
+  // Unlimited excerpts can contain long runs of identifiers. Both scans require literal delimiters.
+  const assigned = /[:=]/u.test(step1) ? redactCredentialAssignments(step1) : step1;
+  if (!assigned.includes("@")) return assigned;
+  return assigned.replace(/(\b[a-z][\w+.-]{0,32}:\/\/)[^\s/@:]+:[^\s/@]+@/giu, "$1[redacted]@");
 }
 
 const SECRET_KEY = /api[_ -]?key|token|credential|password|passwd|secret/iu;

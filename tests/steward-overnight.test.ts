@@ -1,12 +1,16 @@
+import { resolveConfig } from "../src/config.js";
+import { ResponseTranscriptReader } from "../src/response-episodes.js";
+import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { deepThoughtAudienceKey, DeepThoughtStore } from "../src/deep-thought-store.js";
 import { ensureMemoryCrystalsSchema, listCoreMemories } from "../src/memory-crystals.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { runStewardSkillsPass } from "../src/steward-skills.js";
+import { grade, legacyOutcomes, memoryHit, openedSkill } from "./helpers/outcome-signals.js";
 import { openRecallLedger, writeRecallBatch } from "../src/recall-ledger.js";
 import {
   ensureOvernightThinkingSchema, formatVoltaireDailyLogNote, listShortfallPostmortems, listVoltaireShifts, OVERNIGHT_KIND,
@@ -63,6 +67,7 @@ function fixture(t: TestContext) {
       .run(`evt-${++eventSeq}`, atMs, AGENT, "whisperer", overrides.sessionKey ?? CHANNEL_SESSION, "slack", "default",
         overrides.senderId ?? "U1", overrides.chatType ?? "channel", question, JSON.stringify(overrides.corpora ?? ["notes"]),
         "decision", "emitted");
+    recallDb.prepare("UPDATE recall_queries SET run_id=event_key,session_id=event_key WHERE event_key=?").run(`evt-${eventSeq}`);
     return `evt-${eventSeq}`;
   };
   const observe = (question: string, answer: string, generation: number, atMs = START - 10 * DAY, audienceKey = AUDIENCE) =>
@@ -70,7 +75,7 @@ function fixture(t: TestContext) {
       collectionGenerations: { notes: generation }, answer, confidence: "high",
       citations: [{ source: "notes:people/bek.md", quote: answer }], nowMs: atMs });
   const options = (overrides: Partial<OvernightThinkingPassOptions> & Pick<OvernightThinkingPassOptions, "runner">): OvernightThinkingPassOptions => ({
-    agentId: AGENT, owner: "test-owner", workStore, timezone: "UTC", now: () => time, heartbeatMs: 60_000, ...overrides,
+    agentId: AGENT, responseCohort: "current", owner: "test-owner", workStore, timezone: "UTC", now: () => time, heartbeatMs: 60_000, ...overrides,
   });
   return {
     root, dbPath, workStore, recallQuery, observe, options,
@@ -117,15 +122,15 @@ test("plain Node loads the overnight steward without OpenClaw and registers STRI
       "question_hash", "audience_key", "prior_observation_id", "new_observation_id", "shift_type", "confidence", "prior_truth",
       "new_truth", "summary", "citations_json", "detected_at_ms"]);
     assert.deepEqual(db.prepare("PRAGMA table_info(shortfall_postmortems)").all().map(row => row.name), ["id", "agent_id", "outcome_id",
-      "evidence_turn_id", "subject_kind", "subject_id", "root_cause", "diagnosis", "recommended_fix", "confidence", "analyzed_at_ms"]);
+      "evidence_turn_id", "subject_kind", "subject_id", "root_cause", "diagnosis", "recommended_fix", "confidence", "analyzed_at_ms", "used_excerpts"]);
     assert.throws(() => db.exec(`INSERT INTO voltaire_shifts VALUES ('s','main','q','h','a',NULL,NULL,'vibes','high','p','n','s','[]',0)`),
       /CHECK constraint/);
     assert.throws(() => db.exec(`INSERT INTO voltaire_shifts VALUES ('s','main','q','h','a',NULL,NULL,'updated','high','p','n','s','nope',0)`),
       /CHECK constraint/);
-    assert.throws(() => db.exec(`INSERT INTO shortfall_postmortems VALUES ('p','main','o','t','skill','s','gremlins','d','f','high',0)`),
+    assert.throws(() => db.exec(`INSERT INTO shortfall_postmortems VALUES ('p','main','o','t','skill','s','gremlins','d','f','high',0,0)`),
       /CHECK constraint/);
-    db.exec(`INSERT INTO shortfall_postmortems VALUES ('p','main','o','t','skill','s','other','d','f','high',0)`);
-    assert.throws(() => db.exec(`INSERT INTO shortfall_postmortems VALUES ('p2','main','o','t','skill','s','other','d','f','high',0)`),
+    db.exec(`INSERT INTO shortfall_postmortems VALUES ('p','main','o','t','skill','s','other','d','f','high',0,0)`);
+    assert.throws(() => db.exec(`INSERT INTO shortfall_postmortems VALUES ('p2','main','o','t','skill','s','other','d','f','high',0,0)`),
       /UNIQUE constraint/);
     db.exec("UPDATE memory_schema SET version=2 WHERE component='overnight_thinking'");
     assert.throws(() => ensureOvernightThinkingSchema(db), /Unsupported overnight_thinking schema version/);
@@ -477,14 +482,14 @@ test("mixed human + internal-context turns feed only the human text to deep_thou
 
 test("post-mortems: each hurt outcome is diagnosed once and stored; re-runs are idempotent", async t => {
   const f = fixture(t);
-  new OutcomeLedgerStore(f.workStore.db).close();
   const evidence = f.recallQuery("When is the Perelel review?", START - DAY);
-  const insert = f.workStore.db.prepare(`INSERT INTO memory_outcomes (id, agent_id, subject_kind, subject_id, verdict, confidence,
-    evidence_turn_id, signals_json, measured_at) VALUES (?,?,?,?,?,?,?,?,?)`);
-  insert.run("out-hurt", AGENT, "memory_hit", "memory/2026-10-01.md", "hurt", 0.8, `query:${evidence}`,
-    JSON.stringify({ correction: true, note: "user said token=abc123 is wrong date" }), START - DAY);
-  insert.run("out-helped", AGENT, "skill", "skills/x/SKILL.md", "helped", 0.9, "route:r1", "{}", START - DAY);
-  insert.run("out-other-agent", "theo", "skill", "skills/y/SKILL.md", "hurt", 0.9, "route:r2", "{}", START - DAY);
+  const db = f.workStore.db;
+  grade(db,"out-hurt",START - DAY,evidence,"correction",false);
+  db.exec(`INSERT INTO recall_hits(query_id,hit_at_ms,raw_leaf_id,passage_id,corpus,source_path,start_line,end_line,retrieval_rank,disposition)
+    SELECT id,created_at_ms,'a','b','memory','first',1,2,1,'emitted' FROM recall_queries
+    UNION ALL SELECT id,created_at_ms,'a','b','memory','second',1,2,2,'emitted' FROM recall_queries`);
+  grade(db,"out-helped",START - DAY,evidence,"success");
+  grade(db,"out-unbound",START - DAY,"missing","correction",false);
   const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "stale_memory", confidence: "high",
     diagnosis: "An October daily note with the old review date was surfaced.",
     recommendedFix: "Annotate memory/2026-10-01.md as superseded by the November schedule." }) });
@@ -492,17 +497,17 @@ test("post-mortems: each hurt outcome is diagnosed once and stored; re-runs are 
   assert.equal(first.status, "completed");
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.purpose, "overnight_postmortem");
-  assert.equal(calls[0]!.payload.subjectKind, "memory_hit");
+  assert.equal(calls[0]!.payload.subjectKind, "response_episode");
   assert.equal(calls[0]!.payload.recallQuery, "When is the Perelel review?");
   assert.doesNotMatch(JSON.stringify(calls[0]!.payload), /abc123/u, "signals are redacted");
   assert.equal(first.postmortems.analyzed, 1);
   const [pm] = listShortfallPostmortems(f.dbPath, { agentId: AGENT });
-  assert.equal(pm?.outcomeId, "out-hurt");
+  assert.equal(pm?.outcomeId, "episode:current:out-hurt");
   assert.equal(pm?.rootCause, "stale_memory");
-  assert.equal(pm?.evidenceTurnId, `query:${evidence}`);
-  assert.equal(pm?.subjectId, "memory/2026-10-01.md");
+  assert.equal(pm?.evidenceTurnId, "episode:current:out-hurt");
+  assert.equal(pm?.subjectId, "out-hurt");
   assert.match(pm?.recommendedFix ?? "", /superseded/u);
-  assert.equal(summarizeOvernightThinking(f.dbPath, { agentId: AGENT }).pendingHurtOutcomes, 0);
+  assert.equal(summarizeOvernightThinking(f.dbPath, { agentId: AGENT, responseCohort: "current" }).pendingHurtOutcomes, 0);
 
   f.advance(721 * MINUTE);
   const second = await runOvernightThinkingPass(f.options({ runner, voltaireEnabled: false, preAnswerEnabled: false }));
@@ -515,13 +520,10 @@ test("post-mortems: recall query text from a chat type outside recallChatTypes n
   for (const recallChatTypes of [undefined, ["channel", "group", "direct"]]) {
     await t.test(recallChatTypes ? "direct opted in" : "default", async t => {
       const f = fixture(t);
-      new OutcomeLedgerStore(f.workStore.db).close();
       const evidence = f.recallQuery("What did my doctor say about the biopsy?", START - DAY,
         { sessionKey: "agent:main:slack:direct:u1", chatType: "direct" });
-      f.workStore.db.prepare(`INSERT INTO memory_outcomes (id, agent_id, subject_kind, subject_id, verdict, confidence,
-        evidence_turn_id, signals_json, measured_at) VALUES (?,?,?,?,?,?,?,?,?)`)
-        .run("out-dm", AGENT, "memory_hit", "memory/2026-10-01.md", "hurt", 0.8, `query:${evidence}`, "{}", START - DAY);
-      const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "other", confidence: "low", diagnosis: "d", recommendedFix: "f" }) });
+      grade(f.workStore.db,"out-dm",START - DAY,evidence);
+      const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "other", confidence: "high", diagnosis: "d", recommendedFix: "f" }) });
       const result = await runOvernightThinkingPass(f.options({ runner, voltaireEnabled: false, preAnswerEnabled: false,
         ...(recallChatTypes ? { recallChatTypes } : {}) }));
       assert.equal(result.postmortems.analyzed, 1);
@@ -533,17 +535,15 @@ test("post-mortems: recall query text from a chat type outside recallChatTypes n
 test("post-mortems use lexical fallback and send only configured human evidence", async t => {
   const f = fixture(t);
   const db = f.workStore.db;
-  new OutcomeLedgerStore(db).close();
   const queries = ["", "  ", "HEARTBEAT_OK", "[cron:job] automation task", "local control",
     "Real question sk-hidden123\nOpenClaw runtime context:\nHIDDEN\nEnd OpenClaw runtime context.", "stored automation"];
   for (const [i, query] of queries.entries()) {
     const key = f.recallQuery(query, START - DAY);
     db.prepare("UPDATE recall_queries SET lex_query=?, input_family=? WHERE event_key=?")
       .run(`fallback ${i}`, i === 6 ? "cron_wrapper" : null, key);
-    db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-      VALUES (?,?,'memory_hit',?,'hurt',0.8,?,'{}',?)`).run(`out-${i}`, AGENT, `doc-${i}`, `query:${key}`, START - DAY);
+    grade(db,`out-${i}`,START - DAY,key);
   }
-  const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "other", confidence: "low", diagnosis: "d", recommendedFix: "f" }) });
+  const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "other", confidence: "high", diagnosis: "d", recommendedFix: "f" }) });
   const run = () => runOvernightThinkingPass(f.options({ runner, voltaireEnabled: false, preAnswerEnabled: false,
     syntheticInput: { extraExactAliases: ["local control"] }, maxPostmortemsPerRun: 0 }));
   assert.equal((await run()).postmortems.analyzed, queries.length);
@@ -554,7 +554,7 @@ test("post-mortems use lexical fallback and send only configured human evidence"
   assert.equal(calls.length, queries.length);
 });
 
-test("post-mortems: a missing Outcome Ledger table is skipped gracefully", async t => {
+test("post-mortems: a missing Response Audit table is skipped gracefully", async t => {
   const f = fixture(t);
   const { runner, calls } = fakeRunner({});
   const result = await runOvernightThinkingPass(f.options({ runner, voltaireEnabled: false, preAnswerEnabled: false }));
@@ -646,9 +646,7 @@ test("quiet hours gate the pass, including a midnight wrap 22..6", async t => {
 test("a lost fence publishes nothing", async t => {
   const f = fixture(t);
   f.observe(QUESTION, "Bek loves Adidas.", 3);
-  new OutcomeLedgerStore(f.workStore.db).close();
-  f.workStore.db.prepare(`INSERT INTO memory_outcomes (id, agent_id, subject_kind, subject_id, verdict, confidence, evidence_turn_id,
-    signals_json, measured_at) VALUES ('o1', ?, 'skill', 'skills/a/SKILL.md', 'hurt', 0.7, 'route:r', '{}', ?)`).run(AGENT, START - DAY);
+  grade(f.workStore.db,"o1",START - DAY);
   const { runner, calls } = fakeRunner({
     voltaire: () => ({ shifted: true, shiftType: "updated", confidence: "high", priorTruth: "Adidas", newTruth: "Yeezys", summary: "moved" }),
     postmortem: () => ({ rootCause: "wrong_skill", confidence: "medium", diagnosis: "d", recommendedFix: "f" }),
@@ -1166,13 +1164,7 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
 
   // 6) Postmortem strikes only on item faults (not transient/aborted), and struck-out outcomes never starve older ones behind LIMIT.
   const fPm = fixture(t);
-  new OutcomeLedgerStore(fPm.workStore.db).close();
-  const insertHurt = (id: string, measuredAt: number) => {
-    fPm.workStore.db.prepare(`INSERT INTO memory_outcomes
-      (id, agent_id, subject_kind, subject_id, verdict, confidence, evidence_turn_id, signals_json, measured_at)
-      VALUES (?, ?, 'skill', ?, 'hurt', 0.9, ?, '{}', ?)`)
-      .run(id, AGENT, `skill-${id}`, `turn-${id}`, measuredAt);
-  };
+  const insertHurt = (id: string, measuredAt: number) => grade(fPm.workStore.db,id,measuredAt);
   insertHurt("new-poison", START - 1000);
   insertHurt("old-good", START - 2000);
   // Two transient/aborted passes must NOT strike out new-poison before it gets a fair shot.
@@ -1185,7 +1177,7 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
   const pmRunner = {
     async complete<T>(req: { userPrompt: string }) {
       pmCalls += 1;
-      if (req.userPrompt.includes("skill-new-poison")) {
+      if (req.userPrompt.includes("new-poison")) {
         return { ok: false as const, code: "invalid_output" as const, error: "bad json", retryable: false, usage: { requests: 1 } };
       }
       return {
@@ -1196,9 +1188,7 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
       };
     },
   };
-  // Pass 1 & 2 strike out new-poison (cap = 2); Pass 3 must skip it BEFORE maxPostmortemsPerRun=1 and diagnose old-good!
-  await runOvernightThinkingPass(fPm.options({ runner: pmRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
-  fPm.advance(721 * MINUTE);
+  // A terminal invalid output must be skipped before LIMIT on the next pass.
   await runOvernightThinkingPass(fPm.options({ runner: pmRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
   fPm.advance(721 * MINUTE);
   const rPm3 = await runOvernightThinkingPass(fPm.options({ runner: pmRunner, voltaireEnabled: false, preAnswerEnabled: false, maxPostmortemsPerRun: 1 }));
@@ -1248,11 +1238,7 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
   //    and postmortem `provider_error` advances both the breaker and bounded item retries.
   const fBusyPm = fixture(t);
   fBusyPm.observe(QUESTION, "Bek loves Adidas.", 3);
-  new OutcomeLedgerStore(fBusyPm.workStore.db).close();
-  fBusyPm.workStore.db.prepare(`INSERT INTO memory_outcomes
-    (id, agent_id, subject_kind, subject_id, verdict, confidence, evidence_turn_id, signals_json, measured_at)
-    VALUES ('pm-busy', ?, 'skill', 'skill-x', 'hurt', 0.9, 'turn-1', '{}', ?)`)
-    .run(AGENT, START - 1000);
+  grade(fBusyPm.workStore.db,"pm",START - 1000);
   const busyProbe = investigator(() => ({ status: "busy", answer: "", citations: [] }));
   const rBusyPm = await runOvernightThinkingPass(fBusyPm.options({
     runner: pmRunner, investigate: busyProbe.investigate, preAnswerEnabled: false,
@@ -1261,18 +1247,17 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
   assert.equal(rBusyPm.postmortems.analyzed, 1, "Deep Thought busy does not block postmortems");
 
   const fPmErr = fixture(t);
-  new OutcomeLedgerStore(fPmErr.workStore.db).close();
-  fPmErr.workStore.db.prepare(`INSERT INTO memory_outcomes
-    (id, agent_id, subject_kind, subject_id, verdict, confidence, evidence_turn_id, signals_json, measured_at)
-    VALUES ('pm-err', ?, 'skill', 'skill-err', 'hurt', 0.9, 'turn-err', '{}', ?)`)
-    .run(AGENT, START - 1000);
+  grade(fPmErr.workStore.db,"pm",START - 1000);
   let pmErrCalls = 0;
   const pmErrRunner = { async complete() { pmErrCalls += 1; return { ok: false as const, code: "provider_error" as const, error: "400", retryable: false, usage: { requests: 1 } }; } };
   for (let i = 0; i < 3; i++) {
     if (i > 0) fPmErr.advance(721 * MINUTE);
     await runOvernightThinkingPass(fPmErr.options({ runner: pmErrRunner, voltaireEnabled: false, preAnswerEnabled: false }));
+    assert.equal(pmErrCalls, Math.min(i + 1, 2));
+    assert.equal(summarizeOvernightThinking(fPmErr.dbPath, { agentId: AGENT, responseCohort: "current" }).pendingHurtOutcomes,
+      i === 0 ? 1 : 0);
   }
-  assert.equal(pmErrCalls, 2, "postmortem provider_error caps at 2 attempts instead of looping every pass");
+  assert.equal(pmErrCalls, 2, "an ambiguous provider error exhausts its single retry");
 });
 
 test("recall-mined Pre-Answers use the host's audience and converge on the saved answer", async t => {
@@ -1353,17 +1338,168 @@ test("a channel-only recall window cannot make an older pooled OODA DM observati
 
 test("publishing postmortems preserves index startup backoff until recovery", async t => {
   const f = fixture(t);
-  new OutcomeLedgerStore(f.workStore.db).close();
-  const add = f.workStore.db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,
-    evidence_turn_id,signals_json,measured_at) VALUES (?,?,'skill','skill','hurt',1,?,'{}',?)`);
   const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "other", confidence: "high",
     diagnosis: "Bad route.", recommendedFix: "Review the rule." }) });
   const run = (indexUnavailable: boolean) => runOvernightThinkingPass(f.options({ runner, indexUnavailable, ignoreDueAt: true }));
   for (const delay of [15, 30]) {
-    add.run("hurt-" + delay, AGENT, "route:" + delay, START - DAY);
+    grade(f.workStore.db,"hurt-" + delay, START - DAY);
     assert.partialDeepStrictEqual(await run(true), { postmortems: { analyzed: 1 }, nextDueAt: START + delay * MINUTE });
   }
   assert.equal((await run(false)).status, "empty");
   assert.equal((await run(true)).nextDueAt, START + 15 * MINUTE);
   assert.equal(calls.length, 2);
+});
+
+test("postmortem attempts survive 200+ terminal inputs, forced reruns and one changed incident", async t => {
+  const f = fixture(t), db = f.workStore.db;
+  for (let i = 0; i < 210; i++) grade(db,"episode-"+i,START - DAY);
+  grade(db,"late",START - 40*DAY);
+  db.prepare("UPDATE response_results SET assessed_at=? WHERE id='late'").run(START-100);
+  grade(db,"expired",START - 45*DAY);
+  grade(db,"legacy",START-DAY);
+  ensureOvernightThinkingSchema(db);
+  legacyOutcomes(db);
+  db.exec(`INSERT INTO memory_outcomes(id,agent_id,signals_json) VALUES ('outcome','main','{"responseEpisodeId":"legacy"}');
+    INSERT INTO shortfall_postmortems VALUES ('pm','main','outcome','t','skill','file','other','d','f','high',1,0)`);
+  const { runner, calls } = fakeRunner({ postmortem: payload => {
+    if (payload.subjectId === "episode-0") return {rootCause:"other",confidence:"high",diagnosis:"ok",recommendedFix:"fix"};
+    if (payload.subjectId === "episode-1") return {rootCause:"other",confidence:"high",diagnosis:"",recommendedFix:""};
+    return { rootCause:"other",confidence:"low",diagnosis:"uncertain",recommendedFix:"unknown" };
+  } });
+  const run = (lookbackDays=30) => runOvernightThinkingPass(f.options({ runner, voltaireEnabled:false,preAnswerEnabled:false,
+    maxPostmortemsPerRun:0,ignoreDueAt:true,lookbackDays }));
+  assert.deepEqual((await run()).postmortems,{ candidates:211, analyzed:1 });
+  assert.equal((await run()).postmortems.candidates,0);
+  assert.equal(calls.length,211);
+  const pending = () => summarizeOvernightThinking(db, { agentId: AGENT, responseCohort: "current" }).pendingHurtOutcomes;
+  assert.equal(pending(), 1, "only the expired incident has no terminal attempt");
+  db.exec("UPDATE response_results SET input_hash='changed' WHERE id='episode-0'");
+  assert.equal(pending(), 2);
+  assert.deepEqual((await run()).postmortems,{ candidates:1, analyzed:1 });
+  assert.equal(calls.at(-1)?.payload.subjectId,"episode-0");
+  assert.equal((await run(0)).postmortems.candidates,1);
+  assert.equal(calls.at(-1)?.payload.subjectId,"expired");
+  assert.equal((await run(0)).postmortems.candidates,0);
+  assert.equal(listShortfallPostmortems(db).length,2);
+});
+
+test("postmortems recheck active eligibility after inference and do not cache a stale attempt", async t => {
+  const f = fixture(t), db = f.workStore.db;
+  memoryHit(db,"run","guide",START-DAY,true);
+  grade(db,"failure",START-DAY,"run","correction",false);
+  const { runner, calls } = fakeRunner({ postmortem: () => {
+    if (calls.length === 1) db.exec("UPDATE response_results SET active=0");
+    return {rootCause:"other",confidence:"high",diagnosis:"ok",recommendedFix:"fix"};
+  } });
+  const run = () => runOvernightThinkingPass(f.options({ runner,voltaireEnabled:false,preAnswerEnabled:false,ignoreDueAt:true }));
+  assert.equal((await run()).postmortems.analyzed,0);
+  db.exec("UPDATE response_results SET active=1");
+  assert.equal((await run()).postmortems.analyzed,1);
+  assert.equal((await run()).postmortems.candidates,0);
+  assert.equal(calls.length,2);
+});
+
+test("opt-in response excerpts use only the matching visible answer and correction and recheck transcript freshness", async t => {
+  const f = fixture(t), db = f.workStore.db;
+  const databasePath = join(f.root,"agent.sqlite");
+  using transcript = createAgentDatabase(databasePath);
+  insertSession(transcript,{ sessionId:"s", chatType:"direct" });
+  const user = (content:string) => ({ role:"user",content,__openclaw:{ senderId:"owner",senderIdentity:{ senderKind:"human" },
+    transport:{channel:"slack",conversationRef:"conversation-s"} } });
+  const messages = [user("Original question"),{role:"assistant",content:"SECRET_DRAFT",openclawDisplayContent:"Visible sk-secretexcerpt123456789",stopReason:"stop"},
+    user("No, use Thursday"),{role:"assistant",content:"FOLLOWUP_REPLY",stopReason:"stop"}];
+  for (const [i,message] of messages.entries()) {
+    transcript.prepare("INSERT INTO transcript_events VALUES(?,?,?,?)").run("s",i+1,JSON.stringify({type:"message",message}),START-DAY+i);
+    transcript.prepare("INSERT INTO session_transcript_active_events VALUES(?,?,?,?)").run("s",i,i+1,i);
+  }
+  const { responseAudit } = resolveConfig({ responseAudit:{enabled:true,senderIds:["owner"]} });
+  const reader = new ResponseTranscriptReader(databasePath,AGENT);
+  const episode = reader.read("s",responseAudit)!.episodes[0]!;
+  reader.close();
+  grade(db,episode.id,episode.timestamp,"s","correction",true,"current",episode.inputHash);
+  const path = join(f.root, "SKILL.md");
+  writeFileSync(path, "---\nname: deploy\ndescription: Deploy services\n---\nDeploy carefully.\n");
+  openedSkill(db, path, "s", episode.timestamp);
+  db.exec("UPDATE recall_queries SET chat_type='direct'");
+  let rewrite = false;
+  const { runner, calls } = fakeRunner({ postmortem: payload => {
+    if (rewrite) transcript.exec("DELETE FROM session_transcript_active_events WHERE event_seq=3");
+    return {rootCause:"other",confidence:"high",diagnosis:payload.feedback ? "Use Thursday" : "ok",recommendedFix:"fix"};
+  } });
+  const run = (extra:Partial<OvernightThinkingPassOptions>) => runOvernightThinkingPass(f.options({ runner, responseAudit,databasePath,
+    ignoreDueAt:true,voltaireEnabled:false,preAnswerEnabled:false,recallChatTypes:["direct"],...extra }));
+  await run({});
+  await run({includeResponseExcerpts:true,recallChatTypes:["group"]});
+  db.exec("UPDATE response_results SET input_hash='stale'");
+  await run({includeResponseExcerpts:true});
+  assert.equal(calls.length,3);
+  for (const call of calls) assert.equal(call.payload.answer,undefined);
+  db.prepare("UPDATE response_results SET input_hash=?").run(episode.inputHash);
+  await run({includeResponseExcerpts:true,maxExcerptChars:0});
+  assert.equal(calls.at(-1)?.payload.answer,"Visible [redacted]");
+  assert.equal(calls.at(-1)?.payload.feedback,"No, use Thursday");
+  assert.doesNotMatch(JSON.stringify(calls),/SECRET_DRAFT|secretexcerpt|FOLLOWUP_REPLY/);
+  assert.doesNotMatch(JSON.stringify(listShortfallPostmortems(db)),/Visible|No, use Thursday/);
+  assert.equal(listShortfallPostmortems(db)[0]?.diagnosis, "Use Thursday");
+  assert.equal(db.prepare("SELECT used_excerpts FROM shortfall_postmortems").get()?.used_excerpts, 1);
+  const drafts: string[] = [];
+  await runStewardSkillsPass({ agentId: AGENT, owner: "test", workStore: f.workStore, now: () => START,
+    catalog: [{ name: "deploy", description: "Deploy services", path }], responseCohort: "current",
+    allowedChatTypes: ["direct"], enableDescriptionOptimizer: false, enableNewSkills: false, enablePitfallPatches: true,
+    minPitfallEvidence: 1, runner: { async complete(req) {
+      drafts.push(req.userPrompt);
+      return { ok: false, code: "invalid_output", error: "no draft", retryable: false, usage: { requests: 1 } };
+    } } });
+  assert.equal(drafts.length, 1);
+  assert.match(drafts[0]!, /root_cause/);
+  assert.doesNotMatch(drafts[0]!, /Thursday/);
+  rewrite=true;
+  const stale = await run({includeResponseExcerpts:true,maxExcerptChars:22});
+  assert.equal(stale.status,"completed",JSON.stringify(stale));
+  assert.equal(stale.postmortems.analyzed,0);
+  assert.equal(calls.at(-1)?.payload.answer,"Visible [re");
+});
+
+test("postmortems retry a timeout once, then converge with declined and low-confidence inputs", async t => {
+  const f = fixture(t), db = f.workStore.db;
+  for (const id of ["recover", "decline", "low"]) grade(db, id, START - DAY);
+  const pending = () => summarizeOvernightThinking(db, { agentId: AGENT, responseCohort: "current" }).pendingHurtOutcomes;
+  const calls: string[] = [];
+  const runner: Pick<StewardRunner, "complete"> = {
+    async complete<T>(req: StewardCompleteRequest<T>) {
+      const id = JSON.parse(req.userPrompt).subjectId;
+      calls.push(id);
+      if (id === "recover" && calls.indexOf(id) === calls.length - 1) {
+        return { ok: false, code: "timeout", error: "timed out", retryable: true, usage: { requests: 1 } };
+      }
+      return { ok: true, data: { rootCause: "other", confidence: id === "low" ? "low" : "high",
+        diagnosis: id === "decline" ? "" : "diagnosis", recommendedFix: "fix" } as T, usage: { requests: 1 }, backend: "responses_api" };
+    },
+  };
+  const run = () => runOvernightThinkingPass(f.options({ runner, voltaireEnabled: false, preAnswerEnabled: false, ignoreDueAt: true }));
+  assert.equal((await run()).postmortems.candidates, 3);
+  assert.equal(pending(), 1);
+  assert.deepEqual((await run()).postmortems, { candidates: 1, analyzed: 1 });
+  assert.equal(pending(), 0);
+  assert.equal((await run()).postmortems.candidates, 0);
+  assert.deepEqual(calls.slice(3), ["recover"]);
+  db.exec("UPDATE response_results SET input_hash='changed' WHERE id='low'");
+  assert.equal(pending(), 1);
+  await run();
+  assert.equal(calls.length, 5);
+  assert.equal(pending(), 0);
+});
+
+test("upgrading existing Overnight tables preserves old terminal attempts and defaults excerpt use to off", () => {
+  using db = new DatabaseSync(":memory:");
+  ensureOvernightThinkingSchema(db);
+  db.exec(`ALTER TABLE shortfall_postmortems DROP COLUMN used_excerpts;
+    ALTER TABLE shortfall_attempts DROP COLUMN attempts;
+    ALTER TABLE shortfall_attempts DROP COLUMN terminal;
+    INSERT INTO shortfall_postmortems VALUES ('pm','main','o','t','skill','file','other','d','f','high',1);
+    INSERT INTO shortfall_attempts VALUES ('main','o','digest','hash')`);
+  ensureOvernightThinkingSchema(db);
+  ensureOvernightThinkingSchema(db);
+  assert.equal(db.prepare("SELECT used_excerpts FROM shortfall_postmortems").get()?.used_excerpts, 0);
+  assert.deepEqual({ ...db.prepare("SELECT attempts,terminal FROM shortfall_attempts").get() }, { attempts: 1, terminal: 1 });
 });

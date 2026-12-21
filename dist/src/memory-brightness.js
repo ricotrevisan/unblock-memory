@@ -1,3 +1,4 @@
+import { memorySignals } from "./outcome-signals.js";
 import { DatabaseSync } from "node:sqlite";
 import { readPathSalience } from "./emotional-salience.js";
 import { HOT_PATH_BUSY_TIMEOUT_MS, readTableColumns } from "./memory-database.js";
@@ -11,13 +12,12 @@ export function brightnessRecipeHash(recipe) {
     return recipe === "off" ? "default" : `brightness:${recipe}`;
 }
 export function memorySubjectId(_corpus, path) {
-    // Outcome Ledger writes recall_hits.source_path verbatim; it does not add a corpus or locator prefix.
+    // Recall records recall_hits.source_path verbatim; it does not add a corpus or locator prefix.
     return path;
 }
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const OUTCOME_DECAY_MS = 30 * DAY_MS;
-const OUTCOME_WEIGHTS = { helped: 1, hurt: -1.5, ignored: -0.12 };
 // One bound batch parameter, without a SQLite variable-count limit on the number of subjects.
 const SUBJECTS = "(SELECT value FROM json_each(:subjects))";
 function accumulateActrEvidence(db, hasColumns, window, nowMs, decayRate, add) {
@@ -56,29 +56,24 @@ function accumulateOutcomeAndEmotionEvidence(db, hasColumns, params, add, emotio
                 emotionalEvidence.set(path, { salience: salienceScore, decayDelta: 0, hurt: false });
         }
     }
-    const hasOutcomes = hasColumns("memory_outcomes", "subject_id", "verdict", "confidence", "measured_at", "agent_id", "subject_kind");
+    const outcomes = memorySignals(db, { agentId, cohort: params.responseCohort, sinceMs: window.since, nowMs }, scope.subjects);
     const hasCore = hasColumns("core_memories", "agent_id", "source_path");
     const hasExpectations = hasColumns("expectations", "evidence_json", "surprise_score", "agent_id", "status", "resolved_at_ms");
-    if (!hasOutcomes && !hasCore && !hasExpectations && !emotionalEvidence.size)
+    if (!outcomes && !hasCore && !hasExpectations && !emotionalEvidence.size)
         return false;
     // Operator-tunable without a ceiling; only negative or non-finite values fall back to "no emotional effect".
     const stretch = Number.isFinite(emotionDecayStretch) ? Math.max(0, emotionDecayStretch) : 0;
     const maxBonus = Number.isFinite(emotionMaxBonus) ? Math.max(0, emotionMaxBonus) : 0;
-    if (hasOutcomes) {
-        for (const row of db.prepare(`SELECT subject_id, verdict, confidence, measured_at FROM memory_outcomes
-      WHERE agent_id=:agent AND subject_kind='memory_hit' AND measured_at BETWEEN :since AND :now
-        AND subject_id IN ${SUBJECTS}`).iterate(window)) {
-            const weight = OUTCOME_WEIGHTS[row.verdict];
-            const subject = String(row.subject_id);
-            const value = weight * Number(row.confidence);
-            const age = (nowMs - Number(row.measured_at)) / OUTCOME_DECAY_MS;
-            const baseline = value * Math.exp(-age);
-            add(subject, baseline);
-            const emotion = emotionalEvidence.get(subject);
-            if (emotion) {
-                emotion.decayDelta += value * Math.exp(-age / (1 + emotion.salience * stretch)) - baseline;
-                emotion.hurt ||= row.verdict === "hurt" && value < 0;
-            }
+    for (const { path, at, value } of outcomes ?? []) {
+        if (!value)
+            continue;
+        const age = (nowMs - at) / OUTCOME_DECAY_MS;
+        const baseline = value * Math.exp(-age);
+        add(path, baseline);
+        const emotion = emotionalEvidence.get(path);
+        if (emotion) {
+            emotion.decayDelta += value * Math.exp(-age / (1 + emotion.salience * stretch)) - baseline;
+            emotion.hurt ||= value < 0;
         }
     }
     if (hasCore) {
@@ -139,7 +134,7 @@ export function computeBrightnessMap(dbOrPath, options) {
                 ? accumulateActrEvidence(db, hasColumns, window, nowMs, decayRate, add)
                 : accumulateOutcomeAndEmotionEvidence(db, hasColumns, {
                     agentId, recipe, keys, scope, window, nowMs, lookbackDays,
-                    baselineMinInteractions: options.baselineMinInteractions, emotionDecayStretch, emotionMaxBonus,
+                    responseCohort: options.responseCohort, baselineMinInteractions: options.baselineMinInteractions, emotionDecayStretch, emotionMaxBonus,
                 }, add, emotionContributions);
             if (!hasSource)
                 return result;

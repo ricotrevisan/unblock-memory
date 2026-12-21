@@ -419,7 +419,7 @@ export function registerSkillWhisperer(
       // A missing run id must never collapse distinct routing events onto one key.
       eventKey: JSON.stringify([agentId, scope, nonBlank(runId) ?? randomUUID()]), createdAtMs: Date.now(),
       recipeHash, surface: surface ?? whispererSurface(context), mode: "fallback",
-      candidateCount: 0, scores: [], emitted, outcome: "no_candidates",
+      candidateCount: 0, scores: [], emitted, fresh: [], outcome: "no_candidates",
     };
 
     let routeRecorded = false;
@@ -430,18 +430,21 @@ export function registerSkillWhisperer(
       recordSkillEvent({ kind: "skill_routing", record: route });
     };
     let deferCommit = false;
-    const emit = (entries: readonly ActiveSkillEntry[], added = false, renderedOut?: string[], commitState?: () => void) => {
+    const emit = (entries: readonly ActiveSkillEntry[], additions: readonly ActiveSkillEntry[] = [], renderedOut?: string[], commitState?: () => void) => {
       const rendered = renderedOut ?? [];
       const block = renderedOut ? renderSkills(entries, limits.maxInjectedChars) : renderSkills(entries, limits.maxInjectedChars, rendered);
       if (!block) { commitState?.(); return; }
-      const outcome = added ? "emitted" : "active_reused";
+      const outcome = additions.length ? "emitted" : "active_reused";
       const result = { appendContext: block };
       let committed = false;
       const commitDelivery = () => {
         if (committed) return;
         committed = true;
         commitState?.();
-        if (route) emitted.push(...rendered);
+        if (route) {
+          emitted.push(...rendered);
+          route.fresh = additions.map(entry => entry.canonicalPath).filter(path => rendered.includes(path));
+        }
         state.rendered ??= new Set();
         for (const path of rendered) state.rendered.add(path);
         diagnose(outcome);
@@ -500,7 +503,7 @@ export function registerSkillWhisperer(
           state.skills?.set(entry.canonicalPath, entry);
         }
       };
-      return emit(combined, additions.length > 0, rendered, persist);
+      return emit(combined, additions, rendered, persist);
     };
 
     const run = async () => {

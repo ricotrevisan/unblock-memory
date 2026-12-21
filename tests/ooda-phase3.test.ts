@@ -27,8 +27,6 @@ import { shiftDate } from "../src/people-learning-time.js";
 import type { CaptainsLogExcerptRead } from "../src/steward-captains-log.js";
 import { runStewardExcerptRead, readActiveSessionWindows } from "../src/steward-transcript.js";
 import { OodaTranscriptSource } from "../src/ooda-transcript-reader.js";
-import type { OutcomeTranscriptRequest, OutcomeTranscriptResult } from "../src/outcome-transcript-worker.js";
-import { openWorkerReader, resolveWorkerSpec } from "../src/worker-threads.js";
 
 const exec = promisify(execFile);
 const cliPath = fileURLToPath(new URL("../dist/src/ooda-cli.js", import.meta.url));
@@ -264,7 +262,7 @@ test("OODA recall rhythms reuse the same unscoped audience as Whisperer and resp
   assert.equal(calls, 4);
 });
 
-test("OODA workers extract and publish facts, reconstruct episodes, grade feelings, and correlate durable delivery", async t => {
+test("OODA workers extract and publish facts, reconstruct episodes, grade feelings, and report raw signals", async t => {
   const h = await oodaMemory(t, { decisionModel: decisions, recallLedger: { enabled: true },
     steward: { ...steward, outcomeLedger: { matchWindowMs: 500 } },
     extraction: { enabled: true, publish: true, intervalMinutes: 0 },
@@ -339,15 +337,17 @@ test("OODA workers extract and publish facts, reconstruct episodes, grade feelin
   const shelf = join(h.state, MEMORY_DATABASE);
   await delay(500);
   const outcome = record(await h.rpc("steward.outcomes", { run: true }));
-  assert.equal(outcome?.status, "ok", JSON.stringify(outcome));
+  assert.deepEqual(outcome,{ status: "retired", kind: "outcome_ledger" });
+  for (const method of ["steward.run", "steward.requeue"] as const) {
+    assert.deepEqual(await h.rpc(method,{ kind:"outcome_ledger", ...(method === "steward.requeue" ? { scope:"bill" } : {}) }),outcome);
+  }
+  const reportSignals = record(await h.rpc("steward.outcomes"));
+  assert.ok(reportSignals?.signals);
   {
     using db = new DatabaseSync(shelf, { readOnly: true });
     assert.ok(Number(db.prepare("SELECT count(*) n FROM recall_queries WHERE run_id=?").get(runId)?.n) > 0);
     assert.ok(Number(db.prepare("SELECT count(*) n FROM recall_reads WHERE run_id=?").get(runId)?.n) > 0);
-    const signals = db.prepare("SELECT signals_json FROM memory_outcomes WHERE session_id=?").all(sessionId);
-    const evidence = signals.map(row => record(JSON.parse(String(row.signals_json))));
-    assert.ok(evidence.some(row => row?.outboundDelivered === true && row.outboundIntentId === "phase3-delivery" &&
-      row.replyEventId === reply.eventId && typeof row.responseEpisodeId === "string"), JSON.stringify(evidence));
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_outcomes'").get(),undefined);
     const human = record(JSON.parse(String(db.prepare("SELECT result FROM response_results WHERE status='ok'").get()?.result)).human);
     assert.equal(human?.provider, "matrix");
     assert.equal(JSON.parse(String(human?.key))[0], "matrix");
@@ -966,67 +966,11 @@ test("windowed workers retain backdated evidence without hydrating the out-of-wi
   }
   const { env } = resolveOodaConfig(h.host);
   assert.equal(env.transcriptSource.kind, "ooda");
-  const worker = openWorkerReader<OutcomeTranscriptRequest, OutcomeTranscriptResult>(
-    resolveWorkerSpec(new URL("../src/outcome-transcript-worker.ts", import.meta.url)), { workerData: env.transcriptSource });
-  try {
-    const evidence = await worker.request({ sessionId, from, through });
-    assert.ok("branch" in evidence && evidence.branch);
-    assert.deepEqual(evidence.branch.replies.get(runId), [{ at: reply.occurredAt, id: reply.eventId }]);
-  } finally { await worker.close(); }
   const log = await runStewardExcerptRead<CaptainsLogExcerptRead>("captains-log", {
     databasePath: h.dbPath, agentId: "bill", transcriptSource: env.transcriptSource, excludeChatTypes: [], from, to: through,
     cursor: {}, maxSessions: 0, maxCharsPerSession: 0,
   }, undefined, () => assert.fail("OODA excerpts must run in a worker"));
   assert.deepEqual(log.excerpts[0]?.messages.map(message => message.text), ["Remember the cobalt lantern.", "Backfilled answer about the cobalt lantern."]);
-});
-
-test("Slack receipts only confirm reply delivery when Core exposes a delivery action", async t => {
-  const h = await oodaMemory(t, { recallLedger: { enabled: true }, steward: { ...steward, outcomeLedger: { matchWindowMs: 1000 } } });
-  const principal = h.main.context.principal;
-  const cases = [
-    { id: "legacy", action: undefined, text: "A real Slack reply", delivered: undefined },
-    { id: "post", action: "post", text: "A real Slack reply", delivered: true },
-    { id: "delete", action: "delete", text: "A real Slack reply", delivered: false },
-    { id: "no-reply", action: undefined, text: "`NO_REPLY`", delivered: undefined },
-  ] as const;
-  const sessions = cases.map(({ id }) => h.commit(`slack:direct:${id}`, principal, "Remember the cobalt lantern.").context);
-  await h.service.start();
-  await h.sync();
-  writeFileSync(`${h.dbPath}.intent-actions`, JSON.stringify({ post: "post", delete: "delete" }));
-  const replies = [];
-  for (const [i, { id, text }] of cases.entries()) {
-    const context = sessions[i]!;
-    const { runId, sessionId } = context;
-    await h.call("memory_search", { query: "cobalt lantern", corpora: ["sessions"] }, context);
-    replies.push(h.writer.appendEvent(sessionId, { kind: "assistant", role: "assistant", runId, payload: { text } }));
-    h.writer.recordOutboundIntent({ operationId: id, sessionId, runId, medium: "slack", status: "committed",
-      target: { channelId: principal.channelId!, threadId: principal.threadId }, platformReceipt: { externalId: id } });
-  }
-  const damaged = h.commit("slack:direct:damaged", principal, "Remember the cobalt lantern.").context;
-  await h.call("memory_search", { query: "cobalt lantern", corpora: ["sessions"] }, damaged);
-  const broken = h.writer.appendEvent(damaged.sessionId, { kind: "assistant", role: "assistant", runId: damaged.runId,
-    payload: { text: "Recoverable reply" } });
-  using transcript = new DatabaseSync(h.dbPath);
-  transcript.prepare("UPDATE events SET payload_json='invalid json' WHERE event_id=?").run(broken.eventId);
-  await delay(1020);
-  const result = record(await h.rpc("steward.outcomes", { run: true }));
-  assert.deepEqual(result?.errors, ["transcript:" + damaged.sessionId + ":unreadable"]);
-  assert.ok(Number(result?.measured) >= cases.length, JSON.stringify(result));
-  using db = new DatabaseSync(join(h.state, MEMORY_DATABASE), { readOnly: true });
-  const count = () => db.prepare("SELECT count(*) n FROM memory_outcomes WHERE session_id=?").get(damaged.sessionId)?.n;
-  assert.equal(count(), 0);
-  transcript.prepare("UPDATE events SET payload_json=? WHERE event_id=?").run(JSON.stringify(broken.payload), broken.eventId);
-  assert.equal(record(await h.rpc("steward.outcomes", { run: true }))?.status, "ok");
-  assert.ok(Number(count()) > 0);
-  for (const [i, { id, delivered }] of cases.entries()) {
-    const signals = db.prepare("SELECT signals_json FROM memory_outcomes WHERE session_id=?").all(sessions[i]!.sessionId)
-      .map(row => JSON.parse(String(row.signals_json)));
-    assert.ok(signals.length, id);
-    for (const signal of signals) {
-      assert.equal(signal.outboundDelivered, delivered, id);
-      assert.equal(signal.replyEventId, id === "no-reply" ? undefined : replies[i]!.eventId, id);
-    }
-  }
 });
 
 test("Fleet manual-only disables startup pulls and still supports an abortable unlimited request", async t => {
@@ -1113,8 +1057,8 @@ test("RPC abort and config reload drain an extraction lease; opted-in Steward sc
     using db = new DatabaseSync(dbPath, { readOnly: true });
     assert.equal(db.prepare("SELECT owner FROM extraction_worker WHERE id=1").get()?.owner, null);
   }
-  await h.service.onConfigReload?.({ ...h.host.pluginConfig, steward: disableAllStewards({ outcomeLedger: { enabled: true } }) });
-  await eventually(() => h.rpc("steward.status"), status => JSON.stringify(status).includes("outcome_ledger"));
+  await h.service.onConfigReload?.({ ...h.host.pluginConfig, steward: disableAllStewards({ expectations: { enabled: true, sweep: false } }) });
+  await eventually(() => h.rpc("steward.status"), status => JSON.stringify(status).includes("expectations"));
   assert.equal(infer, 1, "enabling one deterministic lane does not launch other pipelines");
   await h.service.stop();
   assert.equal(h.listeners.size, 0);

@@ -729,7 +729,7 @@ export function registerMemoryWhisperer(api, runtime, config, decisionModel, dia
                 ...(brightness && brightnessPool ? { brightness: {
                         recipe: brightness.recipe, weight: brightness.weight, maxBoost: brightness.maxBoost,
                         lookup: (subjects) => brightnessPool.lookup(brightness.dbPathForAgent(agentId), {
-                            agentId, recipe: brightness.recipe, subjects, decayRate: brightness.decayRate, lookbackDays: brightness.lookbackDays,
+                            agentId, recipe: brightness.recipe, subjects, responseCohort: brightness.responseCohort, decayRate: brightness.decayRate, lookbackDays: brightness.lookbackDays,
                             emotionDecayStretch: brightness.emotionDecayStretch, emotionMaxBonus: brightness.emotionMaxBonus,
                             ...(brightness.baselineMinInteractions !== undefined ? { baselineMinInteractions: brightness.baselineMinInteractions } : {}),
                         }, config.timeoutMs ? judgment.signal : signal),

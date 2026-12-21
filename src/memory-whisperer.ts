@@ -149,7 +149,7 @@ type CrystalWhisperOptions = {
 };
 
 /** Optional: re-order usefulness-qualified finalists by Brightness evidence (never on the `off` recipe). */
-type BrightnessWhisperOptions = BrightnessConfig & { dbPathForAgent: (agentId: string) => string; baselineMinInteractions?: number };
+type BrightnessWhisperOptions = BrightnessConfig & { responseCohort?: string; dbPathForAgent: (agentId: string) => string; baselineMinInteractions?: number };
 
 export type MemoryWhispererOptions = {
   syntheticInput?: SyntheticInputFilterConfig;
@@ -977,7 +977,7 @@ export function registerMemoryWhisperer(
         ...(brightness && brightnessPool ? { brightness: {
           recipe: brightness.recipe, weight: brightness.weight, maxBoost: brightness.maxBoost,
           lookup: (subjects: readonly string[]) => brightnessPool.lookup(brightness.dbPathForAgent(agentId), {
-            agentId, recipe: brightness.recipe, subjects, decayRate: brightness.decayRate, lookbackDays: brightness.lookbackDays,
+            agentId, recipe: brightness.recipe, subjects, responseCohort: brightness.responseCohort, decayRate: brightness.decayRate, lookbackDays: brightness.lookbackDays,
             emotionDecayStretch: brightness.emotionDecayStretch, emotionMaxBonus: brightness.emotionMaxBonus,
             ...(brightness.baselineMinInteractions !== undefined ? { baselineMinInteractions: brightness.baselineMinInteractions } : {}),
           }, config.timeoutMs ? judgment.signal : signal),

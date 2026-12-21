@@ -1,3 +1,5 @@
+import type { ResponseAuditConfig } from "./response-config.js";
+import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
 import { type DeepThoughtAudienceIdentity } from "./deep-thought-store.js";
@@ -13,7 +15,7 @@ import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
  *    QMD collection generations advanced) or that keep recurring in `recall_queries`. The OLD conclusion is diffed
  *    against the NEW conclusion (never hit lists). When truth moved, an immutable `voltaire_shifts` row is recorded,
  *    plus an optional retroactive `core_memories` anchor and an append-only daily-log note (❔ was / ✅ now).
- * B. **Shortfall Post-Mortems**: every `hurt` turn in the Outcome Ledger (`memory_outcomes`) is diagnosed once
+ * B. **Shortfall Post-Mortems**: each qualifying audited shortfall is diagnosed once
  *    (`missed_memory | stale_memory | wrong_skill | noisy_whisper | other` + a concrete fix) into `shortfall_postmortems`.
  * C. **Anticipatory Pre-Answering**: recurring weekday/hour query rhythms (plus optional `upcomingTopics`) are
  *    investigated ahead of time so a verified answer already waits in `derived_observations` for an instant whisper.
@@ -123,7 +125,7 @@ export type VoltaireCoreMemoryAnchor = {
 export type OvernightThinkingPassOptions = {
     agentId: string;
     owner: string;
-    /** WorkStore on the agent's plugin memory database (holds `recall_queries`, `memory_outcomes`, `derived_observations`). */
+    /** WorkStore on the agent's plugin memory database (holds `recall_queries`, `response_results`, `derived_observations`). */
     workStore: WorkStore;
     runner: Pick<StewardRunner, "complete">;
     /** Fresh, citation-verified investigation (normally `deep_thought` with its cache bypassed). Phases A and C need it. */
@@ -140,6 +142,12 @@ export type OvernightThinkingPassOptions = {
     upcomingTopics?: OvernightUpcomingTopics;
     voltaireEnabled?: boolean;
     postmortemsEnabled?: boolean;
+    responseCohort?: string;
+    responseAudit?: ResponseAuditConfig;
+    transcriptSource?: TranscriptSourceDescriptor;
+    databasePath?: string;
+    includeResponseExcerpts?: boolean;
+    maxExcerptChars?: number;
     preAnswerEnabled?: boolean;
     /** Default 720 (12h). */
     intervalMinutes?: number;
@@ -286,16 +294,18 @@ export type OvernightThinkingSummary = {
     postmortems: number;
     postmortemsByRootCause: Partial<Record<ShortfallRootCause, number>>;
     latestPostmortemAtMs?: number;
-    /** `hurt` outcomes not yet diagnosed (absent when the Outcome Ledger table does not exist). */
+    /** Compatibility alias for undiagnosed qualifying audit episodes. */
     pendingHurtOutcomes?: number;
 };
 /** Read-only roll-up for `memory-steward overnight`. Zeroes for a missing database. */
-export declare function summarizeOvernightThinking(source: ReadSource, options?: {
+export declare function summarizeOvernightThinking(source: ReadSource, options?: DiagnosisOptions & {
+    responseCohort?: string;
     agentId?: string;
     sinceMs?: number;
 }): OvernightThinkingSummary;
 /** Append-only daily-log markdown: the prior conclusion stays visible (❔), the new one is marked current (✅). */
 export declare function formatVoltaireDailyLogNote(shift: VoltaireShift, priorDateIso: string, maxSources?: number): string;
+type DiagnosisOptions = Pick<OvernightThinkingPassOptions, "syntheticInput" | "minConfidence" | "includeResponseExcerpts" | "maxExcerptChars" | "responseAudit" | "recallChatTypes">;
 /** Scheduled Overnight Thinking pass. Only a live WorkStore attempt may publish shifts, post-mortems or observations. */
 export declare function runOvernightThinkingPass(options: OvernightThinkingPassOptions): Promise<OvernightThinkingPassResult>;
 export {};

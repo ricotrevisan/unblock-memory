@@ -1,3 +1,5 @@
+import { skillRouteSignals } from "./outcome-signals.js";
+import { isDeepStrictEqual } from "node:util";
 import { readFileSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -9,10 +11,10 @@ import type { SkillCatalogEntry } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
-import { tableExists } from "./memory-database.js";
+import { readTransaction, tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import {
-  appendSkillPitfalls, applyApprovedProposalAsync, ensureSkillProposalsSchema, existingSkillPitfalls, isAdmittedSkillPath, latestPitfallProposal, listSkillProposals,
+  hasPitfallIncidents, AUTO_APPLY_REVIEWER, appendSkillPitfalls, applyApprovedProposalAsync, ensureSkillProposalsSchema, existingSkillPitfalls, isAdmittedSkillPath, latestPitfallProposal, listSkillProposals,
   replaceSkillDescription, requeueAutoApprovedProposal, reviewSkillProposal, sha256, SKILL_FILE_NAME, SkillProposalError,
   SkillProposalValidationError, supersedeSkillProposal, upsertSkillProposal, validateSkillProposalInput,
   type SkillProposal, type SkillProposalInput, type SkillProposalKind,
@@ -73,7 +75,7 @@ export const SKILLS_DEFAULTS = {
   replayTimeoutMs: 0,
   /** Replay activation threshold (`undefined` = production `skillWhisperer.minDecisionUsefulness`). */
   replayMinUsefulness: DEFAULTS.skillWhisperer.minDecisionUsefulness,
-  /** Hurt outcomes + postmortems a skill needs before a pitfall patch is drafted. */
+  /** Distinct audited shortfall incidents a skill needs before a pitfall patch is drafted. */
   minPitfallEvidence: 2,
   /** Evidence items sent per skill (`0` = unlimited). */
   maxEvidencePerSkill: 12,
@@ -116,6 +118,7 @@ export type StewardSkillsPassOptions = {
   workStore: WorkStore;
   runner?: Pick<StewardRunner, "complete">;
   catalog: readonly SkillCatalogEntry[];
+  responseCohort?: string;
   modelId?: string;
   syntheticInput?: SyntheticInputFilterConfig;
   /** Replay scorer; defaults to production `scoreSkillCatalog` (which needs `decision.apiKey`). */
@@ -379,54 +382,10 @@ function readTurns(db: DatabaseSync, agentId: string, since: number, allowedChat
   return turns;
 }
 
-/** `route:<event_key>` evidence → the run that routing event belongs to. */
-function routeRunReader(db: DatabaseSync, agentId: string) {
-  const statement = tableExists(db, "skill_routing_events")
-    ? db.prepare("SELECT run_id FROM skill_routing_events WHERE agent_id=? AND event_key=?") : undefined;
-  return (evidenceTurnId: string): string | undefined => {
-    if (!statement || !evidenceTurnId.startsWith("route:")) return undefined;
-    const runId = statement.get(agentId, evidenceTurnId.slice(6))?.run_id;
-    return typeof runId === "string" && runId ? runId : undefined;
-  };
-}
+type Routes = ReturnType<typeof skillRouteSignals>;
 
-type Exposure = { path: string; prompt?: string; basis?: ReplayBasis; ids: string[]; opened: boolean; unwhispered: boolean;
-  verdicts: Set<string> };
-
-/**
- * Labels are reconciled per `(skill, run)` exposure BEFORE prompts are aggregated: a `hurt` outcome is a negative even when
- * the skill was also opened in that run; otherwise an open or a `helped` outcome is a positive, and a routed-but-unused
- * (`ignored`) exposure is a negative. Across runs, a prompt that ever hurt a skill is never its positive, and a prompt that
- * was ever a clean positive is never its unused-negative.
- */
-function readSkillHistories(db: DatabaseSync, agentId: string, since: number, paths: ReadonlySet<string>,
-  turns: ReadonlyMap<string, TurnText>, routeRun: (evidenceTurnId: string) => string | undefined) {
-  const exposures = new Map<string, Exposure>();
-  const exposure = (path: string, runId: string | undefined, id: string) => {
-    const key = runId ? `${path}\0${runId}` : id;
-    let entry = exposures.get(key);
-    if (!entry) {
-      const turn = runId ? turns.get(runId) : undefined;
-      exposures.set(key, entry = { path, ...(turn?.prompt ? { prompt: turn.prompt, basis: turn.basis } : {}), ids: [], opened: false,
-        unwhispered: false, verdicts: new Set() });
-    }
-    entry.ids.push(id);
-    return entry;
-  };
-  if (tableExists(db, "skill_open_events")) {
-    for (const row of db.prepare(`SELECT id,run_id,skill_path,was_whispered FROM skill_open_events
-      WHERE agent_id=? AND created_at_ms>=? ORDER BY created_at_ms DESC, id DESC`).all(agentId, since)) {
-      const entry = exposure(String(row.skill_path), typeof row.run_id === "string" && row.run_id ? row.run_id : undefined, `open:${row.id}`);
-      entry.opened = true;
-      if (row.was_whispered === 0) entry.unwhispered = true;
-    }
-  }
-  if (tableExists(db, "memory_outcomes")) {
-    for (const row of db.prepare(`SELECT id,subject_id,verdict,evidence_turn_id FROM memory_outcomes
-      WHERE agent_id=? AND subject_kind='skill' AND measured_at>=? ORDER BY measured_at DESC, id`).all(agentId, since)) {
-      exposure(String(row.subject_id), routeRun(String(row.evidence_turn_id)), `outcome:${row.id}`).verdicts.add(String(row.verdict));
-    }
-  }
+/** Reconcile a skill in one run before aggregating prompts. A hurt veto wins across runs. */
+function readSkillHistories(paths: ReadonlySet<string>, turns: ReadonlyMap<string, TurnText>, routes: Routes) {
   const histories = new Map<string, SkillHistory>();
   const history = (path: string) => {
     let entry = histories.get(path);
@@ -436,12 +395,16 @@ function readSkillHistories(db: DatabaseSync, agentId: string, since: number, pa
   /** Every replayable prompt with the skills it was positive for: used to mine unrelated negatives. */
   const prompts = new Map<string, LabelledPrompt & { positiveFor: Set<string> }>();
   const hurt = new Map<string, Set<string>>();
-  for (const entry of exposures.values()) {
-    const hurtHere = entry.verdicts.has("hurt");
-    const positive = !hurtHere && (entry.opened || entry.verdicts.has("helped"));
-    const source = entry.ids[0]!;
-    // The basis travels with the exposure that labelled the prompt, never looked up by matching prompt text.
-    const labelled: LabelledPrompt = { source, basis: entry.basis ?? "query_proxy" };
+  for (const route of routes) {
+    if (!(route.fresh || route.unprompted)) continue;
+    const turn = turns.get(route.run);
+    if (!turn) continue;
+    const hurtHere = route.incidents.some(e => e.status === "reported_shortfall");
+    const positive = route.opened && !hurtHere;
+    if (!positive && !hurtHere && !(route.fresh && route.mature && !route.opened)) continue;
+    const entry = { path: route.path, prompt: turn.prompt };
+    const source = route.id;
+    const labelled: LabelledPrompt = { source, basis: turn.basis };
     if (entry.prompt) {
       const note = prompts.get(entry.prompt) ?? { ...labelled, positiveFor: new Set<string>() };
       if (positive) note.positiveFor.add(entry.path);
@@ -449,11 +412,11 @@ function readSkillHistories(db: DatabaseSync, agentId: string, since: number, pa
     }
     if (!paths.has(entry.path)) continue;
     const skill = history(entry.path);
-    if (positive && entry.unwhispered) {
+    if (positive && route.unprompted) {
       skill.missedIds.push(source);
       if (entry.prompt) skill.missedPrompts.push(entry.prompt);
     }
-    if (!positive && entry.verdicts.size) {
+    if (!positive) {
       skill.impreciseIds.push(source);
       if (entry.prompt) skill.falsePrompts.push(entry.prompt);
     }
@@ -601,38 +564,38 @@ export function replayGateFailure(metrics: SkillReplayMetrics, gates: ReplayGate
 
 /* ───────────────────────────── Pitfall evidence ───────────────────────────── */
 
-type PitfallEvidence = { id: string; kind: "outcome" | "postmortem"; text: string };
+function* pitfallIncidents(cohort: string, path: string, turns: ReadonlyMap<string, TurnText>, routes: Routes) {
+  for (const route of routes) {
+    const turn = turns.get(route.run);
+    if (!turn || route.path !== path || !route.opened) continue;
+    for (const episode of route.incidents) {
+      if (episode.status !== "reported_shortfall") continue;
+      const id = `incident:${cohort}:${episode.id}`;
+      yield { id, turn, episode };
+    }
+  }
+}
 
-function readPitfallEvidence(db: DatabaseSync, agentId: string, since: number, skill: SkillCatalogEntry,
-  turns: ReadonlyMap<string, TurnText>, routeRun: (evidenceTurnId: string) => string | undefined, maxItems: number,
-  maxChars: number): PitfallEvidence[] {
-  const evidence: PitfallEvidence[] = [];
-  const hurtIds = new Set<string>();
-  if (tableExists(db, "memory_outcomes")) {
-    for (const row of db.prepare(`SELECT id,evidence_turn_id,signals_json,confidence FROM memory_outcomes
-      WHERE agent_id=? AND subject_kind='skill' AND verdict='hurt' AND subject_id=? AND measured_at>=?
-      ORDER BY measured_at DESC, id`).all(agentId, skill.path, since)) {
-      hurtIds.add(String(row.id));
-      const runId = routeRun(String(row.evidence_turn_id));
-      // The failing turn itself (already redacted, bounded and chat-type filtered by `readTurns`) grounds the patch.
-      const turn = runId ? turns.get(runId) : undefined;
-      let signals: unknown;
-      try { signals = JSON.parse(String(row.signals_json)); } catch { signals = {}; }
-      evidence.push({ id: `outcome:${row.id}`, kind: "outcome", text: clip(JSON.stringify({ verdict: "hurt",
-        confidence: Number(row.confidence), signals: redactStructured(signals),
-        ...(turn ? { request: turn.prompt, ...(turn.queries.length ? { turnQueries: turn.queries } : {}) } : {}) }), maxChars) });
-    }
+function readPitfallEvidence(db: DatabaseSync, agentId: string, cohort: string | undefined, skill: SkillCatalogEntry,
+  turns: ReadonlyMap<string, TurnText>, routes: Routes, maxItems: number, maxChars: number) {
+  const evidence = new Map<string, { id: string; text: string }>();
+  if (!cohort) return [];
+  const hash = tableExists(db, "shortfall_attempts")
+    ? "(SELECT input_hash FROM shortfall_attempts a WHERE a.agent_id=p.agent_id AND a.outcome_id=p.outcome_id)" : "NULL";
+  const prose = columnsOf(db, "shortfall_postmortems").has("used_excerpts")
+    ? "CASE WHEN used_excerpts=0 THEN diagnosis END diagnosis, CASE WHEN used_excerpts=0 THEN recommended_fix END recommended_fix"
+    : "diagnosis,recommended_fix";
+  const diagnosis = tableExists(db, "shortfall_postmortems") ? db.prepare(`SELECT root_cause,${prose},confidence
+    FROM shortfall_postmortems p WHERE agent_id=? AND outcome_id=? AND coalesce(${hash},?)=?`) : undefined;
+  for (const { id, turn, episode } of pitfallIncidents(cohort, skill.path, turns, routes)) {
+    const postmortem = diagnosis?.get(agentId, `episode:${cohort}:${episode.id}`, episode.inputHash, episode.inputHash);
+    evidence.set(id, { id, text: clip(JSON.stringify(redactStructured({
+      basis: episode.basis, memoryGap: episode.memoryGap, request: turn.prompt,
+      ...(turn.queries.length ? { turnQueries: turn.queries } : {}), postmortem,
+    })), maxChars) });
+    if (capReached(evidence.size, maxItems)) return [...evidence.values()];
   }
-  if (hurtIds.size && tableExists(db, "shortfall_postmortems")) {
-    // Only postmortems of outcomes that are STILL `hurt`: a re-scored (helped/ignored) or pruned outcome grounds nothing.
-    for (const row of db.prepare(`SELECT id,outcome_id,root_cause,diagnosis,recommended_fix,confidence FROM shortfall_postmortems
-      WHERE agent_id=? AND analyzed_at_ms>=? AND outcome_id IN (SELECT value FROM json_each(?))
-      ORDER BY analyzed_at_ms DESC, id`).all(agentId, since, JSON.stringify([...hurtIds]))) {
-      evidence.push({ id: `postmortem:${row.id}`, kind: "postmortem", text: clip(JSON.stringify(redactStructured({ outcomeId: row.outcome_id,
-        rootCause: row.root_cause, diagnosis: row.diagnosis, recommendedFix: row.recommended_fix, confidence: row.confidence })), maxChars) });
-    }
-  }
-  return maxItems > 0 ? evidence.slice(0, maxItems) : evidence;
+  return [...evidence.values()];
 }
 
 /* ───────────────────────────── Crystal mining ───────────────────────────── */
@@ -684,12 +647,15 @@ function renderSkillMarkdown(draft: { name: string; title: string; description: 
 
 /* ───────────────────────────── The pass ───────────────────────────── */
 
+type EvidenceCheck = (current: {
+  turns: Map<string, TurnText>; routes: Routes; histories: () => ReturnType<typeof readSkillHistories>;
+}) => boolean;
 type DraftInput = { subject: string; digest: string; label: string };
 
 /** What every Skills pass phase reads, plus the shared outputs (drafts, rejections, errors, watermark) it appends to. */
 type SkillsPhaseContext = {
-  db: DatabaseSync; agentId: string; since: number; signal: AbortSignal; skills: readonly SkillCatalogEntry[];
-  turns: Map<string, TurnText>; routeRun: ReturnType<typeof routeRunReader>;
+  db: DatabaseSync; agentId: string; cohort?: string; signal: AbortSignal; skills: readonly SkillCatalogEntry[];
+  turns: Map<string, TurnText>; routes: Routes;
   maxEvidencePerSkill: number; maxEvidenceChars: number; maxSkillBodyChars: number; maxDescriptionChars: number;
   /** Undefined skips an unchanged item fault without spending a phase slot. */
   complete: <T>(purpose: string, schema: CompleteSchema, systemPrompt: string, userPrompt: string,
@@ -699,7 +665,7 @@ type SkillsPhaseContext = {
   seen: (subject: string, digest: string) => boolean;
   isModelUnavailable: () => boolean;
   modelDescription: (skill: SkillCatalogEntry) => string;
-  attempted: Watermark["attempted"]; addDraft: (draft: SkillProposalInput) => void; rejected: SkillProposalRejection[]; errors: string[];
+  attempted: Watermark["attempted"]; addDraft: (draft: SkillProposalInput, eligible?: EvidenceCheck) => void; rejected: SkillProposalRejection[]; errors: string[];
 };
 
 /** Phase 1: description optimizer (needs a replay scorer). */
@@ -712,7 +678,7 @@ async function runDescriptionOptimizerPhase(ctx: SkillsPhaseContext, phase: {
   onJudgment: (ok: boolean) => void;
   onUsage: NonNullable<ScoreParams["onUsage"]>;
 }): Promise<void> {
-  const { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxSkillBodyChars, maxDescriptionChars, complete,
+  const { agentId, signal, skills, turns, routes, maxEvidencePerSkill, maxSkillBodyChars, maxDescriptionChars, complete,
     seen, isModelUnavailable, modelDescription, attempted, addDraft, rejected, errors } = ctx;
   const { scorer, decision, gates, minSamplesPerSkill, maxDescriptionsPerRun, maxReplayExamples, replayTimeoutMs, replayMinUsefulness,
     replayConcurrency, onJudgment, onUsage } = phase;
@@ -720,7 +686,7 @@ async function runDescriptionOptimizerPhase(ctx: SkillsPhaseContext, phase: {
     errors.push("description_update:*:replay_unavailable");
     return;
   }
-  const { histories, prompts } = readSkillHistories(db, agentId, since, new Set(skills.map(skill => skill.path)), turns, routeRun);
+  const { histories, prompts } = readSkillHistories(new Set(skills.map(skill => skill.path)), turns, routes);
   const evidenceCount = (history: SkillHistory) => history.missedIds.length + history.impreciseIds.length;
   const ranked = skills.flatMap(skill => {
     const history = histories.get(skill.path);
@@ -835,20 +801,25 @@ async function runDescriptionOptimizerPhase(ctx: SkillsPhaseContext, phase: {
         `false activation ${(replay.metrics.baselineFalseActivation * 100).toFixed(1)}% -> ${(replay.metrics.candidateFalseActivation * 100).toFixed(1)}%`,
       baseSha256: live.sha, replayMetrics: replay.metrics, recipeHash: RECIPE_HASH,
       evidence: { inputDigest: digest, missedActivations: history.missedIds.length, poorPrecision: history.impreciseIds.length,
-        examples: examples.map(example => ({ label: example.label, source: example.source })) } });
+        examples: examples.map(example => ({ label: example.label, source: example.source })) } }, current => {
+      const { histories, prompts } = current.histories();
+      const latest = histories.get(skill.path);
+      return !!latest && isDeepStrictEqual(latest, history) &&
+        isDeepStrictEqual(selectExamples(latest, skill.path, prompts, maxReplayExamples), examples);
+    });
   }
 }
 
 /** Phase 2: self-healing pitfall patches. */
 async function runPitfallPatchPhase(ctx: SkillsPhaseContext, phase: { minPitfallEvidence: number; maxPitfallsPerRun: number }): Promise<void> {
-  const { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars, maxSkillBodyChars, complete, seen,
+  const { db, agentId, cohort, signal, skills, turns, routes, maxEvidencePerSkill, maxEvidenceChars, maxSkillBodyChars, complete, seen,
     isModelUnavailable, modelDescription, attempted, addDraft, rejected, errors } = ctx;
   const { minPitfallEvidence, maxPitfallsPerRun } = phase;
   let calls = 0;
   for (const skill of skills) {
     signal.throwIfAborted();
     if (isModelUnavailable() || capReached(calls, maxPitfallsPerRun)) break;
-    const evidence = readPitfallEvidence(db, agentId, since, skill, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars);
+    const evidence = readPitfallEvidence(db, agentId, cohort, skill, turns, routes, maxEvidencePerSkill, maxEvidenceChars);
     if (evidence.length < minPitfallEvidence) continue;
     const live = readLive(skill.path);
     if (!live) { errors.push(`pitfall_patch:${skill.name}:unreadable`); continue; }
@@ -885,13 +856,16 @@ async function runPitfallPatchPhase(ctx: SkillsPhaseContext, phase: { minPitfall
       return [{ text, evidenceIds: cited }];
     }) : [];
     if (prior && !grounded.length) continue;
-    if (!grounded.length) { rejected.push({ kind: "pitfall_patch", skillName: skill.name, reason: draft.shouldPatch ? "ungrounded" : "model_declined" }); continue; }
+    const evidenceIds = [...new Set(grounded.flatMap(pitfall => pitfall.evidenceIds))];
+    if (evidenceIds.length < minPitfallEvidence) { rejected.push({ kind: "pitfall_patch", skillName: skill.name, reason: draft.shouldPatch ? "ungrounded" : "model_declined" }); continue; }
     const content = appendSkillPitfalls(live.content, grounded.map(pitfall => pitfall.text));
     addDraft({ agentId, kind: "pitfall_patch", skillName: skill.name, skillPath: skill.path,
       title: `Add ${grounded.length} pitfall${grounded.length === 1 ? "" : "s"} to ${skill.name}`,
       rationale: clean(draft.rationale, 0) || "Grounded in hurt outcomes", proposedContent: content,
       diffSummary: `+${grounded.length} pitfall bullet(s) under ## Pitfalls`, baseSha256: live.sha, recipeHash: RECIPE_HASH,
-      evidence: { inputDigest: digest, evidenceIds: [...new Set(grounded.flatMap(pitfall => pitfall.evidenceIds))], pitfalls: grounded } });
+      evidence: { inputDigest: digest, evidenceIds, pitfalls: grounded } }, current =>
+      isDeepStrictEqual(evidence, readPitfallEvidence(db, agentId, cohort, skill, current.turns, current.routes,
+        maxEvidencePerSkill, maxEvidenceChars)));
   }
 }
 
@@ -1054,15 +1028,18 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
     const saveFailure = (item: { subject: string; faultDigest: string }) => { failures[item.subject] = item.faultDigest; };
     const invalid = createSystemicInvalidGuard(maxConsecutiveFailures, prior?.systemicInvalidSignature,
       item => `${item.subject}:${options.modelId ?? ""}`, saveFailure);
-    const turns = readTurns(db, agentId, since, new Set(allowedChatTypes.map(type => type.toLowerCase())), maxEvidenceChars,
+    const loadTurns = () => readTurns(db, agentId, since, new Set(allowedChatTypes.map(type => type.toLowerCase())), maxEvidenceChars,
       maxEvidencePerSkill, options.syntheticInput);
-    const routeRun = routeRunReader(db, agentId);
+    const cohort = options.responseCohort;
+    const loadRoutes = () => skills.length && (enableDescriptionOptimizer || enablePitfallPatches)
+      ? skillRouteSignals(db, { agentId, cohort, sinceMs: since, nowMs: startedAt }) : [];
+    const turns = loadTurns(), routes = loadRoutes();
     /** A live description as any model may see it: secret-redacted and bounded, like every other pre-model input. */
     const modelDescription = (skill: SkillCatalogEntry) => clean(skill.description, maxDescriptionChars);
     const gates: ReplayGates = { minRecallGainPp, maxFalseActivationPp, maxCriticalRegressions, minPositivesEvaluated,
       minNegativesEvaluated, minSamplesEvaluated: minSamplesPerSkill, maxReplayFailureRate };
-    const drafts: SkillProposalInput[] = [];
-    const addDraft = (draft: SkillProposalInput) => {
+    const drafts: Array<{ input: SkillProposalInput; eligible?: EvidenceCheck }> = [];
+    const addDraft = (draft: SkillProposalInput, eligible?: EvidenceCheck) => {
       const input = { ...draft, nowMs: startedAt };
       try {
         validateSkillProposalInput(input);
@@ -1071,7 +1048,7 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
         rejected.push({ kind: draft.kind, skillName: draft.skillName, reason: "invalid_input" });
         return;
       }
-      drafts.push(input);
+      drafts.push({ input, eligible });
     };
     const breaker = createStewardBreaker(maxConsecutiveFailures);
     let modelUnavailable = false;
@@ -1100,7 +1077,7 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
     };
     const isModelUnavailable = () => modelUnavailable || (maxPassMs > 0 && now() - startedAt >= maxPassMs);
 
-    const ctx: SkillsPhaseContext = { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars,
+    const ctx: SkillsPhaseContext = { db, agentId, cohort, signal, skills, turns, routes, maxEvidencePerSkill, maxEvidenceChars,
       maxSkillBodyChars, maxDescriptionChars, complete, seen, failures, isModelUnavailable, modelDescription,
       attempted, addDraft, rejected, errors };
     let pendingReplay = prior?.pendingReplay;
@@ -1131,7 +1108,7 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
 
     signal.throwIfAborted();
     invalid.flush();
-    const watermark = JSON.stringify({ schemaVersion: 1, attempted: { ...carriedForward(previous, skills), ...attempted },
+    const watermark = () => JSON.stringify({ schemaVersion: 1, attempted: { ...carriedForward(previous, skills), ...attempted },
       ...(Object.keys(failures).length ? { failures } : {}),
       ...(pendingReplay ? { pendingReplay } : {}),
       ...(invalid.signature ? { systemicInvalidSignature: invalid.signature } : {}),
@@ -1139,10 +1116,19 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
     const committedAt = now();
     const results = workStore.commitWithDomain(held, { nextDueAt: targetDueAt, keepArtifact: true,
       usageJson: usage && JSON.stringify(usage), now: committedAt }, tx => {
-      // The attempted-input watermark commits atomically with the proposals it describes, under the same fence.
-      workStore.stageArtifact(held, { stage: "watermark", artifactJson: watermark, now: committedAt });
+      // Recheck audience, opens and active grades under the publication fence after async drafting.
+      let current: Parameters<EvidenceCheck>[0] | undefined;
+      function refresh() {
+        const turns = loadTurns(), routes = loadRoutes();
+        let snapshot: ReturnType<typeof readSkillHistories> | undefined;
+        return { turns, routes, histories: () => snapshot ??= readSkillHistories(new Set(skills.map(s => s.path)), turns, routes) };
+      }
       const saved: SkillProposalUpsertResult[] = [];
-      for (const draft of drafts) {
+      for (const { input: draft, eligible } of drafts) {
+        if (eligible && !eligible(current ??= refresh())) {
+          delete attempted[`${draft.kind}:${draft.skillPath}`];
+          continue;
+        }
         tx.exec("SAVEPOINT steward_skill_draft");
         try {
           saved.push(upsertSkillProposal(tx, draft));
@@ -1155,6 +1141,7 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
         }
         tx.exec("RELEASE SAVEPOINT steward_skill_draft");
       }
+      workStore.stageArtifact(held, { stage: "watermark", artifactJson: watermark(), now: committedAt });
       return saved;
     });
     for (const outcome of results) {
@@ -1188,9 +1175,10 @@ function carriedForward(previous: Watermark["attempted"], skills: readonly Skill
 
 /* ───────────────────────────── Autonomous auto-apply ───────────────────────────── */
 
-const AUTO_APPLY_REVIEWER = "steward:auto-apply";
 
-export type AutoApplySkillProposalsOptions = {
+
+export type AutoApplySkillProposalsOptions = Pick<StewardSkillsPassOptions,
+  "responseCohort" | "lookbackDays" | "allowedChatTypes" | "syntheticInput"> & {
   db: DatabaseSync;
   agentId: string;
   allowedSources: readonly SkillSource[];
@@ -1234,14 +1222,8 @@ function isAutoApplyEligible(
   switch (proposal.kind) {
     case "description_update":
       return proposal.replayMetrics !== null && replayGateFailure(proposal.replayMetrics, options.gates) === undefined;
-    case "pitfall_patch": {
-      const hurtCount = typeof proposal.evidence.hurtCount === "number" && Number.isFinite(proposal.evidence.hurtCount)
-        ? proposal.evidence.hurtCount : 0;
-      const postmortemCount = typeof proposal.evidence.postmortemCount === "number" && Number.isFinite(proposal.evidence.postmortemCount)
-        ? proposal.evidence.postmortemCount : 0;
-      const cited = evidenceItemCount(proposal.evidence, ["evidenceIds", "citedIds", "outcomes", "postmortems"]);
-      return Math.max(hurtCount + postmortemCount, cited) >= options.minPitfallEvidence;
-    }
+    case "pitfall_patch":
+      return hasPitfallIncidents(proposal, options.minPitfallEvidence);
     case "new_skill": {
       const hasCrystalId = typeof proposal.evidence.crystalId === "string" && proposal.evidence.crystalId.trim().length > 0;
       const hasEvidenceList = evidenceItemCount(proposal.evidence, ["crystals", "evidenceIds", "sources"]) >= 1;
@@ -1266,6 +1248,17 @@ export async function autoApplySkillProposals(options: AutoApplySkillProposalsOp
     return { applied, superseded, errors };
   }
   const targetDir = options.targetDirForNewSkills ?? options.allowedSources[0]?.root;
+  const liveIncidents = (path: string) => {
+    const { db, agentId, responseCohort: cohort, nowMs = Date.now(), lookbackDays = SKILLS_DEFAULTS.lookbackDays,
+      allowedChatTypes = SKILLS_DEFAULTS.allowedChatTypes } = options;
+    if (!cohort) return new Set<string>();
+    const sinceMs = lookbackDays ? nowMs - lookbackDays * DAY_MS : 0;
+    return readTransaction(db, () => {
+      const turns = readTurns(db, agentId, sinceMs, new Set(allowedChatTypes.map(type => type.toLowerCase())), 0, 0, options.syntheticInput);
+      const routes = skillRouteSignals(db, { agentId, cohort, sinceMs, nowMs });
+      return new Set(Array.from(pitfallIncidents(cohort, path, turns, routes), item => item.id));
+    });
+  };
   const stranded = listSkillProposals(options.db, { agentId: options.agentId, status: "approved", kind: options.kinds })
     .filter(proposal => proposal.reviewedBy === AUTO_APPLY_REVIEWER);
   const pending = listSkillProposals(options.db, { agentId: options.agentId, status: "pending", kind: options.kinds })
@@ -1284,6 +1277,18 @@ export async function autoApplySkillProposals(options: AutoApplySkillProposalsOp
     if (touchedPaths.has(pathKey)) continue;
     let approvedByUs = proposal.status === "approved";
     try {
+      if (proposal.kind === "pitfall_patch" &&
+          !hasPitfallIncidents(proposal, options.minPitfallEvidence, liveIncidents(proposal.skillPath))) {
+        if (approvedByUs) {
+          requeueAutoApprovedProposal(options.db, {
+            id: proposal.id,
+            agentId: options.agentId,
+            reviewedBy: AUTO_APPLY_REVIEWER,
+            ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs }),
+          });
+        }
+        continue;
+      }
       if (proposal.status === "pending") {
         reviewSkillProposal(options.db, {
           id: proposal.id,
@@ -1299,6 +1304,7 @@ export async function autoApplySkillProposals(options: AutoApplySkillProposalsOp
         id: proposal.id,
         agentId: options.agentId,
         allowedSources: options.allowedSources,
+        minPitfallEvidence: options.minPitfallEvidence, liveIncidents,
         ...(targetDir ? { targetDirForNewSkills: targetDir } : {}),
         ...(options.lockWaitMs === undefined ? {} : { lockWaitMs: options.lockWaitMs }),
         ...(options.lockStaleMs === undefined ? {} : { lockStaleMs: options.lockStaleMs }),
