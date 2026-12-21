@@ -1,5 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
+import { type DeepThoughtAudienceIdentity } from "./deep-thought-store.js";
 import type { DeepThoughtOutcome } from "./deep-thought.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
@@ -49,6 +50,8 @@ export type OvernightInvestigateParams = {
 };
 export type OvernightInvestigateResult = {
     status: DeepThoughtOutcome["status"];
+    errorCode?: DeepThoughtOutcome["errorCode"];
+    error?: string;
     answer?: string;
     confidence?: string;
     citations: OvernightCitation[];
@@ -125,6 +128,10 @@ export type OvernightThinkingPassOptions = {
     runner: Pick<StewardRunner, "complete">;
     /** Fresh, citation-verified investigation (normally `deep_thought` with its cache bypassed). Phases A and C need it. */
     investigate?: OvernightInvestigate;
+    resolveRecallAudience?: (identity: DeepThoughtAudienceIdentity & {
+        chatType: string;
+    }) => string | undefined;
+    indexUnavailable?: boolean;
     /** Current QMD collection generations for exactly these corpora. Without it, unchanged knowledge cannot be proven. */
     getCollectionGenerations?: (corpora: readonly string[]) => Promise<Record<string, number>> | Record<string, number>;
     /** When available, read live dependencies synchronously inside the publication fence. */

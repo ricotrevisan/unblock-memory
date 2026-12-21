@@ -69,7 +69,7 @@ import { syncStaleSlackDirectories } from "./people-directory.js";
 import { reconcilePeopleTodos } from "./people-todos-consumer.js";
 import { responseCohort } from "./response-audit.js";
 import { resolveTimezone } from "./session-projector.js";
-import { applyApprovedProposal, listSkillProposals, revertAppliedProposal, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, SkillProposalError, summarizeSkillProposals, } from "./skill-proposals-store.js";
+import { applyApprovedProposal, bundledSkills, listSkillProposals, revertAppliedProposal, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, SkillProposalError, summarizeSkillProposals, } from "./skill-proposals-store.js";
 import { resolveSources } from "./sources.js";
 import { CAPTAINS_LOG_KIND, runCaptainsLogPass } from "./steward-captains-log.js";
 import { CRYSTAL_WORTHINESS_QUESTION, CRYSTALS_KIND, runCrystalsPass } from "./steward-crystals.js";
@@ -236,6 +236,7 @@ function overnightInvestigate(deps, cfg, agentId, manager) {
             ...(signal ? { signal } : {}) });
         return {
             status: outcome.status,
+            errorCode: outcome.errorCode, error: outcome.error,
             ...(outcome.answer !== undefined ? { answer: outcome.answer } : {}),
             ...(outcome.confidence !== undefined ? { confidence: outcome.confidence } : {}),
             citations: outcome.citations.map(citation => overnightCitation(citation, manager)),
@@ -269,6 +270,20 @@ function crystalsNotDue(store, agentId) {
     return { status: item?.status === "running" ? "already_running" : "not_due", created: 0, revised: 0, skippedUnchanged: 0,
         skippedAudience: 0, promoted: 0, retired: 0, synthesized: 0, reclustered: false, errors: [],
         ...(item ? { nextDueAt: item.dueAt } : {}) };
+}
+function overnightNeedsIndex(config, memory) {
+    return config.deepThought.enabled && Boolean(memory.deepThought) &&
+        (config.overnight.voltaireEnabled || config.overnight.preAnswerEnabled);
+}
+/** QMD can report startup exceptions in the result. A bare null manager is unconfigured. */
+async function openStewardIndex(memory, cfg, agentId) {
+    try {
+        const { manager, error } = await memory.getMemorySearchManager({ cfg, agentId });
+        return { manager, indexOpenFailed: !manager && error !== undefined };
+    }
+    catch {
+        return { manager: null, indexOpenFailed: true };
+    }
 }
 /** One Overnight Thinking pass, shared by the background tick and `memory-steward overnight --run`. */
 function overnightPassOptions(stewardConfig, base, runner, memory, workspaceDir) {
@@ -333,7 +348,8 @@ export function skillSources(pluginConfig, workspaceDir) {
     if (!pluginConfig)
         return undefined;
     const skillCorpora = pluginConfig.corpora.filter(corpus => corpus.kind === "skills");
-    return resolveSources(workspaceDir, skillCorpora).map(({ root, pattern }) => ({ root, pattern }));
+    return resolveSources(workspaceDir, skillCorpora).filter(source => resolve(source.root) !== bundledSkills)
+        .map(({ root, pattern }) => ({ root, pattern }));
 }
 class StewardShutdownError extends Error {
     name = "StewardShutdownError";
@@ -364,7 +380,7 @@ export function createStewardRuntime(api, options) {
     // Never draft proposals that no `skill-apply` could ever land: without a skills corpus there is no allowed root.
     const skillsCorpusReady = skillsCorpusConfigured(options.pluginConfig);
     // Same cohort Response Audit writes, so outcomes never mix verdicts from another judge configuration.
-    const outcomeCohort = options.pluginConfig
+    const outcomeCohort = options.pluginConfig?.responseAudit?.enabled === true
         ? responseCohort(options.pluginConfig.responseAudit, options.pluginConfig.decisionModel.model, options.pluginConfig.decisionModel.endpoint)
         : undefined;
     const passes = [
@@ -486,19 +502,14 @@ export function createStewardRuntime(api, options) {
                 if (!runner)
                     break;
                 const memory = options.memory?.();
-                let manager = null;
                 const quiet = withinQuietHours(overnightLocalParts(Date.now(), timezone).hour, overnight.quietHoursStartHour, overnight.quietHoursEndHour);
-                if (memory?.deepThought && (overnight.voltaireEnabled || overnight.preAnswerEnabled) && (manual || quiet &&
-                    workDue(store, OVERNIGHT_KIND, agentId))) {
-                    try {
-                        manager = (await memory.getMemorySearchManager({ cfg: api.config, agentId })).manager;
-                    }
-                    catch {
-                        manager = null;
-                    } // Post-mortems still run without the index.
-                }
+                const needsIndex = memory && overnightNeedsIndex(options.config, memory) &&
+                    (manual || quiet && workDue(store, OVERNIGHT_KIND, agentId));
+                const { manager, indexOpenFailed } = memory && needsIndex
+                    ? await openStewardIndex(memory, api.config, agentId) : { manager: null, indexOpenFailed: false };
                 const deepThought = manager ? memory?.deepThought?.(agentId, api.config) : undefined;
-                return save(lastOvernightResults, await runOvernightThinkingPass(overnightPassOptions(options.config, { ...common, timezone, syntheticInput, ignoreQuietHours: manual }, runner, manager ? { manager, cfg: api.config, ...(deepThought ? { deepThought } : {}) } : undefined, () => workspaceDirForAgent(api.config, agentId))));
+                return save(lastOvernightResults, await runOvernightThinkingPass(overnightPassOptions(options.config, { ...common, timezone, syntheticInput, ignoreQuietHours: manual, resolveRecallAudience: options.resolveRecallAudience,
+                    indexUnavailable: indexOpenFailed }, runner, manager ? { manager, cfg: api.config, ...(deepThought ? { deepThought } : {}) } : undefined, () => workspaceDirForAgent(api.config, agentId))));
             }
             case SKILLS_WORK_KIND: {
                 const memory = options.memory?.();
@@ -510,7 +521,7 @@ export function createStewardRuntime(api, options) {
                 const decision = await skillReplayDecision(options.pluginConfig, options.hostCredential);
                 const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
                 const passResult = await runStewardSkillsPass(skillsPassOptions(options.config, { ...common, syntheticInput }, runner, catalog, decision, sources));
-                if (skills.autoApplyEnabled && passResult.status === "ok" && sources?.length && !signal.aborted) {
+                if (!manual && skills.autoApplyEnabled && passResult.status === "ok" && sources?.length && !signal.aborted) {
                     const applied = await autoApplySkillProposals({
                         db: store.db,
                         agentId,
@@ -1033,7 +1044,7 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                 await withStoreAsync(dbPath, async (store) => {
                     const result = await runExpectationsPass(expectationsPassOptions(options.config, {
                         agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`,
-                        syntheticInput: options.pluginConfig?.syntheticInput,
+                        syntheticInput: options.pluginConfig?.syntheticInput, onResolved: options.onExpectationsResolved,
                         timezone: resolveTimezone(cfg.agents?.defaults?.userTimezone?.trim()),
                     }, runner, () => transcriptDbForAgent(cfg, opts.agent)));
                     console.log(JSON.stringify(result, null, 2));
@@ -1053,17 +1064,10 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
         /** CLI `--run` only: borrow one agent's manager, always releasing it afterwards. */
         const withCliManager = async (agentId, needed, fn) => {
             const memory = options.memory?.();
-            let manager = null;
+            const { manager, indexOpenFailed } = memory && needed(memory)
+                ? await openStewardIndex(memory, cfg, agentId) : { manager: null, indexOpenFailed: false };
             try {
-                if (memory && needed(memory)) {
-                    try {
-                        manager = (await memory.getMemorySearchManager({ cfg, agentId })).manager;
-                    }
-                    catch {
-                        manager = null;
-                    }
-                }
-                return await fn(manager, memory);
+                return await fn(manager, memory, indexOpenFailed);
             }
             finally {
                 if (manager) {
@@ -1129,15 +1133,16 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                     process.exitCode = 1;
                     return;
                 }
-                const overnight = options.config.overnight;
                 // Investigations need the index; a post-mortem-only run never starts a manager.
-                const needsIndex = (memory) => Boolean(memory.deepThought) && (overnight.voltaireEnabled || overnight.preAnswerEnabled);
-                await withCliManager(opts.agent, needsIndex, async (manager, memory) => {
+                const needsIndex = (memory) => overnightNeedsIndex(options.config, memory);
+                await withCliManager(opts.agent, needsIndex, async (manager, memory, indexOpenFailed) => {
                     const deepThought = manager ? memory?.deepThought?.(opts.agent, cfg) : undefined;
                     await withStoreAsync(dbPath, async (store) => {
                         const result = await runOvernightThinkingPass(overnightPassOptions(options.config, {
                             agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`,
                             syntheticInput: options.pluginConfig?.syntheticInput,
+                            resolveRecallAudience: options.resolveRecallAudience,
+                            indexUnavailable: indexOpenFailed,
                             timezone: resolveTimezone(cfg.agents?.defaults?.userTimezone?.trim()), ignoreDueAt: true, ignoreQuietHours: true,
                         }, runner, manager ? { manager, cfg, ...(deepThought ? { deepThought } : {}) } : undefined, () => workspaceDirForAgent(cfg, opts.agent)));
                         console.log(JSON.stringify(result, null, 2));
@@ -1207,30 +1212,6 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                         syntheticInput: options.pluginConfig?.syntheticInput,
                         agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
                     }, runner, catalog, await skillReplayDecision(options.pluginConfig, options.hostCredential), sources));
-                    if (options.config.skills.autoApplyEnabled && result.status === "ok" && sources?.length) {
-                        const applied = await autoApplySkillProposals({
-                            db: store.db,
-                            agentId: opts.agent,
-                            allowedSources: sources,
-                            kinds: options.config.skills.autoApplyKinds,
-                            maxPerRun: options.config.skills.autoApplyMaxPerRun,
-                            gates: {
-                                minRecallGainPp: options.config.skills.minRecallGainPp,
-                                maxFalseActivationPp: options.config.skills.maxFalseActivationPp,
-                                maxCriticalRegressions: options.config.skills.maxCriticalRegressions,
-                                minPositivesEvaluated: options.config.skills.minPositivesEvaluated,
-                                minNegativesEvaluated: options.config.skills.minNegativesEvaluated,
-                                minSamplesEvaluated: options.config.skills.minSamplesPerSkill,
-                                maxReplayFailureRate: options.config.skills.maxReplayFailureRate,
-                            },
-                            minPitfallEvidence: options.config.skills.minPitfallEvidence,
-                            signal: new AbortController().signal,
-                        });
-                        result.autoApplied = applied.applied.length;
-                        result.autoSuperseded = applied.superseded.length;
-                        if (applied.errors.length)
-                            result.errors.push(...applied.errors);
-                    }
                     console.log(JSON.stringify(result, null, 2));
                     if (result.status === "failed")
                         process.exitCode = 1;

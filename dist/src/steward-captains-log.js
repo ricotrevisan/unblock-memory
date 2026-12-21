@@ -546,8 +546,8 @@ export async function runCaptainsLogPass(options) {
     const fence = workStore && !dryRun ? createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now }) : undefined;
     const signal = fence?.signal ?? options.signal ?? new AbortController().signal;
     let sessions = 0, usage, nextDueAt, distillationError;
-    const recoveredEntryIds = [];
-    const result = (outcome) => ({ sessions, ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
+    const recoveredEntryIds = [], errors = [];
+    const result = (outcome) => ({ sessions, ...(errors.length ? { errors } : {}), ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
         ...(distillationError && outcome.status !== "failed" && outcome.status !== "aborted" ? { distillationError } : {}),
         ...(recoveredEntryIds.length ? { recoveredEntryIds } : {}), ...outcome });
     /** Claims the row (enqueueing it if absent); a miss records when it is next due. */
@@ -691,6 +691,11 @@ export async function runCaptainsLogPass(options) {
                             return release("aborted");
                         distillationError ??= completion.code;
                         break;
+                    }
+                    if (failure.kind === "item_limit") {
+                        errors.push(completion.code);
+                        completed.push(...bucket);
+                        continue;
                     }
                     distillationError ??= completion.code;
                     strikeableFailure ||= failure.strikeable;

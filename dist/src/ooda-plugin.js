@@ -287,8 +287,9 @@ function instance(host, settings, diagnostics) {
         // The Steward scheduler's on/off switch is independent of an explicit investigation or operator run.
         resolveApiKey: () => resolveStewardCredential({ ...config.steward, enabled: true }, config.decisionModel, hostCredential) });
     let deepThoughtStore;
+    const sharedAudience = `ooda:${env.agentId}`;
     const synthesisScope = (identity) => settings.scopeFor(identity.conversationId)
-        ? deepThoughtAudienceKey(identity) : `ooda:${env.agentId}`;
+        ? deepThoughtAudienceKey(identity) : sharedAudience;
     const deepThought = () => {
         if (!deepThoughtStore) {
             try {
@@ -386,12 +387,13 @@ function instance(host, settings, diagnostics) {
     const expectations = config.steward.expectations;
     const signalsBridge = expectations.enabled && expectations.signalBridge ? createExpectationSignals({
         signals: host.signals, agentId: env.agentId, dbPath: env.dbPath, logger: host.logger,
-        verify: config.decisionModel.enabled ? { decisionModel: config.decisionModel, minConfidence: expectations.decisionResolveMinConfidence,
+        verify: config.steward.enabled && config.decisionModel.enabled ? { decisionModel: config.decisionModel, minConfidence: expectations.decisionResolveMinConfidence,
             timeoutMs: expectations.decisionResolveTimeoutMs, batchSize: expectations.decisionBatchSize,
             allowedChatTypes: expectations.decisionResolveChatTypes, hostCredential } : undefined,
     }) : undefined;
     const steward = createStewardRuntime({ ...hooks, registrationMode: "full" }, { config: config.steward, pluginConfig: config, hostCredential,
         timezone: env.timezone,
+        resolveRecallAudience: identity => settings.unscopedRecall(identity.chatType) ? sharedAudience : deepThoughtAudienceKey(identity),
         drainOnStop: true, onExpectationsResolved: signalsBridge?.emitResolved,
         transcriptSource: env.transcriptSource, transcriptDbForAgent: () => env.transcriptSource.dbPath,
         workspaceDirForAgent: () => env.workspaceDir, listAgents: () => [env.agentId], dbPathForAgent,

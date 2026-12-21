@@ -72,6 +72,8 @@ type MemoryAnalysisMember = {
   /** UTF-16 offset/length of this chunk inside the indexed document (`content.doc`). */
   chunkPos: number;
   chunkLen: number;
+  startLine?: number;
+  endLine?: number;
   /** EVERY distinct active `documents.collection` holding this hash (uncapped): the ACL input. */
   sourceCollections: string[];
 };
@@ -662,6 +664,7 @@ function members(
       text,
       sourcePaths: aliases,
       ...(options.includeAllSourcePaths ? { allSourcePaths: sourcePaths(paths ??= prepareSourcePaths(db), row.hash, Infinity) } : {}),
+      ...(sort.startsWith("date_") && row.event_time === null ? chunkLines(row.doc, row.pos, row.chunk_len) : {}),
       chunkPos: row.pos,
       chunkLen: row.chunk_len,
       sourceCollections: (collections ??= prepareSourceCollections(db))
@@ -1027,6 +1030,11 @@ function loadTemporalAnnotations(db: AnalysisDatabase, annotations: TemporalAnno
   return locations;
 }
 
+function chunkLines(doc: string, pos: number, length: number) {
+  const startLine = doc.slice(0, pos).split("\n").length;
+  return { startLine, endLine: startLine + doc.slice(pos, pos + length).split("\n").length - 1 };
+}
+
 function duplicateGroups(
   db: AnalysisDatabase,
   runId: string,
@@ -1038,7 +1046,7 @@ function duplicateGroups(
   const excludeSessions = sessionCollections.length > 0
     ? `duplicate_document.collection NOT IN (${sessionCollections.map(() => "?").join(", ")})`
     : "1 = 1";
-  return db.prepare(`
+  const groups = db.prepare(`
     WITH page(hash, seq) AS MATERIALIZED (
       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
       FROM json_each(?)
@@ -1058,6 +1066,7 @@ function duplicateGroups(
       duplicate_document.collection,
       duplicate_document.path,
       duplicates.content_fingerprint,
+      duplicates.duplicate_hash AS hash, MIN(duplicates.duplicate_seq) AS seq,
       COUNT(*) AS occurrence_count
     FROM matched_ids m
     JOIN memory_analysis_duplicate_occurrences duplicates
@@ -1081,7 +1090,16 @@ function duplicateGroups(
     path: string;
     content_fingerprint: string;
     occurrence_count: number;
+    hash: string;
+    seq: number;
   }>(pageJson, runId, runId, ...sessionCollections);
+  // Hydrate only the first repeated chunk of each admitted group, using QMD's UTF-16 offsets.
+  const chunk = db.prepare(`SELECT c.doc, v.pos, v.chunk_len FROM content_vectors v
+    JOIN content c ON c.hash=v.hash WHERE v.hash=? AND v.seq=?`);
+  return groups.map(({ hash, seq, ...group }) => {
+    const row = chunk.get<{ doc: string; pos: number; chunk_len: number }>(hash, seq);
+    return { ...group, ...(row ? chunkLines(row.doc, row.pos, row.chunk_len) : {}) };
+  });
 }
 
 export type ClusterRead = {

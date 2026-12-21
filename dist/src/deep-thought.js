@@ -738,7 +738,7 @@ async function executeDeepThoughtJob(admitted, job) {
             const status = jobController.signal.aborted
                 ? "cancelled"
                 : Object.hasOwn(errorStatus, run.code) ? errorStatus[run.code] : "failed";
-            return { status, citations: [], openQuestions: [], ...counts, error: clip(run.error, 300) };
+            return { status, citations: [], openQuestions: [], ...counts, errorCode: run.code, error: clip(run.error, 300) };
         }
         const result = Value.Check(DEEP_THOUGHT_RESULT_SCHEMA, run.data) ? run.data : undefined;
         const { kept, dropped } = verifyCitations(result?.citations ?? [], visitedEvidence, maxQuoteChars);

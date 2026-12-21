@@ -225,6 +225,7 @@ export type CaptainsLogPassResult = {
     usage?: StewardUsage;
     recoveredEntryIds?: string[];
     distillationError?: string;
+    errors?: string[];
 } & PassOutcome;
 type Message = {
     role: TranscriptRole;

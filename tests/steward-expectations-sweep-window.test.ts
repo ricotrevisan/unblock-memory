@@ -48,7 +48,8 @@ test("a cold-archived session with zero hot rows holds capture time at the owed 
 
 test("a missing transcript DB persists its first missed window: restored at T+60m, a message from T-60m is still extracted", async t => {
   const f = fixture(t);
-  assert.notEqual((await f.run()).status, "failed");
+  f.expect({ sourceKind: "session_steward", audienceKey: "channel:slack:workspace:other", chatType: "channel" });
+  assert.partialDeepStrictEqual(await f.run({ undatedExpireMinutes: 30 }), { status: "empty", deterministic: { expired: { undated: 1 } } });
   const held = JSON.parse(f.item()!.artifactJson!);
   assert.equal(held.lastCapturedAtMs, 0, "capture time is unchanged");
   assert.equal(held.resumeAtMs, START - 70 * MINUTE, "the first missed window start is persisted");
@@ -73,7 +74,11 @@ test("maxPassMinutes yields cooperatively between audience calls and commits fin
   });
   f.seed("a", "First audience.");
   f.seed("b", "Second audience.");
-  const first = await f.run({ maxPassMinutes: 1 });
+  for (const id of ["b", "other"]) f.expect({ dedupKey: id, sourceKind: "session_steward",
+    audienceKey: "channel:slack:workspace:native-" + id, chatType: "channel" });
+  const first = await f.run({ maxPassMinutes: 1, undatedExpireMinutes: 30 });
+  assert.equal(first.deterministic?.expired.undated, 1);
+  assert.equal(f.rows().find(row => row.dedupKey === "b")?.status, "open");
   assert.equal(first.status, "completed");
   assert.equal(seen, 1, "stopped before calling second audience once wall-clock budget elapsed");
   assert.equal(first.extracted, 1);
@@ -128,4 +133,101 @@ test("mirrorSelfWork=false deterministically drops owner=self while keeping othe
   const res = await f.run({ mirrorSelfWork: false });
   assert.equal(res.extracted, 2);
   assert.deepEqual(f.rows().map(r => r.summary).sort(), ["Dana sends contract", "Traffic spikes"]);
+});
+
+test("backlogged completion beats TTL, while stale peers expire once", async t => {
+  const f = fixture(t, { extract: prompt => ({
+    expectations: [], judgments: [{ ref: prompt.openExpectations.find(item => item.summary === "Invoice")!.ref,
+      verdict: "kept", sessionRefs: ["s1"], evidenceTimestamp: prompt.sessions[0]!.messages[0]!.at, resolutionNote: "Paid." }],
+  }) });
+  const occurrenceAtMs = START - 50 * MINUTE;
+  const input = { sourceKind: "session_steward", audienceKey: "channel:slack:workspace:native-ops",
+    chatType: "channel", nowMs: START, occurrenceAtMs } as const;
+  const item = f.expect({ ...input, summary: "Invoice" });
+  assert.equal(item.createdAtMs, occurrenceAtMs);
+  assert.equal(item.updatedAtMs, START);
+  f.expect({ ...input, dedupKey: "peer", summary: "Other" });
+  f.seed("ops", "Invoice paid.", "channel", START - MINUTE);
+  const run = () => f.run({ undatedExpireMinutes: 30, ignoreDueAt: true });
+  assert.partialDeepStrictEqual(await run(), { resolved: 1, deterministic: { expired: { undated: 1 } } });
+  assert.equal(f.rows().find(row => row.id === item.id)?.status, "kept");
+  assert.partialDeepStrictEqual(await run(), { resolved: 0, deterministic: { expired: { undated: 0 } } });
+  assert.equal(f.prompts.length, 1);
+});
+
+for (const code of ["budget_exhausted", "context_overflow"] as const) {
+  test("Expectations consumes just the oversized slice for " + code, async t => {
+    const f = fixture(t);
+    f.seed("ops", "Too large.");
+    let calls = 0;
+    const run = () => f.run({ ignoreDueAt: true, runner: { async complete() {
+      calls++;
+      return { ok: false, code, error: code, retryable: false, usage: { requests: 1 } };
+    } } });
+    assert.deepEqual((await run()).errors, [code]);
+    assert.equal(JSON.parse(f.item()!.artifactJson!).resumeAtMs, undefined);
+    assert.equal((await run()).status, "empty");
+    assert.equal(calls, 1);
+    f.seed("ops", "New evidence", "channel", START, 2);
+    await run();
+    assert.equal(calls, 2);
+  });
+}
+
+test("pooled unread DM holds capture across passes without holding unrelated TTL expiry", async t => {
+  const f = fixture(t);
+  f.seed("mixed", "Confidential", "direct");
+  f.database().exec(`UPDATE session_windows SET session_key='agent:main:main';
+    CREATE TABLE session_conversations(session_id TEXT, conversation_id TEXT, role TEXT);
+    INSERT INTO session_conversations VALUES ('mixed','conversation-mixed','primary'), ('mixed','other','participant')`);
+  for (const dedupKey of ["a", "b"]) {
+    f.expect({ dedupKey, sourceKind: "session_steward", chatType: "channel", audienceKey: "channel:slack:workspace:ops" });
+    const result = await f.run({ excludeChatTypes: [], undatedExpireMinutes: 30 });
+    assert.equal(result.deterministic?.expired.undated, 1);
+    assert.equal(JSON.parse(f.item()!.artifactJson!).resumeAtMs, START - MINUTE);
+    f.advance(INTERVAL);
+  }
+  assert.equal(f.prompts.length, 0);
+});
+
+test("a failed audience holds only its own pending evidence, never other TTLs or legacy blockers", async t => {
+  const f = fixture(t, { extract: () => ({ expectations: [], judgments: [
+    { ref: "e1", verdict: "kept", sessionRefs: ["s1"], resolutionNote: "Done" },
+  ] }) });
+  for (const id of ["a", "b"]) f.expect({ dedupKey: id, sourceKind: "session_steward", chatType: "channel",
+    audienceKey: "channel:slack:workspace:native-" + id });
+  f.workStore.db.exec(`CREATE TABLE captains_log_entries (agent_id TEXT, blocked INTEGER, captured_at_ms INTEGER,
+    resolved_at_ms INTEGER, resolution_note TEXT);
+    INSERT INTO captains_log_entries VALUES ('main',1,1,NULL,NULL)`);
+  f.seed("a", "Completed.");
+  const ttl = { blockerAutoExpireMinutes: 30, undatedExpireMinutes: 30, ignoreDueAt: true };
+  const failed = await f.run({ ...ttl, runner: { async complete() { throw new Error("down"); } } });
+  assert.partialDeepStrictEqual(failed, { status: "failed", deterministic: { expired: { undated: 1, legacyCaptainsLog: 1 } } });
+  assert.deepEqual(Object.fromEntries(f.rows().map(row => [row.dedupKey, row.status])), { a: "open", b: "expired" });
+  assert.partialDeepStrictEqual(await f.run(ttl), { resolved: 1, deterministic: { expired: { undated: 0, legacyCaptainsLog: 0 } } });
+  assert.equal(f.rows().find(row => row.dedupKey === "a")?.status, "kept");
+});
+
+test("a session cap protects later attributed evidence until judged while unrelated TTLs run", async t => {
+  const f = fixture(t);
+  for (const id of ["a", "b", "c"]) f.expect({ dedupKey: id, sourceKind: "session_steward", chatType: "channel",
+    audienceKey: "channel:slack:workspace:native-" + id });
+  f.seed("a", "First.");
+  f.seed("b", "Second.");
+  const run = () => f.run({ maxSessionsPerRun: 1, undatedExpireMinutes: 30, ignoreDueAt: true });
+  assert.equal((await run()).deterministic?.expired.undated, 2);
+  assert.deepEqual(f.rows().filter(row => row.status === "open").map(row => row.dedupKey), ["b"]);
+  assert.equal((await run()).deterministic?.expired.undated, 1);
+  assert.equal(f.prompts.length, 2);
+});
+
+test("a thrown transcript read still runs fenced TTL maintenance", async t => {
+  const f = fixture(t);
+  f.seed("bad", "Unreadable.");
+  f.database().exec("UPDATE transcript_events SET event_json='{'");
+  f.expect({ sourceKind: "session_steward", audienceKey: "channel:slack:workspace:other", chatType: "channel" });
+  const result = await f.run({ undatedExpireMinutes: 30 });
+  assert.partialDeepStrictEqual(result, { status: "failed", deterministic: { expired: { undated: 1 } } });
+  assert.equal(f.rows()[0]?.status, "expired");
+  assert.equal(f.prompts.length, 0);
 });

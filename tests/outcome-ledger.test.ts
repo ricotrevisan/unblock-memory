@@ -12,7 +12,7 @@ import {
   summarizeOutcomeMetrics, type OutcomeLedgerPassOptions,
 } from "../src/outcome-ledger.js";
 import { PeopleStore } from "../src/people-store.js";
-import { writeRecallBatch, type RecallHitRecord, type RecallLedgerEvent } from "../src/recall-ledger.js";
+import { purgeRecallPerson, writeRecallBatch, type RecallHitRecord, type RecallLedgerEvent } from "../src/recall-ledger.js";
 import { ResponseAuditStore } from "../src/response-store.js";
 import { WorkStore } from "../src/work-store.js";
 import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
@@ -559,4 +559,83 @@ test("an unlimited sweep publishes bounded chunks and stops publishing on attemp
   assert.equal(workStore.get(job.kind, job.scope)?.artifactJson, null);
   assert.equal((await run(at + 1_000, { publicationChunkSize: 3, maxRowsPerPass: 0 })).status, "ok");
   assert.equal(size(), 24);
+});
+
+test("a rejected candidate becomes eligible after an overlapping read and is removed if the read disappears", async t => {
+  const { db, dbPath, run } = fixture(t);
+  const path = "qmd://memory/read.md";
+  writeRecallBatch(dbPath, [query("turn", base, [hit(path, "rank_limit")]), read("turn", base + 1, path)]);
+  assert.partialDeepStrictEqual(await run(base + 1000), { measured: 1 });
+  assert.equal(db.prepare("SELECT verdict FROM memory_outcomes").get()?.verdict, "helped");
+  db.exec("DELETE FROM recall_reads");
+  assert.partialDeepStrictEqual(await run(base + 61000), { measured: 0 });
+  assert.equal(db.prepare("SELECT count(*) n FROM memory_outcomes").get()?.n, 0);
+});
+
+test("person purge removes query, linked routing and turn outcomes without crossing agents", async t => {
+  const { dbPath, db, run } = fixture(t);
+  writeRecallBatch(dbPath, [query("purge", base, [hit("path")]), route("purge", base, ["skill"]),
+    { kind: "turn", record: { agentId, eventKey: "observed", sessionId: "session", runId: "purge", createdAtMs: base,
+      turnSource: "interactive", whispererState: "skipped" } }]);
+  assert.partialDeepStrictEqual(await run(base + 1000), { measured: 2 });
+  const add = db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
+    VALUES (?,?,'skill','skill','hurt',1,?,'{}',?)`);
+  add.run("legacy", agentId, "skill_route:1", base);
+  add.run("turn", agentId, "observed", base);
+  add.run("other", "other", "query:purge", base);
+  add.run("keep", agentId, "query:keep", base);
+  db.prepare("INSERT INTO recall_queries (event_key,created_at_ms,agent_id,source,sender_id,corpora_json,ranking_mode,outcome) VALUES ('1',?,?,'whisperer','other','[]','decision','emitted')").run(base, agentId);
+  add.run("numeric", agentId, "query:1", base);
+  const purge = () => purgeRecallPerson(dbPath, { provider: "slack", senderId: "sender" });
+  assert.partialDeepStrictEqual(purge(), { queries: 1, skillEvents: 1, turns: 1 });
+  assert.deepEqual(db.prepare("SELECT id FROM memory_outcomes ORDER BY id").all().map(row => row.id), ["keep", "numeric", "other"]);
+  assert.partialDeepStrictEqual(purge(), { queries: 0, skillEvents: 0, turns: 0 });
+  assert.partialDeepStrictEqual(await run(base + 61000), { measured: 0 });
+});
+
+test("person purge erases query-only receipt outcomes and backing whisper receipts so rescan stays empty", async t => {
+  const { dbPath, db, run } = fixture(t);
+  writeRecallBatch(dbPath, [query("old-run", base, [hit("path")])]);
+  db.exec(`CREATE TABLE IF NOT EXISTS person_whisper_receipts (
+    thread_key TEXT NOT NULL, person_id TEXT NOT NULL, run_id TEXT NOT NULL,
+    contribution TEXT NOT NULL, injected_at TEXT NOT NULL, PRIMARY KEY (thread_key, person_id))`);
+  db.prepare(`INSERT INTO person_whisper_receipts (thread_key, person_id, run_id, contribution, injected_at)
+    VALUES ('t1', 'p1', 'old-run', 'note', ?)`).run(new Date(base).toISOString());
+  assert.equal(db.prepare("SELECT count(*) AS n FROM recall_turns").get()?.n, 0);
+  assert.partialDeepStrictEqual(await run(base + 1000), { status: "ok" });
+  assert.ok(db.prepare("SELECT count(*) AS n FROM memory_outcomes WHERE agent_id=? AND evidence_turn_id='receipt:old-run'").get(agentId)?.n === 1);
+  const add = db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
+    VALUES (?,?,'skill','skill','hurt',1,?,'{}',?)`);
+  add.run("other-agent", "other", "receipt:old-run", base);
+  add.run("other-run", agentId, "receipt:other-run", base);
+  const purge = () => purgeRecallPerson(dbPath, { provider: "slack", senderId: "sender" });
+  assert.partialDeepStrictEqual(purge(), { queries: 1, turns: 0 });
+  assert.equal(db.prepare("SELECT count(*) AS n FROM person_whisper_receipts WHERE run_id='old-run'").get()?.n, 0);
+  assert.deepEqual(db.prepare("SELECT id FROM memory_outcomes ORDER BY id").all().map(row => row.id), ["other-agent", "other-run"]);
+  assert.partialDeepStrictEqual(await run(base + 61000), { status: "ok" });
+  assert.deepEqual(db.prepare("SELECT id FROM memory_outcomes ORDER BY id").all().map(row => row.id), ["other-agent", "other-run"]);
+  assert.equal(purge().queries, 0);
+});
+
+test("mid-sweep person purge cannot resurrect erased whisper receipts in later publication chunks", async t => {
+  const { dbPath, db, run } = fixture(t);
+  writeRecallBatch(dbPath, [query("chunk-1", base, [hit("path-1")]), query("chunk-2", base + 1, [hit("path-2")])]);
+  db.exec(`CREATE TABLE IF NOT EXISTS person_whisper_receipts (
+    thread_key TEXT NOT NULL, person_id TEXT NOT NULL, run_id TEXT NOT NULL,
+    contribution TEXT NOT NULL, injected_at TEXT NOT NULL, PRIMARY KEY (thread_key, person_id))`);
+  db.prepare(`INSERT INTO person_whisper_receipts (thread_key, person_id, run_id, contribution, injected_at)
+    VALUES ('t2', 'p2', 'chunk-2', 'note', ?)`).run(new Date(base + 1).toISOString());
+  const external = new WorkStore(dbPath);
+  t.after(() => external.close());
+  let purged = false;
+  const race = (async () => {
+    while (!Number(db.prepare("SELECT count(*) n FROM memory_outcomes").get()?.n)) await setImmediate();
+    purgeRecallPerson(dbPath, { provider: "slack", senderId: "sender" });
+    purged = true;
+  })();
+  const result = await run(base + 1000, { publicationChunkSize: 1, maxRowsPerPass: 0 });
+  await race;
+  assert.equal(purged, true);
+  assert.equal(result.status, "ok");
+  assert.equal(db.prepare("SELECT count(*) n FROM memory_outcomes WHERE evidence_turn_id='receipt:chunk-2'").get()?.n, 0);
 });

@@ -913,8 +913,8 @@ function purgeRecallPersonInDb(
   if (!hasQueries && !hasRouting && !hasTurns && !hasFallback) return emptyPurge();
   const result = emptyPurge();
   writeTransaction(db, () => {
-    const match = accountId ? "provider = ? AND account_id = ? AND sender_id = ?" : "provider = ? AND sender_id = ?";
-    const args = accountId ? [provider, accountId, senderId] : [provider, senderId];
+    const match = "provider=:provider AND sender_id=:sender" + (accountId ? " AND account_id=:account" : "");
+    const identity = { provider, sender: senderId, ...accountId ? { account: accountId } : {} };
     // Older ledgers (opened read-write by this purge, never healed) may lack the sender columns on a table.
     const hasIdentity = (table: PurgeTable) => ["provider", "account_id", "sender_id"].every(column =>
       db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column) !== undefined);
@@ -931,21 +931,49 @@ function purgeRecallPersonInDb(
     const identityOf: Record<PurgeTable, boolean> = {
       skill_routing_events: routingIdentity, skill_open_events: false, recall_turns: turnIdentity, fallback_search_events: fallbackIdentity,
     };
+    // Capture exactly the rows each purge predicate deletes, including legacy run- and session-linked rows.
+    const outcomes = tableExists(db, "memory_outcomes");
+    const evidence = new Map<string, Set<string>>();
+    const prepareErase = (table: PurgeTable | "recall_queries", where: string) => {
+      const capture = outcomes && (table === "recall_queries" || table === "skill_routing_events" || table === "recall_turns");
+      const sql = `DELETE FROM ${table} WHERE ${where}`;
+      const statement = db.prepare(capture ? sql + " RETURNING agent_id, event_key, rowid AS source_id" : sql);
+      return (params: Record<string, string | number>) => {
+        if (!capture) return Number(statement.run(params).changes);
+        const rows = statement.all(params);
+        for (const row of rows) {
+          const agent = String(row.agent_id), key = String(row.event_key);
+          const ids = evidence.get(agent) ?? new Set<string>();
+          evidence.set(agent, ids);
+          if (table === "recall_queries") {
+            ids.add("query:" + key);
+            ids.add("query:" + row.source_id);
+          } else if (table === "skill_routing_events") {
+            ids.add("route:" + key);
+            ids.add("skill_route:" + key);
+            ids.add("skill_route:" + row.source_id);
+          } else {
+            ids.add(key);
+          }
+        }
+        return rows.length;
+      };
+    };
     const attributed = (["skill_routing_events", "recall_turns", "fallback_search_events"] as const).filter(table => identityOf[table]);
     type Scope = { agent_id: string; session_id: string | null; session_key: string | null; run_id: string | null };
     const scopes = [
-      ...hasQueries ? db.prepare(`SELECT DISTINCT agent_id, session_id, session_key, run_id FROM recall_queries WHERE ${match}`).all(...args) : [],
+      ...hasQueries ? db.prepare(`SELECT DISTINCT agent_id, session_id, session_key, run_id FROM recall_queries WHERE ${match}`).all(identity) : [],
       ...attributed.flatMap(table =>
-        db.prepare(`SELECT DISTINCT agent_id, session_id, session_key, run_id FROM ${table} WHERE ${match}`).all(...args)),
+        db.prepare(`SELECT DISTINCT agent_id, session_id, session_key, run_id FROM ${table} WHERE ${match}`).all(identity)),
     ] as Scope[];
     // A `memory_search` fallback row shares its tool call's event key with that call's recall query, so it is erased with
     // the query even when it predates sender attribution.
     if (hasFallback && hasQueries) {
       result.fallbackSearches += Number(db.prepare(`DELETE FROM fallback_search_events
-        WHERE event_key IN (SELECT event_key FROM recall_queries WHERE ${match})`).run(...args).changes);
+        WHERE event_key IN (SELECT event_key FROM recall_queries WHERE ${match})`).run(identity).changes);
     }
     for (const table of attributed) {
-      result[counter[table]] += Number(db.prepare(`DELETE FROM ${table} WHERE ${match}`).run(...args).changes);
+      result[counter[table]] += prepareErase(table, match)(identity);
     }
     // The person's runs, per agent: run-bound unattributed rows are linked to a person strictly through identity-matched
     // runs (never via another sender's shared session or unattributed foreign runs).
@@ -968,19 +996,19 @@ function purgeRecallPersonInDb(
       (accountId ? " AND (account_id IS NULL OR account_id = :account)" : "");
     for (const table of runBound) {
       const owned = identityOf[table] ? consistent : "1 = 1";
-      const removeByRun = db.prepare(`DELETE FROM ${table} WHERE agent_id = :agent AND run_id = :run AND ${owned}`);
+      const removeByRun = prepareErase(table, `agent_id = :agent AND run_id = :run AND ${owned}`);
       for (const [agent, agentRuns] of runs) {
         for (const run of agentRuns) {
           const runParams: Record<string, string> = identityOf[table]
-            ? { agent, run, provider, sender: senderId, ...accountId ? { account: accountId } : {} }
+            ? { agent, run, ...identity }
             : { agent, run };
-          result[counter[table]] += Number(removeByRun.run(runParams).changes);
+          result[counter[table]] += removeByRun(runParams);
         }
       }
     }
     // The person's own identity-matched queries are erased now (their scopes and linked fallback rows were captured above),
     // so every recall query still left in the session below belongs to someone not proven to be this person.
-    if (hasQueries) result.queries = Number(db.prepare(`DELETE FROM recall_queries WHERE ${match}`).run(...args).changes);
+    if (hasQueries) result.queries = prepareErase("recall_queries", match)(identity);
     // Deduplicate Pass-2 scopes by `(agent_id, session_id, session_key)` — Pass 1 already captured every `run_id`.
     const pass2Scopes = new Map<string, { agent_id: string; session_id: string | null; session_key: string | null }>();
     for (const scope of scopes) {
@@ -988,7 +1016,6 @@ function purgeRecallPersonInDb(
       if (session === null && sessionKey === null) continue;
       pass2Scopes.set(JSON.stringify([scope.agent_id, session, sessionKey]), { agent_id: scope.agent_id, session_id: session, session_key: sessionKey });
     }
-    if (pass2Scopes.size === 0) return;
     // Foreign evidence: ANY non-null attribution column conflicting with the person (another provider, account or
     // sender), even with `sender_id IS NULL` (e.g. `('discord', NULL, NULL)` or `('slack', 'other-acct', NULL)`). The
     // exact negation of Pass 1's consistent-attribution predicate, so no row is ever both erasable and foreign.
@@ -1012,7 +1039,6 @@ function purgeRecallPersonInDb(
     const remainingQueries = hasQueries
       ? prepareBySession(col => `SELECT DISTINCT run_id FROM recall_queries WHERE agent_id = :agent AND ${col} = :val`)
       : undefined;
-    const identity = { provider, sender: senderId, ...accountId ? { account: accountId } : {} };
     // Memoized strictly AFTER Pass 1 and `DELETE recall_queries` above: Pass 2 only deletes consistent run-less rows,
     // which can never change `otherSenders`, `foreignRuns`, or `remainingQueries`.
     const sharedMemo = new Map<string, boolean>();
@@ -1038,7 +1064,7 @@ function purgeRecallPersonInDb(
     const deleteRunlessIfUnshared = (table: PurgeTable) => {
       const select = prepareBySession(col => `SELECT rowid AS id, session_id, session_key FROM ${table} WHERE agent_id = :agent AND
         ${identityOf[table] ? consistent : "1 = 1"} AND run_id IS NULL AND ${col} = :val`);
-      const remove = db.prepare(`DELETE FROM ${table} WHERE rowid = ?`);
+      const remove = prepareErase(table, "rowid = :id");
       const seen = new Set<number>();
       for (const scope of pass2Scopes.values()) {
         if (isSharedWithOther(scope.agent_id, scope.session_id, scope.session_key)) continue;
@@ -1053,11 +1079,33 @@ function purgeRecallPersonInDb(
           if (seen.has(row.id)) continue;
           seen.add(row.id);
           if (isSharedWithOther(scope.agent_id, row.session_id ?? null, row.session_key ?? null)) continue;
-          result[counter[table]] += Number(remove.run(row.id).changes);
+          result[counter[table]] += remove({ id: row.id });
         }
       }
     };
-    for (const table of runBound) deleteRunlessIfUnshared(table);
+    if (pass2Scopes.size) for (const table of runBound) deleteRunlessIfUnshared(table);
+    // A receipt can predate recall_turns or belong to a query-only run. Remove matching whisper receipts so the next
+    // Outcome Ledger sweep cannot recreate erased `receipt:<run>` outcomes from surviving source rows.
+    const allRuns = new Set<string>();
+    for (const [agent, agentRuns] of runs) {
+      const ids = outcomes ? (evidence.get(agent) ?? new Set<string>()) : undefined;
+      for (const run of agentRuns) {
+        allRuns.add(run);
+        ids?.add("receipt:" + run);
+      }
+      if (ids) evidence.set(agent, ids);
+    }
+    if (allRuns.size && tableExists(db, "person_whisper_receipts")) {
+      db.prepare("DELETE FROM person_whisper_receipts WHERE run_id IN (SELECT value FROM json_each(?))")
+        .run(JSON.stringify([...allRuns]));
+    }
+    // Numeric legacy ids can coincide with another sender's event key. A surviving source owns that key.
+    const keepQuery = hasQueries ? `AND NOT EXISTS (SELECT 1 FROM recall_queries q WHERE q.agent_id=memory_outcomes.agent_id
+      AND q.event_key=substr(evidence_turn_id,7) AND evidence_turn_id LIKE 'query:%')` : "";
+    for (const [agent, ids] of evidence) {
+      db.prepare(`DELETE FROM memory_outcomes WHERE agent_id=? AND evidence_turn_id IN (SELECT value FROM json_each(?)) ${keepQuery}`)
+        .run(agent, JSON.stringify([...ids]));
+    }
   });
   return result;
 }

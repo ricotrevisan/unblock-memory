@@ -265,7 +265,7 @@ type PassOutcome =
   }
   | { status: "failed"; reason: string };
 export type CaptainsLogPassResult = {
-  sessions: number; nextDueAt?: number; usage?: StewardUsage; recoveredEntryIds?: string[]; distillationError?: string;
+  sessions: number; nextDueAt?: number; usage?: StewardUsage; recoveredEntryIds?: string[]; distillationError?: string; errors?: string[];
 } & PassOutcome;
 
 const LOG_HEADING = "## Captain's Log (";
@@ -648,9 +648,9 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
   const fence = workStore && !dryRun ? createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now }) : undefined;
   const signal = fence?.signal ?? options.signal ?? new AbortController().signal;
   let sessions = 0, usage: StewardUsage | undefined, nextDueAt: number | undefined, distillationError: string | undefined;
-  const recoveredEntryIds: string[] = [];
+  const recoveredEntryIds: string[] = [], errors: string[] = [];
   const result = (outcome: PassOutcome): CaptainsLogPassResult =>
-    ({ sessions, ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
+    ({ sessions, ...(errors.length ? { errors } : {}), ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
       ...(distillationError && outcome.status !== "failed" && outcome.status !== "aborted" ? { distillationError } : {}),
       ...(recoveredEntryIds.length ? { recoveredEntryIds } : {}), ...outcome });
   /** Claims the row (enqueueing it if absent); a miss records when it is next due. */
@@ -781,6 +781,11 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
             if (!completed.length) return release("aborted");
             distillationError ??= completion.code;
             break;
+          }
+          if (failure.kind === "item_limit") {
+            errors.push(completion.code);
+            completed.push(...bucket);
+            continue;
           }
           distillationError ??= completion.code;
           strikeableFailure ||= failure.strikeable;

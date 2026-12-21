@@ -73,6 +73,7 @@ export declare class CurationStore {
         deferred: boolean;
     } | undefined;
     updateTask(params: {
+        onlyIfPending?: boolean;
         id: string;
         status: Exclude<MaintenanceStatus, "pending">;
         note?: string;

@@ -30,7 +30,7 @@ serveWorkerReader(parentPort, (request) => {
         run.push({ at: event.occurredAt, id: event.eventId });
     }, { from, through });
     if (status !== "ready")
-        throw new Error("Outcome transcript changed during scan");
+        return { error: status };
     users.sort((a, b) => a - b);
     for (const run of replies.values())
         run.sort((a, b) => a.at - b.at);

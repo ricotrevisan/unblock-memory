@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
-import type { CurationStore, MaintenanceStatus, MaintenanceTask, TemporalBasis } from "./curation.js";
+import type { CurationStore, MaintenanceStatus, MaintenanceTask } from "./curation.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import type { QualityCursor } from "./quality-audit.js";
@@ -74,17 +74,7 @@ type MaintenanceTaskWithPresence = MaintenanceTask & {
 export type MaintenanceMemoryManager = {
   listMaintenanceTasks(params?: { status?: MaintenanceStatus; limit?: number; offset?: number }): Promise<MaintenanceTaskWithPresence[]>;
   recordMaintenanceTaskFailure?: CurationStore["recordTaskFailure"];
-  updateMaintenanceTask(params: {
-    id: string;
-    status: Exclude<MaintenanceStatus, "pending">;
-    note?: string;
-    annotation?: {
-      scope: "chunk" | "document";
-      eventTime: string;
-      basis: TemporalBasis;
-      evidence: string;
-    };
-  }): MaintenanceTask | undefined;
+  updateMaintenanceTask: CurationStore["updateTask"];
   readFile(params: { relPath: string; from?: number; lines?: number; signal?: AbortSignal }): Promise<{ status?: string; text: string; path: string }>;
   auditQuality?(params: {
     corpora: readonly string[];
@@ -158,7 +148,7 @@ function clipText(text: string, maxChars: number) {
   return { text: head, prompt: `${head}\n...[truncated ${clean.length - head.length} chars]` };
 }
 
-function parseQualityDetail(detail: string | null | undefined): { from?: number; to?: number; excerpt?: string; triage?: string } {
+function parseTaskDetail(detail: string | null | undefined): { from?: number; to?: number; excerpt?: string; triage?: string } {
   if (!detail) return {};
   try {
     const parsed = JSON.parse(detail) as Record<string, unknown>;
@@ -171,12 +161,6 @@ function parseQualityDetail(detail: string | null | undefined): { from?: number;
   } catch {
     return {};
   }
-}
-
-function statusFromDecision(decision: "resolve" | "irrelevant" | "defer"): Exclude<MaintenanceStatus, "pending"> {
-  if (decision === "resolve") return "resolved";
-  if (decision === "irrelevant") return "irrelevant";
-  return "deferred";
 }
 
 function sanitizeNote(note: string, fallback: string): string {
@@ -193,15 +177,15 @@ Inspect the document path, metadata/frontmatter, and content excerpt.
 Never invent or guess a date.`;
 
 const DUPLICATE_SYSTEM = `You are a background memory curator triaging an exact_duplicate maintenance task.
-You cannot edit source Markdown; you are classifying the maintenance inbox item:
+You cannot edit source Markdown. Classify the maintenance inbox item.
 - Return decision="irrelevant" if the repeated text is intentional boilerplate, template headers, standard section structure, or benign recurring formatting.
-- Return decision="resolve" if the repetition is genuine accidental duplication worth recording in the resolution note (state briefly what repeats and where).
+- Return decision="resolve" to flag accidental duplication for cleanup. State what repeats and where. The task stays deferred until cleanup is verified.
 - Return decision="defer" only if context is insufficient to tell.`;
 
 const QUALITY_REVIEW_SYSTEM = `You are a background memory curator triaging a quality_review maintenance task.
-Never assume you should edit or delete source files or session projections; your job is to classify the flagged chunk accurately:
+Classify the flagged chunk. You cannot edit source files or session projections.
 - Return decision="irrelevant" if the flagged excerpt is legitimate structured data (JSON/YAML/code/logs/config), intentional formatting, or a false positive.
-- Return decision="resolve" with a concise diagnostic note if it is confirmed ingestion noise, double-encoded message text, or empty scaffolding (note whether it's harmless noise vs an upstream ingestion quirk).
+- Return decision="resolve" to flag confirmed ingestion noise, double-encoded message text, or empty scaffolding. Diagnose the defect. The task stays deferred until cleanup is verified.
 - Return decision="defer" only when context is genuinely insufficient to classify.`;
 
 export async function runStewardMaintenancePass(options: StewardMaintenancePassOptions): Promise<StewardMaintenancePassResult> {
@@ -315,6 +299,7 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
             if (page.status !== "busy") errors.push(`quality_audit:${page.status}`);
             break;
           }
+          if (page.status === "partial") errors.push("quality_audit:partial");
           auditedPages += 1;
           pagesRemaining -= 1;
           if (page.done) {
@@ -344,25 +329,30 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     const invalid = createSystemicInvalidGuard(maxConsecutiveFailures, priorWatermark?.systemicInvalidSignature,
       item => `${item.id}:${item.inputRevision}`, recordFailure);
 
+    const update = (params: Parameters<CurationStore["updateTask"]>[0]) => {
+      if (!manager.updateMaintenanceTask({ ...params, onlyIfPending: true })) return;
+      if (params.status === "resolved") resolved++;
+      else if (params.status === "irrelevant") irrelevant++;
+      else deferred++;
+      if (params.annotation) annotationsWritten++;
+    };
     for (const task of tasks) {
       signal.throwIfAborted();
       tasksExamined += 1;
 
       if (task.indexPresence === "not_present_in_index") {
         const status = task.type === "quality_review" ? "resolved" : "irrelevant";
-        manager.updateMaintenanceTask({
+        update({
           id: task.id,
           status,
           note: "auto-resolved: source chunk is no longer present in the index",
         });
-        if (status === "resolved") resolved += 1;
-        else irrelevant += 1;
         continue;
       }
 
       if (!runner || breakerTrip || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs)) continue;
 
-      const detailMeta = task.type === "quality_review" ? parseQualityDetail(task.detail) : {};
+      const detailMeta = parseTaskDetail(task.detail);
       const virtualPath = `qmd://${task.collection}/${task.path}`;
       const fromLine = detailMeta.from ? Math.max(1, detailMeta.from - 15) : 1;
       const readLines = maxContextChars === 0
@@ -470,7 +460,7 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
         const scope = v.scope ?? (task.contentFingerprint ? "chunk" : "document");
         const canAnnotate = validTime && grounded && (scope === "document" || Boolean(task.contentFingerprint));
         if (canAnnotate) {
-          manager.updateMaintenanceTask({
+          update({
             id: task.id,
             status: "resolved",
             note,
@@ -481,27 +471,24 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
               evidence: redactSecrets(evidence),
             },
           });
-          resolved += 1;
-          annotationsWritten += 1;
         } else {
           const reason = validTime && evidence.length > 0 && !grounded
             ? "model evidence quote was not found in the supplied source"
             : "model did not provide a valid ISO timestamp + evidence";
-          manager.updateMaintenanceTask({
+          update({
             id: task.id,
             status: "deferred",
             note: sanitizeNote(`${note} (deferred: ${reason})`, "deferred: invalid timestamp"),
           });
-          deferred += 1;
         }
         continue;
       }
 
-      const nextStatus = statusFromDecision(v.decision);
-      manager.updateMaintenanceTask({ id: task.id, status: nextStatus, note });
-      if (nextStatus === "resolved") resolved += 1;
-      else if (nextStatus === "irrelevant") irrelevant += 1;
-      else deferred += 1;
+      update({
+        id: task.id,
+        status: v.decision === "irrelevant" ? "irrelevant" : "deferred",
+        note: v.decision === "resolve" ? sanitizeNote("Confirmed defect, cleanup unverified: " + note, note) : note,
+      });
     }
     invalid.flush();
 

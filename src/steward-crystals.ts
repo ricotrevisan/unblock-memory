@@ -707,7 +707,7 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
           .filter(member => member !== undefined));
         const title = redactSecrets(completion.data.title ?? "").trim(), summary = redactSecrets(completion.data.summary ?? "").trim();
         if (!cited.size || !title || !summary) { cacheSkip(inputDigest, "empty_synthesis"); continue; }
-        const id = target?.id ?? prior?.id ?? overlappingCrystal(active, title, summary)?.id
+        const id = target?.id ?? prior?.id ?? overlappingCrystal(candidates, title, summary)?.id
           ?? `crystal:${agentId}:${inputDigest.slice(0, 32)}`;
         publish({ ...plan, id, synthesis: { title, summary, evidence, cited } });
       }

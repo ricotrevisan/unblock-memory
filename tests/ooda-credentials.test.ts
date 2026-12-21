@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { OodaHostContext, OodaSignals, SignalRecord } from "@unblocklabs/ooda-sdk";
+import { disableAllStewards } from "./helpers/steward-config.js";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { ExpectationsStore } from "../src/expectations-store.js";
@@ -227,7 +228,8 @@ async function operatorHost(t: TestContext, decisionModel: Record<string, unknow
   lookup?: (options: { provider?: string; baseUrl?: string }) => string | undefined) {
   const bus = invoiceBus();
   const hosted = await host(t, decisionModel, lookup, {
-    config: { peoplePrimer: { enabled: true, corpora: ["memory"] },
+    config: { steward: disableAllStewards({ expectations: { enabled: true, signalBridge: true, extract: false } }),
+      peoplePrimer: { enabled: true, corpora: ["memory"] },
       corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }, { name: "skills", kind: "skills", paths: ["skills"] }] },
     overrides: { signals: bus.signals },
   });
@@ -240,7 +242,10 @@ async function operatorHost(t: TestContext, decisionModel: Record<string, unknow
       expectedState: "Invoice sent", triggerSpec: { keywords: ["invoice"] }, nowMs: Date.now() - 60_000 });
   } finally { expectations.close(); }
   await hosted.h.service.start();
-  await eventually(() => bus.drained(), drained => drained);
+  if (!lookup || decisionModel.apiKeyFile) {
+    await eventually(() => hosted.warnings.includes("Signal verification paused: credentials unavailable"), warned => warned);
+    assert.equal(bus.drained(), false, "a missing credential leaves verification pending");
+  } else await eventually(() => bus.drained(), drained => drained);
   hosted.h.commit("slack:direct:mira", hosted.h.main.context.principal, "Confirmed human follow-up.");
   const person = await eventually(() => hosted.h.call("memory_people_inspect", {
     view: "person", identity: { provider: "slack", accountScope: "work", externalId: "U_MIRA" } }), found => found.status === "ok");

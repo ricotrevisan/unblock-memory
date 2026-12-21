@@ -1,4 +1,4 @@
-import type { CurationStore, MaintenanceStatus, MaintenanceTask, TemporalBasis } from "./curation.js";
+import type { CurationStore, MaintenanceStatus, MaintenanceTask } from "./curation.js";
 import type { QualityCursor } from "./quality-audit.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
@@ -28,17 +28,7 @@ export type MaintenanceMemoryManager = {
         offset?: number;
     }): Promise<MaintenanceTaskWithPresence[]>;
     recordMaintenanceTaskFailure?: CurationStore["recordTaskFailure"];
-    updateMaintenanceTask(params: {
-        id: string;
-        status: Exclude<MaintenanceStatus, "pending">;
-        note?: string;
-        annotation?: {
-            scope: "chunk" | "document";
-            eventTime: string;
-            basis: TemporalBasis;
-            evidence: string;
-        };
-    }): MaintenanceTask | undefined;
+    updateMaintenanceTask: CurationStore["updateTask"];
     readFile(params: {
         relPath: string;
         from?: number;

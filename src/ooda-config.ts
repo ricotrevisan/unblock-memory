@@ -2,7 +2,7 @@ import type { ChatType, ConversationRecord, OodaHostContext, TurnLane } from "@u
 import { homedir } from "node:os";
 import { statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { bundledSkills } from "./skill-proposals-store.js";
 import { DEFAULT_CORPORA, HOST_PROMPT_HOOK_TIMEOUT_MS, resolveConfig, WHISPERER_NAMES } from "./config.js";
 import { nonBlank, record } from "./guards.js";
 import { MEMORY_DATABASE } from "./memory-database.js";
@@ -13,7 +13,6 @@ import type { SessionMetadata } from "./session-projector.js";
 
 const lanes = ["user", "cron", "heartbeat", "subagent", "api", "cli"] as const;
 const chatTypes = ["channel", "group", "direct", "internal"] as const;
-const bundledSkills = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../skills" : "../../skills", import.meta.url));
 type Scope = "all" | "audience" | "thread";
 
 export function resolveOodaPath(value: string, base: string) {
@@ -66,7 +65,14 @@ function buildSessionScope(sessionRecall: unknown, getConversation: ConfigHost["
   const allowedChatTypes = allowedSet?.size === chatTypes.length ? undefined : allowedSet;
   const chatAllowed = (chatType: ChatType) => !allowedChatTypes || allowedChatTypes.has(chatType);
   const hasOverrides = [...overrides.values()].some(scope => scope !== undefined && scope !== defaultScope);
-  return (callerId: string | undefined) => {
+  const scopeForType = (type?: ChatType) => (type && overrides.get(type)) || defaultScope;
+  const unscoped = (scope: Scope) => scope === "all" && !allowedChatTypes;
+  // Ledger rows carry chat type but no OODA conversation id. Never pool an unknown type across scoped overrides.
+  const unscopedRecall = (type: string) => {
+    const known = chatTypes.find(value => value === type);
+    return (known !== undefined || !hasOverrides) && unscoped(scopeForType(known));
+  };
+  const scopeFor = (callerId: string | undefined) => {
     const conversations = new Map<string, ConversationRecord | null>();
     const lookupConversation = (id: string): ConversationRecord | null => {
       if (conversations.has(id)) return conversations.get(id)!;
@@ -75,8 +81,8 @@ function buildSessionScope(sessionRecall: unknown, getConversation: ConfigHost["
       return found;
     };
     const caller = callerId && hasOverrides ? lookupConversation(callerId) : undefined;
-    const scope = (caller && overrides.get(caller.chatType)) || defaultScope;
-    if (scope === "all" && !allowedChatTypes) return;
+    const scope = scopeForType(caller ? caller.chatType : undefined);
+    if (unscoped(scope)) return;
     const origin = scope === "audience" && callerId ? caller ?? lookupConversation(callerId) : undefined;
     const key = origin ? oodaConversationAudience(origin) : undefined;
     const sameThread = (id?: string) => callerId !== undefined && id === callerId;
@@ -92,6 +98,7 @@ function buildSessionScope(sessionRecall: unknown, getConversation: ConfigHost["
       },
     };
   };
+  return { scopeFor, unscopedRecall };
 }
 
 function sameFile(left: string, right: string) {
@@ -128,7 +135,7 @@ export function resolveOodaConfig(host: ConfigHost, raw = host.pluginConfig) {
   }
   const base = dirname(host.configPath || ".");
   const legacyImport = parseLegacy(legacy, base);
-  const scopeFor = buildSessionScope(sessionRecall, id => host.transcripts.getConversation(id));
+  const { scopeFor, unscopedRecall } = buildSessionScope(sessionRecall, id => host.transcripts.getConversation(id));
 
   const configuredIndex = nonBlank(indexFile) ?? "qmd.sqlite";
   const stateDir = resolveStorePath(nonBlank(configuredState) ?? join(host.stateDir, "unblock-memory"), base,
@@ -192,5 +199,5 @@ export function resolveOodaConfig(host: ConfigHost, raw = host.pluginConfig) {
   const intervalMs = typeof syncIntervalMs === "number" && Number.isSafeInteger(syncIntervalMs) && syncIntervalMs >= 0
     ? syncIntervalMs : (sessionCorpus?.syncIntervalMinutes ?? 0) * 60_000;
   return { env, config, lanes: [...new Set(configuredLanes)], intervalMs, wakeDeadlineMs,
-    syncRetry: { initialMs: syncRetryMs, maxMs: syncRetryMaxMs }, embeddings: embeddings !== false, legacyImport, scopeFor };
+    syncRetry: { initialMs: syncRetryMs, maxMs: syncRetryMaxMs }, embeddings: embeddings !== false, legacyImport, scopeFor, unscopedRecall };
 }

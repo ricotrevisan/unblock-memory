@@ -428,7 +428,7 @@ export function upsertExpectation(db: DatabaseSync, input: ExpectationInput): Ex
           subject_person_id, subject_label, channel, summary, expected_state, due_at_ms, trigger_spec_json, evidence_json, status,
           created_at_ms, updated_at_ms, last_evidence_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'open',?,?,?)`)
         .run(id, agentId, dedupKey, kind, sourceKind, sourceRef, audienceKey, chatType, personId, label, channel, summary, expectedState,
-          dueAtMs, triggerJson, evidenceJson, now, now, occurrence ?? now);
+          dueAtMs, triggerJson, evidenceJson, occurrence ?? now, now, occurrence ?? now);
       return { action: "inserted", expectation: expectation(db.prepare("SELECT * FROM expectations WHERE id=?").get(id)!) };
     }
     const recurring = occurrence !== null && sourceKind === "session_steward" && existing.source_kind === sourceKind &&
@@ -675,38 +675,41 @@ function todoFields(kind: string, contextJson: unknown) {
  * Source-agnostic deterministic TTL expiry for open non-manual, non-`people_todo` expectations, plus cleanup of legacy
  * open `captains_log_entries` blockers. Auto-expiry leaves `surprise_score = NULL` (never fabricates a broken score).
  */
-function expireStaleExpectations(db: DatabaseSync, agentId: string, nowMs: number,
-  ttl: { blockerMinutes: number; undatedMinutes: number; overdueMinutes: number }, result: DeterministicSyncResult): void {
+export function expireStaleExpectations(db: DatabaseSync, agentId: string, nowMs: number,
+  ttl: ReturnType<typeof expectationTtl>, result: DeterministicSyncResult, pendingThrough?: ReadonlyMap<string, number>): void {
+  const eligible = pendingThrough?.size
+    ? "AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE key=audience_key AND value>=created_at_ms)" : "";
+  const pending = pendingThrough?.size ? [JSON.stringify(Object.fromEntries(pendingThrough))] : [];
   const ref = "COALESCE(last_evidence_at_ms, updated_at_ms, created_at_ms)";
   if (ttl.blockerMinutes > 0) {
     const cutoff = nowMs - ttl.blockerMinutes * 60_000;
     result.expired.blockers = Number(db.prepare(`UPDATE expectations SET status='expired', surprise_score=NULL,
         resolution_note=?, resolution_evidence_json=?, resolved_at_ms=?, updated_at_ms=?, revision=revision+1
       WHERE agent_id=? AND status='open' AND kind='blocker' AND source_kind NOT IN ('manual', 'people_todo')
-        AND (due_at_ms IS NULL OR due_at_ms <= ?) AND ${ref} <= ?`)
+        AND (due_at_ms IS NULL OR due_at_ms <= ?) AND ${ref} <= ? ${eligible}`)
       .run(`Auto-expired: blocker without fresh evidence for ${ttl.blockerMinutes} minutes`,
         JSON.stringify({ source: "ttl_auto_expired", rule: "blocker", ttlMinutes: ttl.blockerMinutes }),
-        nowMs, nowMs, agentId, nowMs, cutoff).changes);
+        nowMs, nowMs, agentId, nowMs, cutoff, ...pending).changes);
   }
   if (ttl.overdueMinutes > 0) {
     const cutoff = nowMs - ttl.overdueMinutes * 60_000;
     result.expired.overdue = Number(db.prepare(`UPDATE expectations SET status='expired', surprise_score=NULL,
         resolution_note=?, resolution_evidence_json=?, resolved_at_ms=?, updated_at_ms=?, revision=revision+1
       WHERE agent_id=? AND status='open' AND source_kind NOT IN ('manual', 'people_todo')
-        AND due_at_ms IS NOT NULL AND due_at_ms <= ? AND ${ref} <= ?`)
+        AND due_at_ms IS NOT NULL AND due_at_ms <= ? AND ${ref} <= ? ${eligible}`)
       .run(`Auto-expired: overdue with no fresh evidence for ${ttl.overdueMinutes} minutes`,
         JSON.stringify({ source: "ttl_auto_expired", rule: "overdue", ttlMinutes: ttl.overdueMinutes }),
-        nowMs, nowMs, agentId, cutoff, cutoff).changes);
+        nowMs, nowMs, agentId, cutoff, cutoff, ...pending).changes);
   }
   if (ttl.undatedMinutes > 0) {
     const cutoff = nowMs - ttl.undatedMinutes * 60_000;
     result.expired.undated = Number(db.prepare(`UPDATE expectations SET status='expired', surprise_score=NULL,
         resolution_note=?, resolution_evidence_json=?, resolved_at_ms=?, updated_at_ms=?, revision=revision+1
       WHERE agent_id=? AND status='open' AND kind!='blocker' AND source_kind NOT IN ('manual', 'people_todo')
-        AND due_at_ms IS NULL AND ${ref} <= ?`)
+        AND due_at_ms IS NULL AND ${ref} <= ? ${eligible}`)
       .run(`Auto-expired: undated expectation without fresh evidence for ${ttl.undatedMinutes} minutes`,
         JSON.stringify({ source: "ttl_auto_expired", rule: "undated", ttlMinutes: ttl.undatedMinutes }),
-        nowMs, nowMs, agentId, cutoff).changes);
+        nowMs, nowMs, agentId, cutoff, ...pending).changes);
   }
   if (ttl.blockerMinutes > 0 && tableExists(db, "captains_log_entries")) {
     const cutoff = nowMs - ttl.blockerMinutes * 60_000;
@@ -785,9 +788,7 @@ function emptyDeterministicResult(): DeterministicSyncResult {
   };
 }
 
-export function syncDeterministicExpectations(db: DatabaseSync, agentId: string, nowMs = Date.now(),
-  options: DeterministicSyncOptions = {}): DeterministicSyncResult {
-  requireText(agentId, "agentId");
+export function expectationTtl(options: DeterministicSyncOptions) {
   const blockerMinutes = options.blockerAutoExpireMinutes ?? DEFAULT_BLOCKER_AUTO_EXPIRE_MINUTES;
   const undatedMinutes = options.undatedExpireMinutes ?? DEFAULT_UNDATED_EXPIRE_MINUTES;
   const overdueMinutes = options.overdueGraceMinutes ?? DEFAULT_OVERDUE_GRACE_MINUTES;
@@ -795,6 +796,13 @@ export function syncDeterministicExpectations(db: DatabaseSync, agentId: string,
     ["overdueGraceMinutes", overdueMinutes]] as const) {
     if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`${name} must be a non-negative integer`);
   }
+  return { blockerMinutes, undatedMinutes, overdueMinutes };
+}
+
+export function syncDeterministicExpectations(db: DatabaseSync, agentId: string, nowMs = Date.now(),
+  options: DeterministicSyncOptions = {}): DeterministicSyncResult {
+  requireText(agentId, "agentId");
+  const ttl = expectationTtl(options);
   const result = emptyDeterministicResult();
   ensureExpectationsSchema(db);
   return inTransaction(db, () => {
@@ -807,7 +815,7 @@ export function syncDeterministicExpectations(db: DatabaseSync, agentId: string,
         OR (chat_type IN ('channel', 'group', 'direct') AND audience_key NOT GLOB chat_type || ':?*:?*:?*'))`)
       .run("Retired: audience could not be proven for this conversation", JSON.stringify({ source: "audience_retired" }),
         nowMs, nowMs, agentId).changes);
-    expireStaleExpectations(db, agentId, nowMs, { blockerMinutes, undatedMinutes, overdueMinutes }, result);
+    expireStaleExpectations(db, agentId, nowMs, ttl, result);
     if (tableExists(db, "people_todos")) syncPeopleTodos(db, agentId, nowMs, result);
     return result;
   });

@@ -58,6 +58,8 @@ type MemoryAnalysisMember = {
     /** UTF-16 offset/length of this chunk inside the indexed document (`content.doc`). */
     chunkPos: number;
     chunkLen: number;
+    startLine?: number;
+    endLine?: number;
     /** EVERY distinct active `documents.collection` holding this hash (uncapped): the ACL input. */
     sourceCollections: string[];
 };
@@ -156,6 +158,8 @@ export type ClusterRead = {
 export declare function inspectCluster(db: AnalysisDatabase, request: ClusterRead, annotations: TemporalAnnotation[]): {
     detail: MemoryClusterDetail;
     duplicates: {
+        startLine?: number | undefined;
+        endLine?: number | undefined;
         collection: string;
         path: string;
         content_fingerprint: string;

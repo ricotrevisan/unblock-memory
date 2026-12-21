@@ -131,6 +131,8 @@ export declare function validateSkillProposalInput(input: SkillProposalInput): {
  * `approved` rows are never superseded here: an operator decision outranks a background pass.
  */
 export declare function upsertSkillProposal(db: DatabaseSync, input: SkillProposalInput): SkillProposalUpsertResult;
+/** Same evidence may have several bases after a rebase. Break timestamp ties by insertion order. */
+export declare function latestPitfallProposal(db: DatabaseSync, agentId: string, path: string, digest: string): SkillProposal | undefined;
 /** Operator review: `pending -> approved | rejected`. Any other state throws `invalid_state`. */
 export declare function reviewSkillProposal(db: DatabaseSync, input: {
     id: string;
@@ -174,6 +176,7 @@ export type ApplySkillProposalResult = {
     diff: string;
     bytesWritten: number;
 };
+export declare const bundledSkills: string;
 /** One configured skills source: a root directory plus the corpus glob (relative to it) a `SKILL.md` must match. */
 export type SkillSource = {
     root: string;
@@ -258,6 +261,8 @@ export declare function readSkillDescription(content: string): string | undefine
  * (whitespace-normalized) proposed one.
  */
 export declare function replaceSkillDescription(content: string, description: string, name?: string): string;
+/** Compare only real bullets in the section where patches land. */
+export declare function existingSkillPitfalls(content: string): Set<string>;
 /**
  * Append bullets under the file's `## Pitfalls` section (created at the end when missing). Existing text is untouched,
  * the file's line endings are kept, and section detection follows CommonMark: a heading needs at most 3 spaces of indent

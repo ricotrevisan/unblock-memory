@@ -22,5 +22,6 @@ export type OutcomeTranscriptResult = {
     intents: OutboundIntentRecord[];
 } | {
     branch?: OutcomeBranchEvidence;
+    error?: string;
 };
 export {};

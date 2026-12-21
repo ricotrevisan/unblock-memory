@@ -2087,7 +2087,9 @@ test("file-backed cluster reads use a drained worker and match inline policy, cu
     storeFactory: async () => createManagerStore({ internal: f.store.internal }) });
   t.after(() => manager.close()); t.after(() => inline.close());
   await manager.probeEmbeddingAvailability(); await inline.probeEmbeddingAvailability();
-  const note = await f.insert("staging decision"), duplicate = await f.insert("another document");
+  const prefix = "📎\n".repeat(899);
+  const note = await f.insert(prefix + "staging decision"), duplicate = await f.insert(prefix + "another document");
+  f.db.prepare("UPDATE content_vectors SET pos=?, chunk_len=16 WHERE hash IN (?,?)").run(prefix.length, note.hash, duplicate.hash);
   const secret = await f.insert("private conversation", sessions.collection);
   const documentPath = "slack/channel/private.md";
   f.db.prepare("UPDATE documents SET path=? WHERE hash=?").run(documentPath, secret.hash);
@@ -2111,6 +2113,7 @@ test("file-backed cluster reads use a drained worker and match inline policy, cu
   assert.deepEqual(tasks.map(task => [task.type, task.path]).sort(), [
     ["ambiguous_event_time", note.path], ["exact_duplicate", duplicate.path],
   ]);
+  for (const task of tasks) assert.partialDeepStrictEqual(JSON.parse(task.detail!), { from: 900, to: 900 });
   manager.updateMaintenanceTask({ id: tasks.find(task => task.type === "ambiguous_event_time")!.id, status: "resolved",
     annotation: { scope: "chunk", eventTime: "2026-07-15T00:00:00.000Z", basis: "agent_verified", evidence: "deployment log" } });
   assert.equal((await manager.fetchCluster(params)).members?.[0]?.eventTime, "2026-07-15T00:00:00.000Z");
@@ -2235,7 +2238,7 @@ test("queues duplicate proposals only for the fetched page and excludes sessions
     const tasks = await manager.listMaintenanceTasks({ limit: 10 });
     assert.deepEqual(tasks.map((task) => task.path).sort(), ["also-duplicate.md", "duplicate.md"]);
     assert.ok(tasks.every((task) => task.type === "exact_duplicate"));
-    assert.match(tasks.find((task) => task.path === "duplicate.md")?.detail ?? "", /^12 exact duplicate occurrences/);
+    assert.equal(JSON.parse(tasks.find(task => task.path === "duplicate.md")!.detail!).occurrences, 12);
   } finally {
     await manager.close();
   }

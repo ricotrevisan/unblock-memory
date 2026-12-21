@@ -416,12 +416,13 @@ test("runStewardMaintenancePass resolves stale, dated, evergreen, duplicate, and
   assert.equal(first.status, "ok");
   assert.equal(first.auditedPages, 1);
   assert.equal(first.tasksExamined, 6);
-  assert.equal(first.resolved, 3); // staleTask (zero-LLM) + datedTask + qaTask
+  assert.equal(first.resolved, 2); // staleTask (zero-LLM) + datedTask
   assert.equal(first.irrelevant, 2); // evergreenTask + dupTask
-  assert.equal(first.deferred, 0);
+  assert.equal(first.deferred, 1);
+  assert.match(curation.listTasks({ status: "deferred" })[0]!.resolutionNote!, /cleanup unverified/);
   assert.equal(first.annotationsWritten, 1);
   assert.equal(first.modelCalls, 4); // staleTask + transientMissTask skipped LLM!
-  assert.deepEqual(first.errors, [`read_not_found:${transientMissTask.id}`]);
+  assert.deepEqual(first.errors, ["quality_audit:partial", `read_not_found:${transientMissTask.id}`]);
   assert.deepEqual(curation.listTasks({ status: "pending", limit: 0 }).map(task => task.id), [transientMissTask.id]);
   assert.equal(curation.annotations().length, 1);
   assert.equal(curation.annotations()[0]?.eventTime, "2026-11-15T00:00:00.000Z");
@@ -439,6 +440,7 @@ test("runStewardMaintenancePass resolves stale, dated, evergreen, duplicate, and
   });
   assert.equal(second.status, "ok");
   assert.equal(second.auditedPages, 1);
+  assert.equal(second.modelCalls, 0);
   assert.deepEqual(auditCalls, [{ after: undefined }, { after: { documentId: 42, seq: 3 } }]);
   assert.equal(workStore.get(MAINTENANCE_KIND, "main")?.artifactJson, null, "cursor cleared once done=true");
 });
@@ -528,7 +530,7 @@ test("maintenance preserves the BMP failure revision and clips before a split em
     options.manager.readFile = async ({ relPath }) => ({ text, path: relPath });
     assert.equal((await runStewardMaintenancePass({ ...options, runner, maxContextChars: 3 })).modelCalls, 1);
   }
-  assert.equal(revisions[0], "a20791a2edf051c7f98d43995bf130ea8f089bd6e7947880e4ff177ec698ff94");
+  assert.equal(revisions[0], "6ed80700d04a798b7824066af8235ce8a86fff2e98751d8de3b26f354fa486f9");
   assert.ok(prompts[0].endsWith("abc\n...[truncated 1 chars]"));
   assert.ok(prompts[1].endsWith("ab\n...[truncated 3 chars]"));
   assert.doesNotMatch(prompts[1], /[\uD800-\uDFFF]/u);
@@ -701,9 +703,9 @@ test("maintenance spares queue on 1st systemic invalid_output, unblocks poison h
   assert.equal(curation.listTasks({ status: "pending" }).find(t => t.id === healthy.id)?.failedAttempts, 0);
 
   const r3 = await runStewardMaintenancePass(passOpts);
-  assert.equal(r3.status, "ok", "healthy tail leapfrogs failed head and resolves while poison head defers");
-  assert.equal(r3.resolved, 1);
-  assert.equal(r3.deferred, 2);
+  assert.equal(r3.status, "ok", "healthy tail leapfrogs failed head and confirms a defect");
+  assert.equal(r3.resolved, 0);
+  assert.equal(r3.deferred, 3);
   assert.deepEqual(curation.listTasks({ status: "pending" }), []);
 
   const beforePass4 = calls;
@@ -729,4 +731,31 @@ test("maintenance spares queue on 1st systemic invalid_output, unblocks poison h
   assert.equal(aborted.modelCalls, 1);
   assert.equal(f3.work().strikes, 0);
   assert.deepEqual(f3.curation.listTasks().map(task => task.failedAttempts), [0, 0]);
+});
+
+test("chunk triage reads late lines, falls back for legacy details and respects mid-call human dismissal", async t => {
+  const { curation, options, add } = maintenanceFixture(t);
+  const detail = JSON.stringify({ from: 900, to: 910 });
+  const common = { corpus: "memory", collection: "mem", reason: "review", detail };
+  const dated = curation.addTask({ ...common, type: "ambiguous_event_time", path: "date.md" });
+  curation.addTask({ ...common, type: "exact_duplicate", path: "dup.md" });
+  add("legacy.md");
+  const reads: number[] = [];
+  options.manager.readFile = async ({ relPath, from }) => {
+    reads.push(from!);
+    return { text: "Released 2026-01-01", path: relPath };
+  };
+  const runner: Pick<StewardRunner, "complete"> = {
+    async complete<T>(req: StewardCompleteRequest<T>) {
+      if (req.userPrompt.includes("date.md")) curation.updateTask({ id: dated.id, status: "irrelevant", note: "human" });
+      return { ok: true, data: { decision: "resolve", note: "confirmed", eventTime: "2026-01-01",
+        evidence: "Released 2026-01-01" } as T, usage: { requests: 1 }, backend: "host_llm" };
+    },
+  };
+  const run = () => runStewardMaintenancePass({ ...options, runner });
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 3, annotationsWritten: 0, resolved: 0, deferred: 2, irrelevant: 0 });
+  assert.deepEqual(reads.sort(), [1, 885, 885]);
+  assert.deepEqual(curation.annotations(), []);
+  assert.equal(curation.listTasks({ status: "irrelevant" })[0]?.resolutionNote, "human");
+  assert.equal((await run()).modelCalls, 0);
 });

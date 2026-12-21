@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import { ensureMemoryCrystalsSchema } from "../src/memory-crystals.js";
 import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
 import { openRecallLedger } from "../src/recall-ledger.js";
-import { ensureSkillProposalsSchema, listSkillProposals, readSkillDescription, sha256, SkillProposalValidationError, upsertSkillProposal } from "../src/skill-proposals-store.js";
+import { applyApprovedProposal, reviewSkillProposal, supersedeSkillProposal, ensureSkillProposalsSchema, listSkillProposals, readSkillDescription, sha256, SkillProposalValidationError, upsertSkillProposal } from "../src/skill-proposals-store.js";
 import { ensureOvernightThinkingSchema } from "../src/steward-overnight.js";
 import type { StewardCompleteRequest, StewardCompleteResult, StewardRunner } from "../src/steward-runner.js";
 import {
@@ -367,7 +367,7 @@ test("a full pass with every phase leaves every live SKILL.md byte-for-byte unch
   assert.deepEqual([result.descriptionUpdates, result.pitfallPatches, result.newSkills], [1, 1, 1]);
   assert.ok(listSkillProposals(f.db, { agentId: AGENT }).every(proposal => proposal.status === "pending"));
   assert.deepEqual(f.live(), before);
-  assert.equal(result.usage?.requests, 3);
+  assert.equal(result.usage?.requests, 3 + result.replayJudgments);
 });
 
 test("a readable NOTSKILL.md with missed activations is excluded before inference", async t => {
@@ -563,9 +563,11 @@ test("a scorer outage is indeterminate and leaves the watermark unattempted, so 
   seedMissedActivations(f);
   const { runner, calls } = fakeRunner({ description: () => ({ shouldPropose: true, description: "Ship a release to production", rationale: "r" }) });
   const outage: SkillCatalogScorer = async () => { throw new Error("503 from the decision model"); };
-  const down = await runStewardSkillsPass(f.options({ runner, scoreCatalog: outage, enableDescriptionOptimizer: true }));
+  const down = await runStewardSkillsPass(f.options({ runner, scoreCatalog: outage, enableDescriptionOptimizer: true, replayConcurrency: 1, maxConsecutiveFailures: 2 }));
   assert.equal(down.status, "ok");
-  assert.equal(down.rejected[0]?.reason, "indeterminate:scorer_failures");
+  assert.equal(down.rejected[0]?.reason, "indeterminate:interrupted");
+  assert.equal(down.replayJudgments, 2);
+  assert.equal(down.usage?.requests, 3);
   assert.equal(down.rejected[0]?.replayMetrics?.examplesFailed, 10);
   assert.deepEqual(listSkillProposals(f.db, { agentId: AGENT }), []);
   const recovered = await runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true }));
@@ -1135,4 +1137,121 @@ test("repeated timeout or plain provider_error trips maxConsecutiveFailures in S
     assert.equal(await runWithCap(0), 3, `${code}: positive control reaches all 3 candidates when breaker is disabled`);
     assert.equal(await runWithCap(2), 2, `${code}: trips maxConsecutiveFailures breaker at 2 calls`);
   }
+});
+
+test("applied pitfall bullets do not retrigger an unchanged hurt sample", async t => {
+  const f = fixture(t);
+  writeFileSync(f.skillPath, DEPLOY + "\n## Pitfalls\n\n* Check   flags first.\n");
+  f.query("hurt", "deploy the billing service");
+  f.route("hurt", "rk", [f.skillPath]);
+  f.outcome("o1", f.skillPath, "hurt", "rk");
+  const { runner, calls } = fakeRunner({ pitfall: () => ({ shouldPatch: true, rationale: "fix",
+    pitfalls: ["check flags FIRST.", "Verify staging.", "verify   staging."].map(text => ({ text, evidenceIds: ["outcome:o1"] })) }) });
+  const run = () => runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1 }));
+  assert.equal((await run()).pitfallPatches, 1);
+  const [proposal] = listSkillProposals(f.db, { agentId: AGENT });
+  assert.equal(proposal!.proposedContent, f.live().content + "- Verify staging.\n");
+  writeFileSync(f.skillPath, proposal!.proposedContent);
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 0, pitfallPatches: 0 });
+  f.outcome("o2", f.skillPath, "hurt", "rk");
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 1, pitfallPatches: 0 });
+  assert.equal(calls.length, 2);
+  assert.equal((await run()).modelCalls, 0);
+});
+
+test("replay obeys the pass deadline between judgments and accounts for scorer tokens", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const { runner } = fakeRunner({ description: () => ({ shouldPropose: true, description: "Ship a release to production", rationale: "r" }) });
+  let time = START;
+  const opts = f.options({ runner, enableDescriptionOptimizer: true, maxPassMinutes: 1, now: () => time,
+    replayConcurrency: 1, scoreCatalog: async params => {
+      params.onUsage?.({ inputTokens: 42, outputTokens: 4 });
+      time += MINUTE;
+      return keywordScorer(params);
+    } });
+  const result = await runStewardSkillsPass(opts);
+  assert.equal(result.replayJudgments, 1);
+  assert.deepEqual(result.usage, { requests: 2, inputTokens: 52, outputTokens: 4 });
+  assert.equal(result.descriptionUpdates, 0);
+  assert.partialDeepStrictEqual(await runStewardSkillsPass({ ...opts, scoreCatalog: keywordScorer }), { descriptionUpdates: 1, modelCalls: 0 });
+  assert.equal((await runStewardSkillsPass(opts)).replayJudgments, 0);
+});
+
+test("a description apply displaces a pitfall patch, which rebases and converges without another draft", async t => {
+  const f = fixture(t);
+  f.route("hurt", "rk", [f.skillPath]);
+  f.outcome("o1", f.skillPath, "hurt", "rk");
+  const { runner, calls } = fakeRunner({
+    pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [{ text: "Verify staging.", evidenceIds: ["outcome:o1"] }] }),
+  });
+  const run = () => runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1 }));
+  const apply = (id: string) => {
+    reviewSkillProposal(f.db, { id, agentId: AGENT, decision: "approved" });
+    applyApprovedProposal(f.db, { id, agentId: AGENT, allowedSources: [{ root: join(f.root, "skills"), pattern: "*/SKILL.md" }] });
+  };
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 1, pitfallPatches: 1 });
+  const proposedDescription = "Ship a release to production";
+  const description = upsertSkillProposal(f.db, { agentId: AGENT, kind: "description_update", skillName: "deploy",
+    skillPath: f.skillPath, title: "Clarify deploy", rationale: "Review", proposedDescription, baseSha256: sha256(DEPLOY),
+    proposedContent: DEPLOY.replace("Deploy services to staging", proposedDescription) });
+  apply(description.proposal.id);
+  const [old] = listSkillProposals(f.db, { agentId: AGENT, status: "superseded" });
+  assert.equal(old?.kind, "pitfall_patch");
+  const live = f.live().content;
+  assert.match(live, /Ship a release/u);
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 0, pitfallPatches: 1 });
+  const [rebased] = listSkillProposals(f.db, { agentId: AGENT, status: "pending" });
+  assert.equal(rebased?.evidence.inputDigest, old.evidence.inputDigest);
+  assert.equal(rebased?.baseSha256, sha256(live));
+  assert.equal(rebased?.proposedContent, live + "\n## Pitfalls\n\n- Verify staging.\n");
+  assert.deepEqual((await run()).proposals, []);
+  apply(rebased.id);
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 0, proposals: [] });
+  assert.equal(f.live().content, rebased.proposedContent);
+  assert.equal(calls.length, 1);
+});
+
+test("a superseded pitfall already added by hand needs no proposal or model", async t => {
+  const f = fixture(t);
+  f.route("hurt", "rk", [f.skillPath]);
+  f.outcome("o1", f.skillPath, "hurt", "rk");
+  const { runner, calls } = fakeRunner({ pitfall: () => ({ shouldPatch: true, rationale: "r",
+    pitfalls: [{ text: "Verify staging.", evidenceIds: ["outcome:o1"] }] }) });
+  const run = () => runStewardSkillsPass(f.options({ runner, enablePitfallPatches: true, minPitfallEvidence: 1 }));
+  const first = await run();
+  writeFileSync(f.skillPath, DEPLOY + "\n## Pitfalls\n\n* VERIFY staging.\n");
+  supersedeSkillProposal(f.db, { id: first.proposals[0]!.id, agentId: AGENT });
+  assert.partialDeepStrictEqual(await run(), { modelCalls: 0, proposals: [] });
+  assert.equal(listSkillProposals(f.db, { agentId: AGENT }).length, 1);
+  assert.equal(calls.length, 1);
+});
+
+test("the replay breaker stops judgments while pitfall and new skill drafting still run", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  f.route("hurt", "rk", [f.skillPath]);
+  f.outcome("o1", f.skillPath, "hurt", "rk");
+  f.crystal("c1", { title: "Invoice reconciliation", summary: "Reconcile invoices against the ledger", corpora: ["knowledge"] });
+  const { runner } = fakeRunner({
+    description: () => ({ shouldPropose: true, description: "Ship a release to production", rationale: "r" }),
+    pitfall: () => ({ shouldPatch: true, rationale: "r", pitfalls: [{ text: "Check migrations", evidenceIds: ["outcome:o1"] }] }),
+    new_skill: RELEASE_DRAFT,
+  });
+  const opts = f.options({ runner, scoreCatalog: async () => { throw new Error("down"); }, replayConcurrency: 1,
+    maxConsecutiveFailures: 2, enableDescriptionOptimizer: true, enablePitfallPatches: true, minPitfallEvidence: 1, enableNewSkills: true });
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(opts), { replayJudgments: 2, modelCalls: 3, pitfallPatches: 1, newSkills: 1 });
+  assert.partialDeepStrictEqual(await runStewardSkillsPass({ ...opts, scoreCatalog: keywordScorer }),
+    { modelCalls: 1, descriptionUpdates: 1, pitfallPatches: 0, newSkills: 0 });
+});
+
+test("an exhausted pass budget prevents even the first description draft", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const { runner, calls } = fakeRunner({});
+  let started = false;
+  const result = await runStewardSkillsPass(f.options({ runner, enableDescriptionOptimizer: true,
+    maxPassMinutes: 1, scoreCatalog: keywordScorer, now: () => started ? START + MINUTE : (started = true, START) }));
+  assert.equal(result.status, "ok");
+  assert.equal(calls.length, 0);
 });

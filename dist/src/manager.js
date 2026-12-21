@@ -1631,7 +1631,7 @@ export class QmdMemoryManager {
                     path: safe.relativePath,
                     reason: "cluster chronology has no reliable event time",
                     contentFingerprint: member.contentFingerprint,
-                    detail: "Inspect the document and relevant evidence; annotate a date only when one can be supported.",
+                    detail: JSON.stringify({ from: member.startLine, to: member.endLine }),
                 });
             }
         }
@@ -1647,8 +1647,7 @@ export class QmdMemoryManager {
                 path: row.path,
                 reason: "exact chunk content repeats in this source document",
                 contentFingerprint: row.content_fingerprint,
-                detail: `${row.occurrence_count} exact duplicate occurrence${row.occurrence_count === 1 ? "" : "s"}. ` +
-                    "Review the source and propose cleanup only if repetition is accidental.",
+                detail: JSON.stringify({ from: row.startLine, to: row.endLine, occurrences: row.occurrence_count }),
             });
         }
         if (locations.length || ambiguousTasks.length || duplicateTasks.length) {

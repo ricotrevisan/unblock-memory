@@ -215,4 +215,14 @@ export type DeterministicSyncResult = {
 /** `resolutionEvidence.source` of an OODA Signal Bus d1.2 resolution. */
 export declare const SIGNAL_DECISION_SOURCE = "signal_decision";
 export declare function isAdministrativePeopleTodo(kind: string): boolean;
+/**
+ * Source-agnostic deterministic TTL expiry for open non-manual, non-`people_todo` expectations, plus cleanup of legacy
+ * open `captains_log_entries` blockers. Auto-expiry leaves `surprise_score = NULL` (never fabricates a broken score).
+ */
+export declare function expireStaleExpectations(db: DatabaseSync, agentId: string, nowMs: number, ttl: ReturnType<typeof expectationTtl>, result: DeterministicSyncResult, pendingThrough?: ReadonlyMap<string, number>): void;
+export declare function expectationTtl(options: DeterministicSyncOptions): {
+    blockerMinutes: number;
+    undatedMinutes: number;
+    overdueMinutes: number;
+};
 export declare function syncDeterministicExpectations(db: DatabaseSync, agentId: string, nowMs?: number, options?: DeterministicSyncOptions): DeterministicSyncResult;

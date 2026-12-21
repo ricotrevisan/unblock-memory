@@ -3,6 +3,7 @@ import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFil
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delayAsync } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import picomatch from "picomatch";
 import { isMap, isNode, isScalar, parseDocument } from "yaml";
 import { DEFAULTS } from "./defaults.js";
@@ -234,6 +235,12 @@ export function upsertSkillProposal(db, input) {
         return { action: "inserted", proposal: getSkillProposal(db, id, agentId), superseded };
     });
 }
+/** Same evidence may have several bases after a rebase. Break timestamp ties by insertion order. */
+export function latestPitfallProposal(db, agentId, path, digest) {
+    const row = db.prepare(`SELECT * FROM skill_proposals WHERE agent_id=? AND kind='pitfall_patch' AND skill_path=?
+    AND json_extract(evidence_json, '$.inputDigest')=? ORDER BY created_at_ms DESC, rowid DESC LIMIT 1`).get(agentId, path, digest);
+    return row ? proposal(row) : undefined;
+}
 function requireProposal(db, id, agentId) {
     const found = getSkillProposal(db, id, agentId);
     if (!found)
@@ -311,6 +318,7 @@ export function requeueAutoApprovedProposal(db, input) {
         return Number(res.changes) > 0;
     });
 }
+export const bundledSkills = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../skills" : "../../skills", import.meta.url));
 function isInside(root, target) {
     const rel = relative(root, target);
     return rel !== "" && !rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel);
@@ -351,6 +359,8 @@ export function isAdmittedSkillPath(path, sources) {
     catch {
         return false;
     }
+    if (isInside(bundledSkills, real))
+        return false;
     return sources.some(source => {
         if (!validSource(source))
             return false;
@@ -1219,6 +1229,48 @@ function frontmatterRows(content) {
 /** `lines[i]` is setext heading text underlined (`===` = h1, `---` = h2) by `lines[i + 1]`, outside any fence. */
 const setextAt = (lines, fenced, i) => i + 1 < lines.length && !fenced[i] && !fenced[i + 1] && !NOT_PARAGRAPH.test(lines[i]) &&
     (SETEXT_H1.test(lines[i + 1]) || SETEXT_H2.test(lines[i + 1]));
+function pitfallSection(content) {
+    // Each element keeps its own terminator, so untouched lines stay byte-for-byte identical.
+    const rows = content.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
+    const lines = rows.map(row => row.replace(/\r?\n$/u, ""));
+    // Markdown starts strictly AFTER the YAML frontmatter's closing `---`: a `# comment` (or a ``` inside a block scalar)
+    // up there is YAML, never a heading or a fence, so frontmatter rows are masked out of every scan below.
+    const frontmatter = frontmatterRows(content);
+    const scanned = fencedLines(lines.slice(frontmatter));
+    const fenced = [...Array.from({ length: frontmatter }, () => true), ...scanned.fenced];
+    const open = scanned.open && { ...scanned.open, at: scanned.open.at + frontmatter };
+    let bodyStart = -1;
+    for (let i = 0; i < lines.length && bodyStart < 0; i++) {
+        if (fenced[i])
+            continue;
+        if (PITFALLS_HEADING.test(lines[i]))
+            bodyStart = i + 1;
+        else if (PITFALLS_SETEXT_TEXT.test(lines[i]) && setextAt(lines, fenced, i) && SETEXT_H2.test(lines[i + 1]))
+            bodyStart = i + 2;
+    }
+    if (bodyStart < 0)
+        return { rows, lines, fenced, open, bodyStart, end: 0 };
+    let end = bodyStart;
+    while (end < lines.length && (fenced[end] || !(SECTION_HEADING.test(lines[end]) || setextAt(lines, fenced, end))))
+        end++;
+    // A fence left open inside the section swallows the rest of the file: insert before it.
+    if (open && open.at >= bodyStart && open.at < end)
+        end = open.at;
+    return { rows, lines, fenced, open, bodyStart, end };
+}
+/** Compare only real bullets in the section where patches land. */
+export function existingSkillPitfalls(content) {
+    const { lines, fenced, bodyStart, end } = pitfallSection(content);
+    const bullets = new Set();
+    if (bodyStart < 0)
+        return bullets;
+    for (let i = bodyStart; i < end; i++) {
+        const bullet = !fenced[i] && /^ {0,3}[-+*]\s+(.+)$/u.exec(lines[i]);
+        if (bullet)
+            bullets.add(bullet[1].trim().replace(/\s+/gu, " ").toLowerCase());
+    }
+    return bullets;
+}
 /**
  * Append bullets under the file's `## Pitfalls` section (created at the end when missing). Existing text is untouched,
  * the file's line endings are kept, and section detection follows CommonMark: a heading needs at most 3 spaces of indent
@@ -1230,39 +1282,12 @@ export function appendSkillPitfalls(content, bullets) {
     if (!items.length)
         return content;
     const eol = eolOf(content);
-    // Each element keeps its own terminator, so untouched lines stay byte-for-byte identical.
-    const rows = content.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
-    const lines = rows.map(row => row.replace(/\r?\n$/u, ""));
-    // Markdown starts strictly AFTER the YAML frontmatter's closing `---`: a `# comment` (or a ``` inside a block scalar)
-    // up there is YAML, never a heading or a fence, so frontmatter rows are masked out of every scan below.
-    const frontmatter = frontmatterRows(content);
-    const scanned = fencedLines(lines.slice(frontmatter));
-    const fenced = [...Array.from({ length: frontmatter }, () => true), ...scanned.fenced];
-    const open = scanned.open && { ...scanned.open, at: scanned.open.at + frontmatter };
-    let heading = -1, bodyStart = -1;
-    for (let i = 0; i < lines.length && heading < 0; i++) {
-        if (fenced[i])
-            continue;
-        if (PITFALLS_HEADING.test(lines[i])) {
-            heading = i;
-            bodyStart = i + 1;
-        }
-        else if (PITFALLS_SETEXT_TEXT.test(lines[i]) && setextAt(lines, fenced, i) && SETEXT_H2.test(lines[i + 1])) {
-            heading = i;
-            bodyStart = i + 2;
-        }
-    }
-    if (heading < 0) {
+    const { rows, lines, open, bodyStart, end } = pitfallSection(content);
+    if (bodyStart < 0) {
         // An unclosed fence runs to the end of the file: close it first so the new section is never code.
         const body = `${content.replace(/\s+$/u, "")}${open ? `${eol}${open.marker}` : ""}`;
         return `${body}${eol}${eol}## Pitfalls${eol}${eol}${items.join(eol)}${eol}`;
     }
-    let end = bodyStart;
-    while (end < lines.length && (fenced[end] || !(SECTION_HEADING.test(lines[end]) || setextAt(lines, fenced, end))))
-        end++;
-    // A fence left open inside the section swallows the rest of the file: insert before it.
-    if (open && open.at >= bodyStart && open.at < end)
-        end = open.at;
     let insert = end;
     while (insert > bodyStart && lines[insert - 1].trim() === "")
         insert--;

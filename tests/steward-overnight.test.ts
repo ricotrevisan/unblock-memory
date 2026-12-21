@@ -1274,3 +1274,96 @@ test("Overnight converges on all terminal outcomes, unsaved successes, and repea
   }
   assert.equal(pmErrCalls, 2, "postmortem provider_error caps at 2 attempts instead of looping every pass");
 });
+
+test("recall-mined Pre-Answers use the host's audience and converge on the saved answer", async t => {
+  for (const audience of ["ooda:main", AUDIENCE, undefined]) {
+    const f = fixture(t);
+    for (const days of [7, 14]) f.recallQuery(QUESTION, START - days * DAY + 60 * MINUTE);
+    const probe = investigator(() => ({ answer: "Prepared." }));
+    const run = () => runOvernightThinkingPass(f.options({ runner: fakeRunner({}).runner, investigate: probe.investigate,
+      voltaireEnabled: false, postmortemsEnabled: false, getCollectionGenerations: () => ({ notes: 9 }),
+      resolveRecallAudience: identity => identity.sessionKey === CHANNEL_SESSION ? audience : undefined }));
+    assert.equal((await run()).preAnswers.answered, audience ? 1 : 0);
+    assert.deepEqual(probe.calls.map(call => call.audienceKey), audience ? [audience] : []);
+    f.advance(7 * DAY);
+    const second = await run();
+    assert.equal(second.preAnswers.skippedFresh, audience ? 1 : 0);
+    assert.equal(probe.calls.length, audience ? 1 : 0);
+  }
+});
+
+test("Voltaire preserves symbols and case while collapsing whitespace", async t => {
+  for (const [prior, next, comparisons] of [["-5", "5", 1], ["$5", "€5", 1], ["C++", "C", 1], ["US", "us", 1],
+    ["New   York", "New York", 0]] as const) {
+    const f = fixture(t);
+    f.observe(QUESTION, prior, 1);
+    const { runner, calls } = fakeRunner({ voltaire: () => ({ shifted: false, shiftType: "none", confidence: "high", summary: "same", priorTruth: prior, newTruth: next }) });
+    const probe = investigator(() => ({ answer: next }));
+    const run = () => runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 2 }) }));
+    assert.equal((await run()).voltaire.compared, comparisons, prior);
+    f.advance(721 * MINUTE);
+    await run();
+    assert.equal(probe.calls.length, 1);
+    assert.equal(calls.length, comparisons);
+  }
+});
+
+test("investigation provider outages trip the breaker without spending either item strike", async t => {
+  const f = fixture(t);
+  f.observe("What is the limit?", "Five", 1);
+  f.observe("What is the price?", "Five", 1);
+  const codes = ["gateway_timeout", "transient_provider", "lifecycle_reload"] as const;
+  let calls = 0;
+  const run = () => runOvernightThinkingPass(f.options({ runner: fakeRunner({}).runner,
+    investigate: async () => {
+      const errorCode = codes[calls++];
+      return errorCode ? { status: "failed", errorCode, citations: [] }
+        : { status: "complete", answer: "Five", confidence: "high", citations: [{ corpus: "notes", path: "prices", quote: "Five" }] };
+    }, maxConsecutiveFailures: 1, getCollectionGenerations: () => ({ notes: 2 }) }));
+  for (const code of codes) {
+    assert.deepEqual((await run()).errors, ["voltaire:" + code]);
+    f.advance(721 * MINUTE);
+  }
+  assert.equal((await run()).voltaire.investigated, 2);
+  f.advance(721 * MINUTE);
+  await run();
+  assert.equal(calls, 5);
+});
+
+test("a channel-only recall window cannot make an older pooled OODA DM observation public", async t => {
+  for (const dailyLogChatTypes of [["channel"], ["channel", "direct"], ["channel", "direct", "group"]] as const) {
+    const f = fixture(t);
+    ensureMemoryCrystalsSchema(f.workStore.db);
+    f.recallQuery(QUESTION, START - 10 * DAY, { chatType: "direct", sessionKey: "agent:main:slack:direct:u1" });
+    f.observe(QUESTION, SHIFTED.priorTruth, 1, START - 10 * DAY, "ooda:main");
+    f.recallQuery(QUESTION, START - DAY);
+    const dailyLogDir = join(f.root, "memory");
+    const result = await runOvernightThinkingPass(f.options({
+      runner: fakeRunner({ voltaire: () => SHIFTED }).runner, lookbackDays: 3,
+      investigate: investigator(() => ({ answer: SHIFTED.newTruth })).investigate, getCollectionGenerations: () => ({ notes: 2 }),
+      resolveRecallAudience: () => "ooda:main", dailyLogDir, dailyLogChatTypes, dailyLogCorpora: ["notes"],
+      postmortemsEnabled: false, preAnswerEnabled: false,
+    }));
+    const shared = dailyLogChatTypes.length === 3;
+    assert.partialDeepStrictEqual(result.voltaire, { shifts: 1, dailyLogNotes: Number(shared), anchors: Number(shared) });
+    assert.equal(existsSync(join(dailyLogDir, "2026-11-25.md")), shared);
+  }
+});
+
+test("publishing postmortems preserves index startup backoff until recovery", async t => {
+  const f = fixture(t);
+  new OutcomeLedgerStore(f.workStore.db).close();
+  const add = f.workStore.db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,
+    evidence_turn_id,signals_json,measured_at) VALUES (?,?,'skill','skill','hurt',1,?,'{}',?)`);
+  const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "other", confidence: "high",
+    diagnosis: "Bad route.", recommendedFix: "Review the rule." }) });
+  const run = (indexUnavailable: boolean) => runOvernightThinkingPass(f.options({ runner, indexUnavailable, ignoreDueAt: true }));
+  for (const delay of [15, 30]) {
+    add.run("hurt-" + delay, AGENT, "route:" + delay, START - DAY);
+    assert.partialDeepStrictEqual(await run(true), { postmortems: { analyzed: 1 }, nextDueAt: START + delay * MINUTE });
+  }
+  assert.equal((await run(false)).status, "empty");
+  assert.equal((await run(true)).nextDueAt, START + 15 * MINUTE);
+  assert.equal(calls.length, 2);
+});

@@ -399,6 +399,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
     } | undefined;
     updateMaintenanceTask(params: {
         id: string;
+        onlyIfPending?: boolean;
         status: Exclude<MaintenanceStatus, "pending">;
         note?: string;
         annotation?: {

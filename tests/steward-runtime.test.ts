@@ -20,6 +20,8 @@ import { listSkillProposals, sha256, upsertSkillProposal, type SkillProposalInpu
 import { resolveStewardConfig } from "../src/steward-config.js";
 import { EXPECTATIONS_KIND } from "../src/steward-expectations.js";
 import { createStewardRunner, type StewardCompleteRequest, type StewardCompleteResult, type StewardRunner } from "../src/steward-runner.js";
+import { responseCohort } from "../src/response-audit.js";
+import { ResponseAuditStore } from "../src/response-store.js";
 import { type StewardMemoryAccess } from "../src/steward-runtime.js";
 import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
@@ -1173,6 +1175,7 @@ test("scheduled tick() auto-syncs stale Slack is_bot identities even when create
 
 test("overnightInvestigate adapter propagates deep_thought runner usage into the Overnight pass result", async t => {
   const fake = fakeMemory();
+  let outage = true;
   const h = harness(t, disableAllStewards({
     overnight: { enabled: true, postmortemsEnabled: false, preAnswerEnabled: false, voltaireEnabled: true, minReinvestigateMinutes: 0 },
   }), () => {
@@ -1189,7 +1192,8 @@ test("overnightInvestigate adapter propagates deep_thought runner usage into the
     const dtRunner = createStewardRunner({
       config: dtConfig,
       resolveApiKey: async () => "test-token",
-      fetch: async () => Response.json(replies.shift()),
+      fetch: async () => outage ? Response.json({ error: { code: "server_is_overloaded", message: "busy" } }, { status: 503 })
+        : Response.json(replies.shift()),
     });
     const memory: StewardMemoryAccess = {
       ...fake.memory,
@@ -1246,8 +1250,94 @@ test("overnightInvestigate adapter propagates deep_thought runner usage into the
   });
   dtStore.close();
 
+  const failed = await h.run("overnight", "--run", "true");
+  assert.deepEqual(failed.errors, ["voltaire:transient_provider"]);
+  outage = false;
   const ran = await h.run("overnight", "--run", "true");
   assert.equal((ran.voltaire as { investigated: number }).investigated, 1);
   // Identical conclusion skips the diff call; all usage comes strictly from overnightInvestigate() -> StewardRunner.
   assert.deepEqual(ran.usage, { requests: 2, inputTokens: 321, outputTokens: 45 });
+});
+
+test("an index startup failure schedules Overnight retry without consuming the due window", async t => {
+  const exitCode = process.exitCode;
+  t.after(() => { process.exitCode = exitCode; });
+  let opens = 0;
+  const h = harness(t, disableAllStewards({ overnight: { enabled: true, intervalMinutes: 720, voltaireEnabled: true } }), () => ({
+    createRunner: () => postmortemRunner([]),
+    memory: () => ({ deepThought: () => undefined, async getMemorySearchManager() {
+      if (++opens === 1) throw new Error("busy");
+      return { manager: null, error: "busy" };
+    } }),
+  }));
+  const before = Date.now();
+  await h.runtime.tick();
+  const result = h.runtime.lastOvernightResults().get("main")!;
+  assert.partialDeepStrictEqual(result, { status: "failed", reason: "index_unavailable" });
+  assert.ok(result.nextDueAt! >= before + HOUR / 4 && result.nextDueAt! <= Date.now() + HOUR / 4);
+  await h.runtime.tick();
+  assert.equal(opens, 1);
+  const manual = await h.run("overnight", "--run", "true");
+  assert.partialDeepStrictEqual(manual, { status: "failed", reason: "index_unavailable" });
+  assert.ok(Number(manual.nextDueAt) >= before + HOUR / 2 && Number(manual.nextDueAt) <= Date.now() + HOUR / 2);
+  assert.equal(opens, 2);
+  for (const hours of [1, 2, 4, 8, 12, 12]) {
+    const retry = await h.run("overnight", "--run", "true");
+    assert.ok(Number(retry.nextDueAt) >= before + hours * HOUR && Number(retry.nextDueAt) <= Date.now() + hours * HOUR);
+  }
+});
+
+test("an unconfigured index is a normal empty Overnight pass on the tick and CLI", async t => {
+  const h = harness(t, disableAllStewards({ overnight: { enabled: true, intervalMinutes: 720, voltaireEnabled: true } }), () => ({
+    createRunner: () => postmortemRunner([]),
+    memory: () => ({ deepThought: () => undefined, async getMemorySearchManager() { return { manager: null }; } }),
+  }));
+  const before = Date.now();
+  await h.runtime.tick();
+  for (const result of [h.runtime.lastOvernightResults().get("main")!, await h.run("overnight", "--run", "true")]) {
+    assert.partialDeepStrictEqual(result, { status: "empty", errors: [] });
+    assert.ok(Number(result.nextDueAt) >= before + 12 * HOUR);
+  }
+});
+
+test("manual skills --run leaves an eligible pending patch for scheduled auto-apply", async t => {
+  let ws!: ReturnType<typeof skillsWorkspace>;
+  const h = harness(t, disableAllStewards({ skills: { enabled: true, autoApplyEnabled: true, minPitfallEvidence: 1 } }), root => {
+    ws = skillsWorkspace(root);
+    return { pluginConfig: ws.pluginConfig, workspaceDirForAgent: () => ws.workspace, createRunner: () => postmortemRunner([]),
+      memory: () => ({ async getMemorySearchManager() { return { manager: null }; }, async skillCatalog() { return []; } }) };
+  });
+  const content = LIVE_SKILL + "\n## Pitfalls\n\n- Check flags.\n";
+  seedProposals(h.dbPath, { ...descriptionUpdate(ws.live), kind: "pitfall_patch", proposedDescription: null,
+    proposedContent: content, evidence: { evidenceIds: ["outcome:1"] } });
+  assert.equal((await h.run("skills", "--run", "true")).status, "ok");
+  assert.equal(readFileSync(ws.live, "utf8"), LIVE_SKILL);
+  assert.equal(((await h.run("skills", "--status", "pending")).proposals as unknown[]).length, 1);
+  await h.runtime.runNow("main", new AbortController().signal, "steward_skills");
+  assert.equal(readFileSync(ws.live, "utf8"), LIVE_SKILL, "OODA operator runs are draft-only too");
+  await h.run("requeue", "--kind", "steward_skills", "--scope", "main");
+  await h.runtime.tick();
+  assert.equal(h.runtime.lastSkillsResults().get("main")?.autoApplied, 1);
+  assert.equal(readFileSync(ws.live, "utf8"), content);
+  await h.runtime.tick();
+  assert.equal(h.runtime.lastSkillsResults().get("main")?.status, "not_due");
+});
+
+test("only enabled Response Audit attaches a matching historical episode to scheduled outcomes", async t => {
+  for (const enabled of [false, true]) {
+    const pluginConfig = resolveConfig({ responseAudit: { enabled, senderIds: ["sender"] } });
+    const h = harness(t, disableAllStewards({ outcomeLedger: { enabled: true } }), () => ({ pluginConfig }));
+    const at = Date.now() - 2 * HOUR;
+    writeRecallBatch(h.dbPath, deliveredMemory(at, "run"));
+    new ResponseAuditStore(h.dbPath).close();
+    using db = new DatabaseSync(h.dbPath);
+    const cohort = responseCohort(pluginConfig.responseAudit, pluginConfig.decisionModel.model, pluginConfig.decisionModel.endpoint);
+    db.prepare(`INSERT INTO response_results (cohort,id,session_id,input_hash,episode_at,active,status,assessed_at,result)
+      VALUES (?,'audit','session','hash',?,1,'ok',?,'{}')`).run(cohort, at + 20, at + 30);
+    await h.runtime.tick();
+    assert.equal(db.prepare("SELECT json_extract(signals_json,'$.responseEpisodeId') id FROM memory_outcomes").get()?.id,
+      enabled ? "audit" : null);
+    await h.runtime.tick();
+    assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "not_due");
+  }
 });

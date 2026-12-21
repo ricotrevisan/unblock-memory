@@ -41,6 +41,7 @@ export type OutcomeLedgerPassOptions = {
 };
 export type OutcomeLedgerPassResult = {
     status: "ok";
+    errors?: string[];
     measured: number;
     pruned: number;
     lastMeasuredAtMs: number;

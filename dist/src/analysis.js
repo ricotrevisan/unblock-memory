@@ -468,6 +468,7 @@ function members(db, runId, clusterId, limit, offset, sort, options) {
             text,
             sourcePaths: aliases,
             ...(options.includeAllSourcePaths ? { allSourcePaths: sourcePaths(paths ??= prepareSourcePaths(db), row.hash, Infinity) } : {}),
+            ...(sort.startsWith("date_") && row.event_time === null ? chunkLines(row.doc, row.pos, row.chunk_len) : {}),
             chunkPos: row.pos,
             chunkLen: row.chunk_len,
             sourceCollections: (collections ??= prepareSourceCollections(db))
@@ -750,6 +751,10 @@ function loadTemporalAnnotations(db, annotations) {
     }
     return locations;
 }
+function chunkLines(doc, pos, length) {
+    const startLine = doc.slice(0, pos).split("\n").length;
+    return { startLine, endLine: startLine + doc.slice(pos, pos + length).split("\n").length - 1 };
+}
 function duplicateGroups(db, runId, members, sessionCollections, maxDuplicateGroups) {
     if (members.length === 0)
         return [];
@@ -757,7 +762,7 @@ function duplicateGroups(db, runId, members, sessionCollections, maxDuplicateGro
     const excludeSessions = sessionCollections.length > 0
         ? `duplicate_document.collection NOT IN (${sessionCollections.map(() => "?").join(", ")})`
         : "1 = 1";
-    return db.prepare(`
+    const groups = db.prepare(`
     WITH page(hash, seq) AS MATERIALIZED (
       SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
       FROM json_each(?)
@@ -777,6 +782,7 @@ function duplicateGroups(db, runId, members, sessionCollections, maxDuplicateGro
       duplicate_document.collection,
       duplicate_document.path,
       duplicates.content_fingerprint,
+      duplicates.duplicate_hash AS hash, MIN(duplicates.duplicate_seq) AS seq,
       COUNT(*) AS occurrence_count
     FROM matched_ids m
     JOIN memory_analysis_duplicate_occurrences duplicates
@@ -796,6 +802,13 @@ function duplicateGroups(db, runId, members, sessionCollections, maxDuplicateGro
              duplicates.content_fingerprint
     ${maxDuplicateGroups > 0 ? `LIMIT ${Math.floor(maxDuplicateGroups)}` : ""}
   `).all(pageJson, runId, runId, ...sessionCollections);
+    // Hydrate only the first repeated chunk of each admitted group, using QMD's UTF-16 offsets.
+    const chunk = db.prepare(`SELECT c.doc, v.pos, v.chunk_len FROM content_vectors v
+    JOIN content c ON c.hash=v.hash WHERE v.hash=? AND v.seq=?`);
+    return groups.map(({ hash, seq, ...group }) => {
+        const row = chunk.get(hash, seq);
+        return { ...group, ...(row ? chunkLines(row.doc, row.pos, row.chunk_len) : {}) };
+    });
 }
 /** Resolve annotations, uncapped policy holders, page and duplicate groups against one QMD snapshot. */
 export function inspectCluster(db, request, annotations) {

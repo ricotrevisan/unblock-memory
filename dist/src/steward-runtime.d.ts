@@ -13,7 +13,7 @@ import type { StewardConfig } from "./steward-config.js";
 import { type CrystalsPassResult } from "./steward-crystals.js";
 import { type OnExpectationsResolved, type ExpectationsPassResult } from "./steward-expectations.js";
 import { type PeopleInventoryContext, type PeopleShadowPassResult } from "./steward-people-shadow.js";
-import { type OvernightThinkingPassResult } from "./steward-overnight.js";
+import { type OvernightThinkingPassOptions, type OvernightThinkingPassResult } from "./steward-overnight.js";
 import type { StewardRunner } from "./steward-runner.js";
 import { type MaintenanceMemoryManager, type StewardMaintenancePassResult } from "./steward-maintenance.js";
 import { type StewardSkillsPassResult } from "./steward-skills.js";
@@ -89,6 +89,7 @@ export type StewardRuntimeOptions = {
     workspaceDirForAgent?(cfg: OpenClawConfig, agentId: string): string;
     listAgents?(cfg: OpenClawConfig): string[];
     transcriptSource?: TranscriptSourceDescriptor;
+    resolveRecallAudience?: OvernightThinkingPassOptions["resolveRecallAudience"];
     timezone?: string;
     peopleInventory?(cfg: OpenClawConfig, agentId: string): PeopleInventoryContext | undefined;
     /** Optional Slack directory reader used to refresh stale/`is_bot IS NULL` identities before People Learning. */

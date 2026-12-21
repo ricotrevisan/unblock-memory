@@ -36,5 +36,6 @@ export declare function resolveOodaConfig(host: ConfigHost, raw?: Record<string,
         conversation: (target: ConversationRecord) => boolean;
         session: (target: SessionMetadata) => boolean;
     } | undefined;
+    unscopedRecall: (type: string) => boolean;
 };
 export {};

@@ -225,6 +225,9 @@ export declare function replaySkillDescription(params: {
     minUsefulness: number;
     concurrency?: number;
     signal?: AbortSignal;
+    shouldStop?: () => boolean;
+    onJudgment?: (ok: boolean) => void;
+    onUsage?: ScoreParams["onUsage"];
 }): Promise<ReplayOutcome>;
 /**
  * `undefined` when every gate passes; otherwise the first failing gate. Too few successfully evaluated positives,

@@ -15,7 +15,7 @@ export type OutcomeBranchEvidence = {
   users: number[];
   replies: Map<string, OutcomeReply[]>;
 };
-export type OutcomeTranscriptResult = { intents: OutboundIntentRecord[] } | { branch?: OutcomeBranchEvidence };
+export type OutcomeTranscriptResult = { intents: OutboundIntentRecord[] } | { branch?: OutcomeBranchEvidence; error?: string };
 
 const source = await OodaTranscriptSource.open(workerData as OodaTranscriptSourceDescriptor);
 serveWorkerReader(parentPort!, (request: OutcomeTranscriptRequest): OutcomeTranscriptResult => {
@@ -37,7 +37,7 @@ serveWorkerReader(parentPort!, (request: OutcomeTranscriptRequest): OutcomeTrans
     if (!run.length) replies.set(event.runId, run);
     run.push({ at: event.occurredAt, id: event.eventId });
   }, { from, through });
-  if (status !== "ready") throw new Error("Outcome transcript changed during scan");
+  if (status !== "ready") return { error: status };
   users.sort((a, b) => a - b);
   for (const run of replies.values()) run.sort((a, b) => a.at - b.at);
   return { branch: { generation: branch.rewriteGeneration, maxSeq: branch.maxSeq, users, replies } };

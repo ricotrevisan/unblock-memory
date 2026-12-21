@@ -5,11 +5,11 @@ import { Value } from "typebox/value";
 import { choice, type ChoiceAnswer, type ChoiceQuestion } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
 import type { ChatType, UnblockMemoryConfig } from "./config.js";
-import { decideWithModel, resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
+import { decideWithModel, DecisionRequestError, resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
 import { DEFAULTS } from "./defaults.js";
 import {
   conversationAudienceKey, directAudienceKey, ensureExpectationsSchema, listExpectations, redactSecrets,
-  resolveExpectation, syncDeterministicExpectations, touchExpectationEvidence, upsertExpectation,
+  expectationTtl, expireStaleExpectations, resolveExpectation, syncDeterministicExpectations, touchExpectationEvidence, upsertExpectation,
   type DeterministicSyncResult, type Expectation, type ExpectationKind, type ResolvedExpectationStatus,
 } from "./expectations-store.js";
 import { nonBlank } from "./guards.js";
@@ -18,7 +18,7 @@ import { resolveTimezone } from "./session-projector.js";
 import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import { providerExceptionDetail, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import {
-  budgetSequencePrefix, captureWindowStart, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA,
+  budgetSequencePrefix, captureWindowStart, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA,
   parseTranscriptMessage, readActiveSessionWindows, readSessionCandidates, ROUTINE_PING, runStewardExcerptRead, UNSEEN_SEQUENCE,
   type ActiveSessionWindow, type PartialMessage, type StewardExcerptInput, type TranscriptRole,
 } from "./steward-transcript.js";
@@ -29,8 +29,7 @@ import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
  * Steward Expectations pass: a fenced `WorkStore` run (`kind='expectations'`, `scope=agentId`).
  *
  * 1. Always runs deterministic maintenance under the fence before any model call: syncs open user-facing people todos,
- *    retires pre-0.20 rows whose audience cannot be proven, and applies source-agnostic TTL expiry (blockers, overdue,
- *    and undated expectations without fresh evidence, plus legacy open Captain's Log blockers).
+ *    and retires pre-0.20 rows whose audience cannot be proven. TTL expiry follows audience judgments.
  * 2. With a `runner` + `databasePath`: reads unseen eligible sessions grouped by strict audience
  *    (`channel|group:<provider>:<accountId>:<nativeChannelId>` or `direct:<provider>:<accountId>:<senderId>`).
  *    One model call per active audience BOTH extracts new expectations AND judges that audience's existing open
@@ -143,6 +142,7 @@ type PassOutcome =
 export type ExpectationsPassResult = PassOutcome & {
   sessions: number;
   deterministic?: DeterministicSyncResult;
+  errors?: string[];
   extracted: number;
   swept: number;
   resolved: number;
@@ -173,6 +173,8 @@ const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export type ExpectationExcerptRead = {
   excerpts: SessionExcerpt[];
+  /** Latest unread evidence per attributed audience beyond this slice. */
+  pendingThrough?: Map<string, number>;
   /** Messages still owed by a character or session budget: the earliest one's time, which capture must not pass. */
   resumeAtMs?: number;
   /** A conversation with owed in-window activity had no resolvable audience: left unconsumed until it resolves. */
@@ -197,11 +199,8 @@ export function readExpectationExcerpts(input: StewardExcerptInput, ooda?: impor
       const skipped = ({ sessionId, sessionKey, latestSeq }: ActiveSessionWindow) =>
         latestSeq <= (Object.hasOwn(cursor, sessionId) ? cursor[sessionId]! : UNSEEN_SEQUENCE) || AUTOMATION.test(sessionKey) ||
         isCronSessionKey(sessionKey, input.syntheticInput);
-      for (const [index, window] of windows.entries()) {
-        if (maxSessions > 0 && excerpts.length >= maxSessions) {
-          resumeAtMs = Math.min(resumeAtMs, earliestOwed(windows.slice(index), skipped));
-          break;
-        }
+      const pendingThrough = new Map<string, number>();
+      for (const window of windows) {
         const { sessionId, chatType, conversationLabel, conversationKind, accountId, senderId, provider, nativeChannelId } = window;
         const seenSeq = Object.hasOwn(cursor, sessionId) ? cursor[sessionId]! : UNSEEN_SEQUENCE;
         if (skipped(window)) continue;
@@ -216,17 +215,27 @@ export function readExpectationExcerpts(input: StewardExcerptInput, ooda?: impor
           resumeAtMs = Math.min(resumeAtMs, window.earliestAt);
           continue;
         }
+        // Windows are oldest first. Keep classifying identities past the cap without reading their bodies.
+        if (maxSessions > 0 && excerpts.length >= maxSessions) {
+          pendingThrough.set(audienceKey, window.latestAt);
+          resumeAtMs = Math.min(resumeAtMs, window.earliestAt);
+          continue;
+        }
         const resume = input.partial?.[sessionId];
         const read = readSessionCandidates(reader, sessionId, { seenSeq, from, to, maxChars, resume,
           classify: eventJson => parseTranscriptMessage(eventJson, INJECTED_CONTEXT, input.syntheticInput, "Expectations"), automation: AUTOMATION, routinePing: ROUTINE_PING });
         if (read.kind === "automated") continue;
         if (read.kind === "unavailable") {
+          pendingThrough.set(audienceKey, window.latestAt);
           resumeAtMs = Math.min(resumeAtMs, window.earliestAt);
           continue;
         }
         const { emitted, maxSeq, partial, drained } = budgetSequencePrefix(read.candidates, maxChars, seenSeq, resume);
         const owed = outstandingAt(read, maxSeq);
-        if (!drained || owed !== undefined) resumeAtMs = Math.min(resumeAtMs, owed ?? from);
+        if (!drained || owed !== undefined) {
+          pendingThrough.set(audienceKey, window.latestAt);
+          resumeAtMs = Math.min(resumeAtMs, owed ?? from);
+        }
         const messages: Message[] = emitted.map(({ role, text, createdAt }) => ({ role, text, atMs: createdAt }));
         const channel = humanChannelLabel(effective, conversationLabel);
         if (messages.length) {
@@ -235,7 +244,7 @@ export function readExpectationExcerpts(input: StewardExcerptInput, ooda?: impor
             ...(effective === "direct" ? { senderId: sender! } : {}), messages, maxSeq, ...(partial ? { partial } : {}) });
         }
       }
-      return { excerpts, ...(Number.isFinite(resumeAtMs) ? { resumeAtMs } : {}),
+      return { excerpts, ...(pendingThrough.size ? { pendingThrough } : {}), ...(Number.isFinite(resumeAtMs) ? { resumeAtMs } : {}),
         ...(unattributedUnread ? { unattributedUnread: true as const } : {}) };
     }, { excerpts: [], sourceUnavailable: true }, ooda);
 }
@@ -405,8 +414,16 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
   const { signal } = fence;
   let claim: WorkClaim | undefined;
   let usage: StewardUsage | undefined, nextDueAt: number | undefined, deterministic: DeterministicSyncResult | undefined;
+  const ttl = expectationTtl(options);
+  const pendingThrough = new Map<string, number>();
+  let expiryAttempted = false;
+  const expire = (db: DatabaseSync) => {
+    expiryAttempted = true;
+    if (deterministic) expireStaleExpectations(db, agentId, startedAt, ttl, deterministic, pendingThrough);
+  };
   const counts = { ...base };
-  const result = (outcome: PassOutcome): ExpectationsPassResult => ({ ...outcome, ...counts,
+  const errors: string[] = [];
+  const result = (outcome: PassOutcome): ExpectationsPassResult => ({ ...outcome, ...counts, ...(errors.length ? { errors } : {}),
     ...(deterministic ? { deterministic } : {}), ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}) });
 
   try {
@@ -419,13 +436,11 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
     const held = claim = run.claim;
     fence.startHeartbeat(held);
 
-    // 1. Zero-cost deterministic sync & TTL expiry, published under the fence before any model call.
+    // Retire unsafe audiences before extraction. Give pending evidence a chance to refresh stale rows before expiry.
     deterministic = workStore.withFence(held, db => {
       ensureExpectationsSchema(db);
       return syncDeterministicExpectations(db, agentId, startedAt, {
-        ...(options.blockerAutoExpireMinutes === undefined ? {} : { blockerAutoExpireMinutes: options.blockerAutoExpireMinutes }),
-        ...(options.undatedExpireMinutes === undefined ? {} : { undatedExpireMinutes: options.undatedExpireMinutes }),
-        ...(options.overdueGraceMinutes === undefined ? {} : { overdueGraceMinutes: options.overdueGraceMinutes }),
+        blockerAutoExpireMinutes: 0, undatedExpireMinutes: 0, overdueGraceMinutes: 0,
       });
     });
 
@@ -433,7 +448,8 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
     const finish = (captured?: ExpectationsWatermark, dueAt = targetDueAt) => {
       signal.throwIfAborted();
       workStore.commitWithDomain(held, { nextDueAt: dueAt, keepArtifact: true,
-        usageJson: usage ? JSON.stringify(usage) : undefined, now: now() }, () => {
+        usageJson: usage ? JSON.stringify(usage) : undefined, now: now() }, db => {
+        expire(db);
         if (captured) workStore.stageArtifact(held, { stage: "watermark", artifactJson: JSON.stringify(captured), now: now() });
       });
       claim = undefined;
@@ -458,12 +474,20 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
     const excerpts = read.excerpts;
     counts.sessions = excerpts.length;
     const buckets = bucketByAudience(excerpts);
+    for (const [audience, through] of read.pendingThrough ?? []) pendingThrough.set(audience, through);
+    // Until the fenced write succeeds, these messages may still resolve expectations in their own audience.
+    for (const { audienceKey, messages } of excerpts) {
+      let through = pendingThrough.get(audienceKey) ?? 0;
+      for (const message of messages) through = Math.max(through, message.atMs);
+      pendingThrough.set(audienceKey, through);
+    }
     const timezone = resolveTimezone(options.timezone?.trim());
     const nowIso = new Date(startedAt).toISOString();
     const mirrorSelfWork = options.mirrorSelfWork !== false;
     const systemPrompt = mirrorSelfWork ? EXTRACTION_PROMPT : EXTRACTION_PROMPT + OTHERS_ONLY;
 
-    const complete = async (userPrompt: string): Promise<ExpectationExtraction | "aborted" | { failed: string; countsForBreaker: boolean; stopImmediately: boolean; strikeable: boolean }> => {
+    const complete = async (userPrompt: string): Promise<ExpectationExtraction | "aborted" | { skipped: string } |
+      { failed: string; countsForBreaker: boolean; stopImmediately: boolean; strikeable: boolean }> => {
       const failure = (detail: string, countsForBreaker: boolean, strikeable: boolean, stopImmediately = false) =>
         ({ failed: `provider_error(extraction, ${redactSecrets(detail).split(/[\r\n]/u, 1)[0]})`, countsForBreaker, stopImmediately, strikeable });
       let completion;
@@ -479,6 +503,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
       if (!completion.ok) {
         const classified = classifyStewardFailure(completion.code, completion.error);
         if (classified.kind === "aborted") return "aborted";
+        if (classified.kind === "item_limit") return { skipped: completion.code };
         if (!classified.formatProviderDetail) {
           return { failed: completion.code, countsForBreaker: classified.countsForBreaker, stopImmediately: classified.stopImmediately, strikeable: classified.strikeable };
         }
@@ -519,14 +544,16 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
         if (data.countsForBreaker && breaker.recordFailure()) break;
         continue;
       }
-      breaker.recordSuccess();
-      const extracted = captureExtraction(data, bucket, audienceKey, mirrorSelfWork);
-      const judgments = captureJudgments(data, openItems, bucket, startedAt);
       for (const { sessionId, maxSeq, partial } of bucket) {
         sessionMaxSeq[sessionId] = maxSeq;
         if (partial) sessionPartial[sessionId] = partial;
         else delete sessionPartial[sessionId];
       }
+      // A deterministic size failure consumes exactly this slice, with the same fenced checkpoint as an empty verdict.
+      if ("skipped" in data) errors.push(data.skipped);
+      else breaker.recordSuccess();
+      const extracted = "skipped" in data ? [] : captureExtraction(data, bucket, audienceKey, mirrorSelfWork);
+      const judgments = "skipped" in data ? [] : captureJudgments(data, openItems, bucket, startedAt);
       signal.throwIfAborted();
       const bucketPublished: ResolvedExpectation[] = [];
       workStore.withFence(held, db => {
@@ -570,6 +597,9 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
           resumeAtMs: windowStart,
         } satisfies ExpectationsWatermark) });
       });
+      const remaining = read.pendingThrough?.get(audienceKey);
+      if (remaining === undefined) pendingThrough.delete(audienceKey);
+      else pendingThrough.set(audienceKey, remaining);
       processedBuckets++;
       if (bucketPublished.length) options.onResolved?.(bucketPublished);
     }
@@ -588,7 +618,8 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
     if (modelError) {
       signal.throwIfAborted();
       const madeProgress = processedBuckets > 0;
-      workStore.withFence(held, () => {
+      workStore.withFence(held, db => {
+        expire(db);
         const nextArtifactJson = JSON.stringify(captured);
         if (madeProgress || nextArtifactJson !== held.artifactJson) {
           workStore.stageArtifact(held, { stage: "watermark", artifactJson: nextArtifactJson, now: now(), preserveStrikes: true });
@@ -600,6 +631,14 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
     return result({ status: !excerpts.length || (yielded && processedBuckets === 0) ? "empty" : "completed" });
   } catch (error) {
     if (options.signal?.aborted) return release("aborted");
+    // A worker/read failure can bypass both normal finalizers. Never write after losing the lease.
+    if (claim && deterministic && !expiryAttempted && !signal.aborted && !fence.lost(error)) {
+      try { workStore.withFence(claim, expire); }
+      catch (expiryError) {
+        if (fence.lost(expiryError)) return release("failed", "fence_lost");
+        errors.push(redactSecrets(String(expiryError)));
+      }
+    }
     return release("failed", fence.lost(error)
       ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));
   } finally { fence.stopHeartbeat(); }
@@ -675,46 +714,75 @@ export type ExpectationVerdictOptions<S> = {
 
 /**
  * Batched d1.2 `still_open | resolved | broken` over `candidates`, applying only `resolved` / `broken` answers at
- * `>= minConfidence` with calibrated surprise. Returns the number of rows committed.
+ * `>= minConfidence` with calibrated surprise. Preserve completed batches even when a later request fails.
  */
-export async function resolveExpectationVerdicts<S>(options: ExpectationVerdictOptions<S>): Promise<number> {
+export async function verifyExpectationsFromSignal<S>(options: ExpectationVerdictOptions<S> & {
+  skipExpectationKeys?: ReadonlySet<string>;
+}) {
+  const key = (item: Expectation) => `${item.id}:${item.updatedAtMs}`;
+  const judgedKeys: string[] = [];
+  const candidates = options.candidates.filter(item => !options.skipExpectationKeys?.has(key(item)));
+  try {
+    await resolveExpectationVerdicts({ ...options, candidates, onJudged: item => judgedKeys.push(key(item)) });
+    return { judgedKeys };
+  } catch (error) {
+    options.signal?.throwIfAborted();
+    return { judgedKeys, error };
+  }
+}
+
+export async function resolveExpectationVerdicts<S>(options: ExpectationVerdictOptions<S> & {
+  onJudged?: (item: Expectation) => void;
+}): Promise<number> {
   const { db, agentId, candidates, signal, minConfidence, nowMs } = options;
   const timeoutMs = options.timeoutMs === 0 ? DEFAULTS.decisionModel.unboundedTimeoutMs
     : Math.min(options.timeoutMs, DEFAULTS.decisionModel.unboundedTimeoutMs);
   const batchSize = options.batchSize > 0 ? options.batchSize : candidates.length;
-  const decisions: Array<{ item: Expectation; verdict: "resolved" | "broken"; probability: number; surprise: number }> = [];
+  let total = 0;
   for (let offset = 0; offset < candidates.length; offset += batchSize) {
     signal?.throwIfAborted();
+    const decisions: Array<{ item: Expectation; verdict: "resolved" | "broken"; probability: number; surprise: number }> = [];
     const refs = candidates.slice(offset, offset + batchSize).map((item, i) => ({ ref: `e${i + 1}`, item }));
     const state = options.state(Object.fromEntries(refs.map(({ ref, item }) => [ref, { kind: item.kind,
       ...(item.channel ? { channel: item.channel } : {}), summary: item.summary, expectedState: item.expectedState }])));
     const questions: DecisionQuestions = Object.fromEntries(refs.map(({ ref }) => [ref, verdictQuestion(options.evidenceKey, ref)]));
     options.withFence?.(() => {});
-    const { answers } = await abortable(options.decide(state, questions, { timeoutMs, ...(signal ? { signal } : {}) }), signal);
+    const response = await abortable(options.decide(state, questions, { timeoutMs, ...(signal ? { signal } : {}) }), signal);
     for (const { ref, item } of refs) {
-      const answer = answers[ref];
-      if (!answer || answer.choice === "still_open") continue;
+      const answer = response?.answers?.[ref];
+      if (!answer) throw new DecisionRequestError("missing expectation verdict", "invalid_response");
+      if (answer.type !== "choice" || !Object.hasOwn(VERDICT_CHOICES, answer.choice) || !answer.probabilities) {
+        throw new DecisionRequestError("malformed expectation verdict", "invalid_response");
+      }
       const probability = answer.probabilities[answer.choice] ?? answer.confidence;
-      if (typeof probability === "number" && probability >= minConfidence) {
+      if (!Number.isFinite(probability) || probability < 0 || probability > 1) {
+        throw new DecisionRequestError("malformed expectation probability", "invalid_response");
+      }
+      if (answer.choice !== "still_open" && probability >= minConfidence) {
         decisions.push({ item, verdict: answer.choice, probability, surprise: verdictSurprise(answer, answer.choice, probability) });
       }
     }
-  }
-  if (!decisions.length) return 0;
-  signal?.throwIfAborted();
-  const committed: ResolvedExpectation[] = [];
-  const commit = () => {
-    for (const { item, verdict, probability, surprise } of decisions) {
-      const predictive = item.kind === "prediction" || item.kind === "decision_outcome";
-      const status: ResolvedExpectationStatus = verdict === "resolved" ? predictive ? "right" : "kept" : predictive ? "wrong" : "broken";
-      const note = `d1.2 ${options.label} check: ${verdict} (p=${probability.toFixed(2)})`;
-      if (!resolveExpectation(db, { id: item.id, agentId, status, surpriseScore: surprise, resolutionNote: note,
-        resolutionEvidence: { ...options.evidence, verdict, probability }, resolvedAtMs: nowMs, expectedRevision: item.revision })) continue;
-      committed.push({ item, status, surprise });
+    if (!decisions.length) {
+      for (const { item } of refs) options.onJudged?.(item);
+      continue;
     }
-  };
-  if (options.withFence) options.withFence(commit);
-  else inTransaction(db, commit);
-  if (committed.length) options.onResolved?.(committed);
-  return committed.length;
+    signal?.throwIfAborted();
+    const committed: ResolvedExpectation[] = [];
+    const commit = () => {
+      for (const { item, verdict, probability, surprise } of decisions) {
+        const predictive = item.kind === "prediction" || item.kind === "decision_outcome";
+        const status: ResolvedExpectationStatus = verdict === "resolved" ? predictive ? "right" : "kept" : predictive ? "wrong" : "broken";
+        const note = `d1.2 ${options.label} check: ${verdict} (p=${probability.toFixed(2)})`;
+        if (!resolveExpectation(db, { id: item.id, agentId, status, surpriseScore: surprise, resolutionNote: note,
+          resolutionEvidence: { ...options.evidence, verdict, probability }, resolvedAtMs: nowMs, expectedRevision: item.revision })) continue;
+        committed.push({ item, status, surprise });
+      }
+    };
+    if (options.withFence) options.withFence(commit);
+    else inTransaction(db, commit);
+    for (const { item } of refs) options.onJudged?.(item);
+    if (committed.length) options.onResolved?.(committed);
+    total += committed.length;
+  }
+  return total;
 }

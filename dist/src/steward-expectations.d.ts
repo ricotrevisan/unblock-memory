@@ -12,8 +12,7 @@ import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
  * Steward Expectations pass: a fenced `WorkStore` run (`kind='expectations'`, `scope=agentId`).
  *
  * 1. Always runs deterministic maintenance under the fence before any model call: syncs open user-facing people todos,
- *    retires pre-0.20 rows whose audience cannot be proven, and applies source-agnostic TTL expiry (blockers, overdue,
- *    and undated expectations without fresh evidence, plus legacy open Captain's Log blockers).
+ *    and retires pre-0.20 rows whose audience cannot be proven. TTL expiry follows audience judgments.
  * 2. With a `runner` + `databasePath`: reads unseen eligible sessions grouped by strict audience
  *    (`channel|group:<provider>:<accountId>:<nativeChannelId>` or `direct:<provider>:<accountId>:<senderId>`).
  *    One model call per active audience BOTH extracts new expectations AND judges that audience's existing open
@@ -107,6 +106,7 @@ type PassOutcome = {
 export type ExpectationsPassResult = PassOutcome & {
     sessions: number;
     deterministic?: DeterministicSyncResult;
+    errors?: string[];
     extracted: number;
     swept: number;
     resolved: number;
@@ -132,6 +132,8 @@ type SessionExcerpt = {
 };
 export type ExpectationExcerptRead = {
     excerpts: SessionExcerpt[];
+    /** Latest unread evidence per attributed audience beyond this slice. */
+    pendingThrough?: Map<string, number>;
     /** Messages still owed by a character or session budget: the earliest one's time, which capture must not pass. */
     resumeAtMs?: number;
     /** A conversation with owed in-window activity had no resolvable audience: left unconsumed until it resolves. */
@@ -204,7 +206,18 @@ export type ExpectationVerdictOptions<S> = {
 };
 /**
  * Batched d1.2 `still_open | resolved | broken` over `candidates`, applying only `resolved` / `broken` answers at
- * `>= minConfidence` with calibrated surprise. Returns the number of rows committed.
+ * `>= minConfidence` with calibrated surprise. Preserve completed batches even when a later request fails.
  */
-export declare function resolveExpectationVerdicts<S>(options: ExpectationVerdictOptions<S>): Promise<number>;
+export declare function verifyExpectationsFromSignal<S>(options: ExpectationVerdictOptions<S> & {
+    skipExpectationKeys?: ReadonlySet<string>;
+}): Promise<{
+    judgedKeys: string[];
+    error?: undefined;
+} | {
+    judgedKeys: string[];
+    error: unknown;
+}>;
+export declare function resolveExpectationVerdicts<S>(options: ExpectationVerdictOptions<S> & {
+    onJudged?: (item: Expectation) => void;
+}): Promise<number>;
 export {};

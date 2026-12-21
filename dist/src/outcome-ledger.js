@@ -205,7 +205,7 @@ function firstAtOrAfter(values, at, time) {
     }
     return values[lo];
 }
-function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough, ooda, readTranscript) {
+function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough, errors, ooda, readTranscript) {
     const { agentId } = options;
     const routes = tableExists(db, "skill_routing_events");
     const queries = tableExists(db, "recall_queries");
@@ -314,9 +314,16 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
         const session = exposure.session ?? (run ? memoResolveSession(JSON.stringify([agentId, run, at - windowMs, through]), () => stringOrNull(resolveSession?.get({ agent: agentId, run, from: at - windowMs, through })?.session)) : null) ?? (intentSessions.size === 1 ? [...intentSessions][0] : null);
         if (session && readTranscript && !bySession.has(session)) {
             const result = await readTranscript({ sessionId: session, from, through: observedThrough });
-            bySession.set(session, "branch" in result ? result.branch : undefined);
+            if ("error" in result && result.error) {
+                errors.push(`transcript:${session}:${result.error}`);
+                bySession.set(session, null);
+            }
+            else
+                bySession.set(session, "branch" in result ? result.branch : undefined);
         }
         const branch = session ? bySession.get(session) : undefined;
+        if (branch === null)
+            return "skip";
         const checkBranch = branch && session && ooda ? () => {
             const live = ooda.reader.getSessionMeta(session);
             if (!live || live.archived || live.rewriteGeneration !== branch.generation || live.maxSeq < branch.maxSeq) {
@@ -331,7 +338,8 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
         const following = Number.isFinite(firstBoundary) ? firstBoundary : null;
         const stop = typeof following === "number" ? following - 1 : through;
         const match = { agent: agentId, session, run, from: at, through: stop, path: subject };
-        const read = kind === "memory_hit" && !!matchRead?.get({ ...match, query: exposure.sourceId });
+        const hasRead = () => kind === "memory_hit" && !!matchRead?.get({ ...match, query: exposure.sourceId });
+        const read = hasRead();
         if (kind === "memory_hit" && !exposure.delivered && !read)
             return null;
         const opened = kind === "skill" && !!matchOpen?.get({ ...match, sessionKey: exposure.sessionKey });
@@ -386,7 +394,7 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
                 responseEpisodeId: episodeId, responseBasis: response?.basis ?? [], negative, turnId, reason,
                 ...(ooda ? { outboundDelivered, outboundIntentId: deliveredIntent?.intentId, replyEventId: reply?.id } : {}) },
             emotion,
-            checkBranch,
+            checkBranch, hasRead,
             gradeCurrent: current && (() => Boolean(liveGrade.get({
                 interaction: current.interaction_id, rubric: current.rubric, human: current.human_key,
                 person: current.person_id, valence: current.valence, intensity: current.intensity,
@@ -498,7 +506,8 @@ export async function runOutcomeLedgerPass(options) {
             if (hasMore)
                 page.pop();
             const source = options.transcriptSource;
-            const evaluate = evidenceReader(db, options, windowMs, lookbackMs, Number(page[0]?.at ?? startedAt), startedAt, ooda, source?.kind === "ooda" ? request => {
+            const errors = [];
+            const evaluate = evidenceReader(db, options, windowMs, lookbackMs, Number(page[0]?.at ?? startedAt), startedAt, errors, ooda, source?.kind === "ooda" ? request => {
                 worker ??= openWorkerReader(resolveWorkerSpec(new URL("./outcome-transcript-worker.ts", import.meta.url)), { workerData: source, signal });
                 return worker.request(request);
             } : undefined);
@@ -512,8 +521,12 @@ export async function runOutcomeLedgerPass(options) {
             const recallSource = page.some(row => row.kind === "memory_hit") ? db.prepare(`
       SELECT 1 FROM recall_queries q JOIN recall_hits h ON h.query_id=q.id
       WHERE q.id=? AND q.agent_id=? AND 'query:'||q.event_key=? AND h.source_path=?
-        AND h.disposition IN ('emitted','returned') LIMIT 1
+        AND (h.disposition IN ('emitted','returned') OR ?=1) LIMIT 1
     `) : undefined;
+            const routeSource = page.some(row => row.kind === "skill") ? db.prepare(`SELECT 1 FROM skill_routing_events
+      WHERE id=? AND agent_id=? AND 'route:'||event_key=?`) : undefined;
+            const receiptSource = page.some(row => row.kind === "person_whisper") ? db.prepare(`SELECT 1 FROM person_whisper_receipts
+      WHERE run_id=? AND person_id=? LIMIT 1`) : undefined;
             const writes = [];
             let generation;
             const erasureRevision = () => {
@@ -551,6 +564,8 @@ export async function runOutcomeLedgerPass(options) {
                 if (!writes.length)
                     preparedErasureRevision = erasureRevision();
                 const evidence = await evaluate(exposure);
+                if (evidence === "skip")
+                    continue;
                 const recipe = exposure.kind === "person_whisper" ? exposure.recipe || recipeHash : exposure.recipe ?? "default";
                 const id = jsonHash([agentId, exposure.kind, exposure.subject, exposure.evidence, recipe]);
                 // Drop rows earlier versions scored for candidates that were never shown to the model.
@@ -560,7 +575,13 @@ export async function runOutcomeLedgerPass(options) {
                     writes.push(erasuresUnchanged => {
                         checkBranch?.();
                         // The page can outlive a recall-person erase between publication chunks.
-                        if (exposure.kind === "memory_hit" && !recallSource?.get(exposure.sourceId, agentId, exposure.evidence, exposure.subject))
+                        if (exposure.kind === "memory_hit" && !recallSource?.get(exposure.sourceId, agentId, exposure.evidence, exposure.subject, Number(!exposure.delivered && evidence.hasRead()))) {
+                            drop.run(id);
+                            return;
+                        }
+                        if (exposure.kind === "skill" && !routeSource?.get(exposure.sourceId, agentId, exposure.evidence))
+                            return;
+                        if (exposure.kind === "person_whisper" && (!exposure.run || !receiptSource?.get(exposure.run, exposure.subject)))
                             return;
                         put.run(id, agentId, exposure.kind, exposure.subject, recipe, verdict, confidence, exposure.evidence, session, gradeCurrent && (!erasuresUnchanged || !gradeCurrent()) ? JSON.stringify(signals) : json, exposure.at);
                         measured++;
@@ -613,7 +634,7 @@ export async function runOutcomeLedgerPass(options) {
             workStore.commitWithDomain(claim, { nextDueAt, keepArtifact: true, now: now() }, () => {
                 workStore.stageArtifact(claim, { stage: "watermark", artifactJson: JSON.stringify(artifact), now: now() });
             });
-            return { status: "ok", measured, pruned, lastMeasuredAtMs, nextDueAt };
+            return { status: "ok", measured, pruned, lastMeasuredAtMs, nextDueAt, ...(errors.length ? { errors } : {}) };
         }
         catch (e_1) {
             env_1.error = e_1;

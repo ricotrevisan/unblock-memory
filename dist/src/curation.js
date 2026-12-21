@@ -196,9 +196,8 @@ export class CurationStore {
         return immediateTransaction(this.#db, () => {
             const row = this.#db.prepare("SELECT * FROM maintenance_tasks WHERE id = ?")
                 .get(params.id);
-            if (!row) {
+            if (!row || (params.onlyIfPending && row.status !== "pending"))
                 return undefined;
-            }
             const now = new Date().toISOString();
             if (row.type === "quality_review" && params.status === "resolved" && !params.note?.trim()) {
                 throw new Error("resolving a quality review requires a note describing source/index verification");

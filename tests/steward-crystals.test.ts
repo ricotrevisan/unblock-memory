@@ -311,6 +311,7 @@ test("existing-crystal context is bounded by relevance and never admits a restri
     members: [{ corpus, sourcePath: "qmd://memory/old.md", docHash: hash(id), chunkPos: 0, chunkLen: 1, quoteSha256: hash(id) }],
   });
   for (let index = 0; index < 51; index++) seed(`unrelated-${index}`, `Weather station ${index}`);
+  seed("zz-hidden", "Lunar eclipse telescope tripod");
   seed("z-relevant", "Warehouse catalog shipments");
   seed("private-id", "PRIVATE_CRYSTAL Warehouse catalog shipments", "direct:private");
   seed("session-id", "PRIVATE_SESSION Warehouse catalog shipments", "workspace", "sessions");
@@ -331,6 +332,14 @@ test("existing-crystal context is bounded by relevance and never admits a restri
     assert.equal(prompt.existingCrystals[0]?.id, "z-relevant");
     assert.doesNotMatch(JSON.stringify(prompt.existingCrystals), /PRIVATE_|RETIRED/);
   }
+  f.advance();
+  f.load([cluster("new")]);
+  f.setResponse(() => synthesis(["m1"], "Lunar eclipse telescope tripod", "Lunar eclipse telescope tripod"));
+  assert.partialDeepStrictEqual(await f.run(), { created: 1, revised: 0 });
+  assert.ok(!f.prompts.at(-1)!.existingCrystals.some(item => item.id === "zz-hidden"));
+  assert.deepEqual(f.rows("SELECT revision FROM memory_crystals WHERE id='zz-hidden'"), [{ revision: 1 }]);
+  f.advance();
+  assert.equal((await f.run()).synthesized, 0);
 });
 
 test("synthetic inputs and repeated recaps cost zero calls; distinct substantive support must survive filtering", async t => {

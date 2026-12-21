@@ -5,7 +5,7 @@ import { abortable } from "./abortable.js";
 import { createDisposableLongSignal } from "./long-timer.js";
 import {
   canonicalCorpora, deepThoughtAudienceKey, deepThoughtQuestionHash, derivedObservationGenerationsFresh, DeepThoughtStore,
-  insertFreshObservationInTransaction, normalizeDeepThoughtQuestion,
+  insertFreshObservationInTransaction, normalizeDeepThoughtQuestion, type DeepThoughtAudienceIdentity,
 } from "./deep-thought-store.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectations-store.js";
@@ -18,7 +18,7 @@ import { appendDailyLogFile } from "./steward-captains-log.js";
 import type { DeepThoughtOutcome } from "./deep-thought.js";
 import {
   claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence,
-  mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits,
+  mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, scheduledRetryDueAt,
 } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
@@ -123,6 +123,8 @@ export type OvernightCitation = { corpus?: string; path?: string; source?: strin
 export type OvernightInvestigateParams = { question: string; corpora: readonly string[]; audienceKey: string; signal?: AbortSignal };
 export type OvernightInvestigateResult = {
   status: DeepThoughtOutcome["status"];
+  errorCode?: DeepThoughtOutcome["errorCode"];
+  error?: string;
   answer?: string;
   confidence?: string;
   citations: OvernightCitation[];
@@ -167,6 +169,8 @@ export type OvernightThinkingPassOptions = {
   runner: Pick<StewardRunner, "complete">;
   /** Fresh, citation-verified investigation (normally `deep_thought` with its cache bypassed). Phases A and C need it. */
   investigate?: OvernightInvestigate;
+  resolveRecallAudience?: (identity: DeepThoughtAudienceIdentity & { chatType: string }) => string | undefined;
+  indexUnavailable?: boolean;
   /** Current QMD collection generations for exactly these corpora. Without it, unchanged knowledge cannot be proven. */
   getCollectionGenerations?: (corpora: readonly string[]) => Promise<Record<string, number>> | Record<string, number>;
   /** When available, read live dependencies synchronously inside the publication fence. */
@@ -587,7 +591,8 @@ function recallFamilyColumn(db: DatabaseSync): string {
 }
 
 function readRecallRows(db: DatabaseSync, agentId: string, sinceMs: number, untilMs: number,
-  syntheticInput?: SyntheticInputFilterConfig): RecallRow[] {
+  syntheticInput?: SyntheticInputFilterConfig,
+  resolveAudience: OvernightThinkingPassOptions["resolveRecallAudience"] = deepThoughtAudienceKey): RecallRow[] {
   if (!tableExists(db, "recall_queries")) return [];
   const rows = db.prepare(`SELECT created_at_ms, session_key, provider, account_id, sender_id, chat_type, lex_query, vec_query, corpora_json, ${recallFamilyColumn(db)}
     FROM recall_queries WHERE agent_id=? AND source!='drift_rerun' AND created_at_ms>=? AND created_at_ms<=?
@@ -609,7 +614,7 @@ function readRecallRows(db: DatabaseSync, agentId: string, sinceMs: number, unti
     } catch { return []; }
     if (!corpora.length) return [];
     // The exact key the deep_thought tool and the Memory Whisperer use; incomplete identities are skipped, never pooled.
-    const audienceKey = deepThoughtAudienceKey({ agentId, sessionKey: nonBlank(row.session_key), provider: nonBlank(row.provider),
+    const audienceKey = resolveAudience({ agentId, chatType, sessionKey: nonBlank(row.session_key), provider: nonBlank(row.provider),
       accountId: nonBlank(row.account_id), senderId: nonBlank(row.sender_id) });
     if (!audienceKey) return [];
     return [{ at: Number(row.created_at_ms), question, questionHash: deepThoughtQuestionHash(question), audienceKey, corpora, chatType,
@@ -768,7 +773,7 @@ async function voltaireDriftPhase(ctx: OvernightPhaseContext, limits: {
     result.voltaire.investigated++;
     const prior = candidate.prior;
     if (!prior || !nonBlank(prior.answer)) { settleCandidate(); continue; } // First verified answer: it seeds the next comparison.
-    if (normalizeDeepThoughtQuestion(prior.answer) === normalizeDeepThoughtQuestion(fresh.answer!)) { settleCandidate(); continue; }
+    if (prior.answer.trim().replace(/\s+/gu, " ") === fresh.answer!.trim().replace(/\s+/gu, " ")) { settleCandidate(); continue; }
     const detectedAt = now();
     const priorDateIso = new Date(prior.createdAt).toISOString();
     const diffRes = await complete<VoltaireDiff>(VOLTAIRE_DIFF_SCHEMA, "overnight_voltaire", VOLTAIRE_PROMPT, {
@@ -1000,6 +1005,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
 
   const targetDueAt = startedAt + interval * 60_000;
   const retryMs = Math.min(interval * 60_000, 15 * 60_000);
+  const maxRetryMs = Math.max(6 * 60 * 60_000, interval * 60_000);
   const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
   const key = { kind: OVERNIGHT_KIND, scope: agentId, mode: "run" } as const;
   const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
@@ -1025,12 +1031,14 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     const logCorpora = new Set(options.dailyLogCorpora ?? OVERNIGHT_DAILY_LOG_DEFAULTS.corpora);
     // Audience kinds are classified from EVERY recall row (any chat type), so a DM or MPDM audience is recognized as
     // one even when `recallChatTypes` does not mine it.
-    const seenRows = (voltaireOn || preAnswerOn) ? readRecallRows(db, agentId, sinceMs, startedAt, options.syntheticInput) : [];
+    const seenRows = (voltaireOn || preAnswerOn) ? readRecallRows(db, agentId, sinceMs, startedAt, options.syntheticInput, options.resolveRecallAudience) : [];
     const recall = seenRows.filter(row => chatTypes.has(row.chatType) && !row.synthetic &&
       !(row.inputFamily && syntheticFamilyEnabled(row.inputFamily, options.syntheticInput)));
     const audienceKinds = new Map<string, Set<string>>();
     for (const row of seenRows) audienceKinds.set(row.audienceKey, (audienceKinds.get(row.audienceKey) ?? new Set<string>()).add(row.chatType));
     const workspaceVisible = (audienceKey: string, corpora: readonly string[]) => {
+      // Pooled OODA observations outlive the recall window and carry no chat type of their own.
+      if (audienceKey.startsWith("ooda:") && !(logChatTypes.has("direct") && logChatTypes.has("group"))) return false;
       const kinds = audienceKey === WORKSPACE_AUDIENCE ? new Set(["workspace"]) : audienceKinds.get(audienceKey);
       // An audience never seen in recall cannot be classified, so it is never eligible.
       return Boolean(kinds?.size) && [...kinds!].every(kind => logChatTypes.has(kind)) &&
@@ -1171,8 +1179,12 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
         ? INVESTIGATE_STATUS_POLICY[outcome.status]
         : "retryable";
       if (!outcome || policy !== "complete" || !answer) {
-        const status = outcome?.status;
+        const status = outcome?.errorCode ?? outcome?.status;
         result.errors.push(`${label}:${oneLine(String(status ?? "no_outcome")).slice(0, 40)}`);
+        if (outcome?.errorCode && classifyStewardFailure(outcome.errorCode, outcome.error).providerWide) {
+          if (breaker.recordFailure()) modelUnavailable = true;
+          return { failureKind: "stopped" };
+        }
         if (policy === "stop_investigator") {
           investigatorUnavailable = true;
           return { failureKind: "stopped" };
@@ -1229,6 +1241,11 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       await preAnswerPhase(phase, { minRecurrence, lookahead, maxPreAnswers, voltaireOn, minConfidence, minReinvestigateMinutes });
     }
 
+    if (options.indexUnavailable) {
+      result.errors.push("index_unavailable");
+      if (!result.postmortems.candidates) return release("failed", "index_unavailable");
+    }
+
     /* ── One fenced publication ── */
     if (pendingSaves.length && !tableExists(db, "derived_observations")) new DeepThoughtStore(db).close();
     const dependencies = new Map([...pendingShifts, ...pendingSaves].map(({ candidate }) =>
@@ -1242,7 +1259,10 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     const committedShifts: PendingShift[] = [];
     const attemptedObj = Object.fromEntries([...attemptedMap.entries()].slice(-200));
     const hasAttempted = Object.keys(attemptedObj).length > 0;
-    workStore.commitWithDomain(held, { nextDueAt: targetDueAt, keepArtifact: hasAttempted, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() }, tx => {
+    // Publish completed postmortems without resetting backoff for a still-broken index.
+    const dueAt = options.indexUnavailable ? scheduledRetryDueAt(now(), retryMs, priorStrikes, maxRetryMs) : targetDueAt;
+    workStore.commitWithDomain(held, { nextDueAt: dueAt, strikes: options.indexUnavailable ? priorStrikes + 1 : 0,
+      keepArtifact: hasAttempted, usageJson: usage ? JSON.stringify(usage) : undefined, now: now() }, tx => {
       if (hasAttempted) {
         workStore.stageArtifact(held, { stage: "attempted", artifactJson: JSON.stringify({ attempted: attemptedObj }), preserveStrikes: true, now: now() });
       }
@@ -1279,7 +1299,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     });
     claim = undefined;
     fence.stopHeartbeat();
-    nextDueAt = targetDueAt;
+    nextDueAt = dueAt;
 
     // Append-only daily-log notes, after the shift is durable. `dailyLogChatTypes` + `dailyLogCorpora` only.
     for (const { shift, shared, priorDateIso } of committedShifts) {
@@ -1306,9 +1326,9 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       const didModelWork = usage !== undefined || result.voltaire.investigated > 0 || result.voltaire.compared > 0
         || result.preAnswers.investigated > 0;
       nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs,
-        maxRetryMs: Math.max(6 * 60 * 60_000, interval * 60_000), priorStrikes,
-        // Only strike failures after paid model work (not unpaid early DB/IO throws or lost fences).
-        strikeableFailure: status === "failed" && reason !== "fence_lost" && didModelWork, usage, now }) ?? nextDueAt;
+        maxRetryMs, priorStrikes,
+        // Persistent index startup failures also need backoff before any paid work.
+        strikeableFailure: status === "failed" && reason !== "fence_lost" && (didModelWork || reason === "index_unavailable"), usage, now }) ?? nextDueAt;
       claim = undefined;
     }
     // Nothing was published: report zero writes.

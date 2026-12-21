@@ -441,7 +441,7 @@ test("inventory breaks a same-PID leftover lock and tolerates concurrent unrelat
     const { DatabaseSync } = require("node:sqlite");
     const { parentPort, workerData } = require("node:worker_threads");
     const db = new DatabaseSync(workerData);
-    db.exec("PRAGMA busy_timeout=100; PRAGMA synchronous=NORMAL");
+    db.exec("PRAGMA busy_timeout=2000; PRAGMA synchronous=NORMAL");
     const beat = db.prepare("INSERT INTO unrelated_heartbeats VALUES (?)");
     beat.run(Date.now());
     parentPort.postMessage("ready");

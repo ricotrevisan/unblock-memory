@@ -211,6 +211,7 @@ type DeepThoughtCaller = { agentId: string; requestContext: MemoryRequestContext
 type DeepThoughtCitation = DeepThoughtResult["citations"][number];
 
 export type DeepThoughtOutcome = {
+  errorCode?: StewardErrorCode;
   status: "complete" | "incomplete" | "needs_decision" | "running" | "busy" | "timed_out" | "cancelled" | "failed" | "invalid_request" | "unavailable";
   jobId?: string;
   answer?: string;
@@ -954,7 +955,7 @@ async function executeDeepThoughtJob(admitted: AdmittedRun, job: DeepThoughtJob)
       const status: DeepThoughtOutcome["status"] = jobController.signal.aborted
         ? "cancelled"
         : Object.hasOwn(errorStatus, run.code) ? errorStatus[run.code] : "failed";
-      return { status, citations: [], openQuestions: [], ...counts, error: clip(run.error, 300) };
+      return { status, citations: [], openQuestions: [], ...counts, errorCode: run.code, error: clip(run.error, 300) };
     }
     const result = Value.Check(DEEP_THOUGHT_RESULT_SCHEMA, run.data) ? run.data : undefined;
     const { kept, dropped } = verifyCitations(result?.citations ?? [], visitedEvidence, maxQuoteChars);

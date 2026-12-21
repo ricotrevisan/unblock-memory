@@ -13,6 +13,7 @@ import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
 import { disableAllStewards } from "./helpers/steward-config.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
+import { writeRecallBatch } from "../src/recall-ledger.js";
 import { WorkStore } from "../src/work-store.js";
 import { QmdMemoryRuntime } from "../src/qmd-runtime.js";
 import { QmdMemoryManager } from "../src/manager.js";
@@ -226,11 +227,48 @@ test("all 21 real tools expose MCP schemas; Deep Thought searches OODA evidence,
   } finally { clearInterval(keepAlive); }
 });
 
+test("OODA recall rhythms reuse the same unscoped audience as Whisperer and respect scoped overrides", async t => {
+  const h = await oodaMemory(t, { steward: { ...steward, overnight: {
+    voltaireEnabled: false, postmortemsEnabled: false, recallChatTypes: ["direct", "channel"],
+  } }, sessionRecall: { scope: "all", scopeByChatType: { channel: "thread" } } });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: URL | string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (!String(url).includes("steward.phase3.test")) return decisionReply(body);
+    calls++;
+    const output = body.input.find((item: { type: string }) => item.type === "function_call_output");
+    if (!output) return tool("search_memory", { bm25Query: "cobalt", vectorQuery: "cobalt", corpora: ["sessions"] });
+    const { results } = JSON.parse(String(output.output));
+    return tool("submit_result", { status: "complete", answer: "The lantern is cobalt.", confidence: "high",
+      citations: [{ source: results[0].path, quote: "Remember the cobalt lantern." }] });
+  });
+  await h.service.start();
+  await h.sync();
+  const path = join(h.state, MEMORY_DATABASE);
+  const now = Date.now();
+  for (const chatType of ["channel", "direct"]) for (const days of [7, 14]) {
+    writeRecallBatch(path, [{ kind: "query", record: { agentId: "bill", eventKey: chatType + days, source: "whisperer",
+      createdAtMs: now - days * 86_400_000 + 3_600_000, sessionKey: h.main.context.sessionKey, chatType,
+      provider: "slack", accountId: "work", senderId: "U_MIRA", vecQuery: "What color is the lantern?",
+      queryFallback: false, corpora: ["sessions"], rankingMode: "decision", outcome: "emitted", hits: [] } }]);
+  }
+  const run = () => h.rpc("steward.overnight", { run: true });
+  const first = await run();
+  assert.partialDeepStrictEqual(first, { savedObservations: 2 }, JSON.stringify(first));
+  using db = new DatabaseSync(path, { readOnly: true });
+  const audiences = db.prepare("SELECT audience_key FROM derived_observations ORDER BY audience_key").all();
+  assert.match(String(audiences[0]?.audience_key), /^caller:/);
+  assert.equal(audiences[1]?.audience_key, "ooda:bill");
+  assert.equal(calls, 4);
+  assert.partialDeepStrictEqual(await run(), { savedObservations: 0 });
+  assert.equal(calls, 4);
+});
+
 test("OODA workers extract and publish facts, reconstruct episodes, grade feelings, and correlate durable delivery", async t => {
   const h = await oodaMemory(t, { decisionModel: decisions, recallLedger: { enabled: true },
     steward: { ...steward, outcomeLedger: { matchWindowMs: 500 } },
     extraction: { enabled: true, publish: true, intervalMinutes: 0 },
-    responseAudit: { enabled: false, intervalMinutes: 0, deadlineMs: 0 }, insideOut: { enabled: false } }, "matrix");
+    responseAudit: { enabled: true, intervalMinutes: 0, deadlineMs: 0 }, insideOut: { enabled: false } }, "matrix");
   const { sessionId, runId, principal } = h.main.context;
   const fact = "The cobalt lantern is stored in the west cabinet.";
   const seen: Record<string, unknown>[] = [];
@@ -964,10 +1002,22 @@ test("Slack receipts only confirm reply delivery when Core exposes a delivery ac
     h.writer.recordOutboundIntent({ operationId: id, sessionId, runId, medium: "slack", status: "committed",
       target: { channelId: principal.channelId!, threadId: principal.threadId }, platformReceipt: { externalId: id } });
   }
+  const damaged = h.commit("slack:direct:damaged", principal, "Remember the cobalt lantern.").context;
+  await h.call("memory_search", { query: "cobalt lantern", corpora: ["sessions"] }, damaged);
+  const broken = h.writer.appendEvent(damaged.sessionId, { kind: "assistant", role: "assistant", runId: damaged.runId,
+    payload: { text: "Recoverable reply" } });
+  using transcript = new DatabaseSync(h.dbPath);
+  transcript.prepare("UPDATE events SET payload_json='invalid json' WHERE event_id=?").run(broken.eventId);
   await delay(1020);
   const result = record(await h.rpc("steward.outcomes", { run: true }));
+  assert.deepEqual(result?.errors, ["transcript:" + damaged.sessionId + ":unreadable"]);
   assert.ok(Number(result?.measured) >= cases.length, JSON.stringify(result));
   using db = new DatabaseSync(join(h.state, MEMORY_DATABASE), { readOnly: true });
+  const count = () => db.prepare("SELECT count(*) n FROM memory_outcomes WHERE session_id=?").get(damaged.sessionId)?.n;
+  assert.equal(count(), 0);
+  transcript.prepare("UPDATE events SET payload_json=? WHERE event_id=?").run(JSON.stringify(broken.payload), broken.eventId);
+  assert.equal(record(await h.rpc("steward.outcomes", { run: true }))?.status, "ok");
+  assert.ok(Number(count()) > 0);
   for (const [i, { id, delivered }] of cases.entries()) {
     const signals = db.prepare("SELECT signals_json FROM memory_outcomes WHERE session_id=?").all(sessions[i]!.sessionId)
       .map(row => JSON.parse(String(row.signals_json)));

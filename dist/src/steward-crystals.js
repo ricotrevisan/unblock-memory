@@ -639,7 +639,7 @@ export async function runCrystalsPass(options) {
                         cacheSkip(inputDigest, "empty_synthesis");
                         continue;
                     }
-                    const id = target?.id ?? prior?.id ?? overlappingCrystal(active, title, summary)?.id
+                    const id = target?.id ?? prior?.id ?? overlappingCrystal(candidates, title, summary)?.id
                         ?? `crystal:${agentId}:${inputDigest.slice(0, 32)}`;
                     publish({ ...plan, id, synthesis: { title, summary, evidence, cited } });
                 }
