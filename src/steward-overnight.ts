@@ -17,11 +17,11 @@ import { resolveTimezone } from "./session-projector.js";
 import { appendDailyLogFile } from "./steward-captains-log.js";
 import type { DeepThoughtOutcome } from "./deep-thought.js";
 import {
-  claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence,
+  withStewardRun, type StewardClaim, classifyStewardFailure, createStewardBreaker,
   mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, scheduledRetryDueAt,
 } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
-import type { WorkClaim, WorkStore } from "./work-store.js";
+import type { WorkStore } from "./work-store.js";
 import { humanEvidenceText, recallQueryEvidenceText, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 
 // Loaded by plain-Node workers and offline tools (`memory-steward overnight`): keep this module free of `openclaw`.
@@ -1006,22 +1006,11 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
   const targetDueAt = startedAt + interval * 60_000;
   const retryMs = Math.min(interval * 60_000, 15 * 60_000);
   const maxRetryMs = Math.max(6 * 60 * 60_000, interval * 60_000);
-  const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
-  const key = { kind: OVERNIGHT_KIND, scope: agentId, mode: "run" } as const;
-  const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
-  const { signal } = fence;
-  let claim: WorkClaim | undefined;
-  let priorStrikes = 0;
-
-  try {
-    const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
-    if (!run.claim) {
-      nextDueAt = run.dueAt;
-      return finishWith(run.status);
-    }
-    const held = claim = run.claim;
-    priorStrikes = run.strikes;
-    fence.startHeartbeat(held);
+  return withStewardRun(options, {
+    kind: OVERNIGHT_KIND, startedAt, onError: release,
+    onSkip(status, dueAt) { nextDueAt = dueAt; return finishWith(status); },
+  }, async (held, signal, stopHeartbeat) => {
+    const priorStrikes = held.strikes;
     ensureOvernightThinkingSchema(workStore.db);
     const db = workStore.db;
     const sinceMs = lookbackDays === 0 ? 0 : startedAt - lookbackDays * DAY_MS;
@@ -1243,7 +1232,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
 
     if (options.indexUnavailable) {
       result.errors.push("index_unavailable");
-      if (!result.postmortems.candidates) return release("failed", "index_unavailable");
+      if (!result.postmortems.candidates) return release(held, "failed", "index_unavailable");
     }
 
     /* ── One fenced publication ── */
@@ -1297,8 +1286,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
           pm.subjectId, pm.rootCause, pm.diagnosis, pm.recommendedFix, pm.confidence, pm.analyzedAtMs).changes);
       }
     });
-    claim = undefined;
-    fence.stopHeartbeat();
+    stopHeartbeat();
     nextDueAt = dueAt;
 
     // Append-only daily-log notes, after the shift is durable. `dailyLogChatTypes` + `dailyLogCorpora` only.
@@ -1315,21 +1303,16 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     const didWork = result.voltaire.investigated + result.voltaire.skippedUnchanged + result.postmortems.candidates +
       result.preAnswers.investigated + result.preAnswers.skippedFresh;
     return finishWith(didWork || result.errors.length ? "completed" : "empty");
-  } catch (error) {
-    if (options.signal?.aborted) return release("aborted");
-    return release("failed", fence.lost(error)
-      ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));
-  } finally { fence.stopHeartbeat(); }
+  });
 
-  function release(status: "aborted" | "failed", reason = "aborted"): OvernightThinkingPassResult {
+  function release(claim: StewardClaim | undefined, status: "aborted" | "failed", reason = "aborted"): OvernightThinkingPassResult {
     if (claim) {
       const didModelWork = usage !== undefined || result.voltaire.investigated > 0 || result.voltaire.compared > 0
         || result.preAnswers.investigated > 0;
       nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs,
-        maxRetryMs, priorStrikes,
+        maxRetryMs, priorStrikes: claim.strikes,
         // Persistent index startup failures also need backoff before any paid work.
         strikeableFailure: status === "failed" && reason !== "fence_lost" && (didModelWork || reason === "index_unavailable"), usage, now }) ?? nextDueAt;
-      claim = undefined;
     }
     // Nothing was published: report zero writes.
     result.voltaire.shifts = 0; result.voltaire.anchors = 0; result.voltaire.dailyLogNotes = 0;

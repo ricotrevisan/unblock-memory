@@ -8,7 +8,7 @@ import { setImmediate } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { openInsideOutStore, purgeInsideOutPerson } from "../src/inside-out-store.js";
 import {
-  getSubjectOutcomeStats, OUTCOME_LEDGER_KIND, OutcomeLedgerStore, runOutcomeLedgerPass,
+  OUTCOME_LEDGER_KIND, OutcomeLedgerStore, runOutcomeLedgerPass,
   summarizeOutcomeMetrics, type OutcomeLedgerPassOptions,
 } from "../src/outcome-ledger.js";
 import { PeopleStore } from "../src/people-store.js";
@@ -188,10 +188,6 @@ test("joins delivered memory, opened skills and People receipts; deduplicates tu
   assert.equal(summarizeOutcomeMetrics(db, { agentId, recipeHash: "trial-b", sinceMs: base + 200, untilMs: base + 201 }).totalOutcomes, 1);
   assert.equal(summarizeOutcomeMetrics(db, { agentId, untilMs: base }).shortfallsPer100Turns, null);
   assert.equal(summarizeOutcomeMetrics(db, { agentId: "other" }).totalOutcomes, 0);
-  assert.deepEqual(getSubjectOutcomeStats(db, { agentId, subjectKind: "memory_hit", subjectId: memory }),
-    { helped: 1, ignored: 1, hurt: 1, netScore: 0 });
-  assert.deepEqual(getSubjectOutcomeStats(db, { agentId, subjectKind: "person_whisper", subjectId: personId, sinceMs: base + 200 }),
-    { helped: 0, ignored: 1, hurt: 1, netScore: -1 });
   const unknown = db.prepare("SELECT id,verdict,signals_json FROM memory_outcomes WHERE evidence_turn_id='query:unknown'");
   const before = unknown.get();
   assert.equal(before?.verdict, "ignored");
@@ -285,7 +281,7 @@ test("disabled Response Audit (no cohort) never attaches historical audit rows",
   assert.equal(db.prepare("SELECT verdict FROM memory_outcomes").get()?.verdict, "hurt");
 });
 
-test("records a personal valence drop as telemetry without blaming the exposure for it", async t => {
+test("records raw Inside Out grades without recomputing personal baselines or blaming exposures", async t => {
   const { dbPath, db, run } = fixture(t);
   const memory = "qmd://memory/guide.md";
   writeRecallBatch(dbPath, [
@@ -312,11 +308,9 @@ test("records a personal valence drop as telemetry without blaming the exposure 
   // The drop is the human's own emotion (grief, bad news): the read memory still counts as used, never as hurt.
   assert.deepEqual(rows.map(row => [row.session_id, row.verdict]), [["blunt", "helped"], ["drop", "helped"]]);
   const [blunt, drop] = rows.map(row => JSON.parse(String(row.signals_json)));
-  assert.deepEqual([blunt.baselineCount, drop.baselineCount], [3, 3]);
-  assert.equal(blunt.sharpDrop, false, "blunt feedback near this person's usual tone is not a drop");
-  assert.equal(drop.sharpDrop, true);
-  assert.equal(drop.insideOutDelta, -1);
-  assert.ok(drop.insideOutDelta < 0);
+  for (const signals of [blunt, drop]) {
+    for (const key of ["baselineCount", "sharpDrop", "insideOutDelta"]) assert.equal(Object.hasOwn(signals, key), false);
+  }
   assert.equal(drop.insideOutValence, -0.5);
   assert.equal(drop.insideOutIntensity, null, "grades without an intensity answer stay unknown, not 0");
   assert.equal(drop.negative, false);
@@ -428,8 +422,6 @@ test("a sharp valence drop without a Response Audit shortfall is not hurt; a rep
   const rows = new Map(db.prepare("SELECT session_id,verdict,confidence,signals_json FROM memory_outcomes").all()
     .map(row => [String(row.session_id), { verdict: row.verdict, confidence: row.confidence, signals: JSON.parse(String(row.signals_json)) }]));
   const grief = rows.get("grief")!;
-  assert.equal(grief.signals.sharpDrop, true);
-  assert.ok(grief.signals.insideOutDelta < 0);
   assert.equal(grief.signals.insideOutValence, 0.05 - 0.95);
   assert.equal(grief.signals.insideOutIntensity, 3);
   assert.equal(grief.signals.negative, false);
@@ -439,11 +431,8 @@ test("a sharp valence drop without a Response Audit shortfall is not hurt; a rep
   assert.equal(reported.verdict, "hurt");
   assert.equal(reported.confidence, 0.9);
   assert.equal(reported.signals.reason, "reported_shortfall");
-  assert.equal(reported.signals.sharpDrop, false);
   const summary = summarizeOutcomeMetrics(db, { agentId });
   assert.equal(summary.shortfallsPer100Turns, 50, "only the audited shortfall turn counts; the grief turn does not");
-  assert.deepEqual(getSubjectOutcomeStats(db, { agentId, subjectKind: "memory_hit", subjectId: memory }),
-    { helped: 0, ignored: 1, hurt: 1, netScore: -1 });
 });
 
 test("legacy valence-drop hurt rows outside the rescan window are restated and stop counting as shortfalls", async t => {

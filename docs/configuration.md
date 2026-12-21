@@ -1323,10 +1323,10 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   skill and person whisper as `helped`, `ignored` or `hurt` from reads, skill opens
   and Response Audit outcomes, into `memory_outcomes`. Only an agent-attributed
   Response Audit `reported_shortfall` makes a turn negative (`hurt`, and
-  `shortfallsPer100Turns`). The human's Inside Out reply is recorded as telemetry
-  only (`insideOutDelta`, `insideOutValence`, `insideOutIntensity`, `baselineCount`,
-  `sharpDrop` in `signals_json`): grief, bad news or a crisis says nothing about
-  whether a recalled memory hurt. Rows that earlier versions marked `hurt` for a
+  `shortfallsPer100Turns`). The ledger records the reply's `insideOutValence` and
+  `insideOutIntensity` in `signals_json` for telemetry only. Inside Out computes
+  personal baselines. Older rows may also contain `insideOutDelta`, `baselineCount`
+  and `sharpDrop`. Rows that earlier versions marked `hurt` for a
   valence drop alone are restated idempotently on the next pass (`attributionRepair`).
   Memory candidates that were neither delivered nor read (`below_threshold`,
   `rank_limit`, `cooldown`, …) are not scored, so `whisperUsedRate` is used hits
@@ -1439,10 +1439,12 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
   Only prompts from `allowedChatTypes` are replayed or quoted. Identical inputs are
   never re-sent to the model (a description input is keyed on the live file and the
   skill's own missed/imprecise exposures, so new unrelated prompts never re-open it),
-  a replay lost to a scorer outage is retried on the next pass, and an operator
-  rejection is never re-raised. Catalog skills outside every configured `skills`
-  source are skipped before any model call, and without a `skills` corpus neither the
-  pass nor `--run` runs.
+  and an operator rejection is never re-raised. A deadline or scorer breaker
+  saves the draft and completed judgments. With unchanged examples and scorer
+  settings, the next pass resumes at the missing judgments. Three consecutive
+  interruptions with no progress suspend that replay until its inputs change.
+  Catalog skills outside every configured `skills` source are skipped before any
+  model call, and without a `skills` corpus neither the pass nor `--run` runs.
   `openclaw memory-steward skills --agent main [--status <status>] [--kind <kind>] [--limit <n>]`
   lists proposals read-only (`--run` runs one pass now).
   `memory-steward skill-review <id> [--agent main] --approve|--reject [--by <name>] [--note <text>]`
@@ -1583,7 +1585,7 @@ feature; set `steward.enabled: false` (or disable any sub-feature individually) 
 | `steward.skills.minRecallGainPp` / `maxFalseActivationPp` | `3` / `1` | `-100..100` percentage-point replay gates |
 | `steward.skills.maxCriticalRegressions` | `0` | `>= 0` previously-routed positives a candidate may lose |
 | `steward.skills.minPositivesEvaluated` / `minNegativesEvaluated` | `1` / `1` | `>= 0` successfully replayed positives / negatives before the recall / false-activation gates can pass; fewer (or fewer than `minSamplesPerSkill` evaluated in total) is `indeterminate`, never a vacuous pass (`0` = no minimum) |
-| `steward.skills.maxReplayFailureRate` | `0.25` | `0..1` share of replay examples whose scorer judgment may fail before the replay is `indeterminate:scorer_failures`; a scorer outage leaves the input unattempted so the next pass retries it (`1` = tolerate any) |
+| `steward.skills.maxReplayFailureRate` | `0.25` | `0..1` share of replay examples whose scorer judgment may fail before the replay is `indeterminate:scorer_failures`; interrupted replays resume subject to the stall limit above (`1` = tolerate any) |
 | `steward.skills.maxDescriptionsPerRun` / `maxPitfallsPerRun` / `maxNewSkillsPerRun` | `3` / `3` / `2` | `>= 0` model calls per phase per pass (`0` = unlimited) |
 | `steward.skills.maxReplayExamples` | `40` | `>= 0` positive + negative prompts replayed per candidate (`0` = unlimited) |
 | `steward.skills.replayConcurrency` | `4` | `>= 0` concurrent replay judgments (`0` = all at once) |

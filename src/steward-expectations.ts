@@ -15,14 +15,14 @@ import {
 import { nonBlank } from "./guards.js";
 import { inTransaction } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
-import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import { withStewardRun, type StewardClaim, classifyStewardFailure, createStewardBreaker, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 import { providerExceptionDetail, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import {
   budgetSequencePrefix, captureWindowStart, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA,
   parseTranscriptMessage, readActiveSessionWindows, readSessionCandidates, ROUTINE_PING, runStewardExcerptRead, UNSEEN_SEQUENCE,
   type ActiveSessionWindow, type PartialMessage, type StewardExcerptInput, type TranscriptRole,
 } from "./steward-transcript.js";
-import type { WorkClaim, WorkStore } from "./work-store.js";
+import { WorkFenceLostError, type WorkStore } from "./work-store.js";
 import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 
 /**
@@ -403,16 +403,9 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
     nonNegative(name, value, min);
   }
   const base = { sessions: 0, extracted: 0, swept: 0, resolved: 0 };
-  if (options.signal?.aborted) return { status: "aborted", ...base };
   const targetDueAt = startedAt + interval * 60_000;
   const baseRetryMs = Math.min(interval * 60_000, 15 * 60_000);
   const retryDueAt = () => now() + baseRetryMs;
-  let priorStrikes = 0;
-  const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
-  const key = { kind: EXPECTATIONS_KIND, scope: agentId, mode: "run" } as const;
-  const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
-  const { signal } = fence;
-  let claim: WorkClaim | undefined;
   let usage: StewardUsage | undefined, nextDueAt: number | undefined, deterministic: DeterministicSyncResult | undefined;
   const ttl = expectationTtl(options);
   const pendingThrough = new Map<string, number>();
@@ -426,16 +419,21 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
   const result = (outcome: PassOutcome): ExpectationsPassResult => ({ ...outcome, ...counts, ...(errors.length ? { errors } : {}),
     ...(deterministic ? { deterministic } : {}), ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}) });
 
-  try {
-    const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
-    if (!run.claim) {
-      nextDueAt = run.dueAt;
-      return result({ status: run.status });
-    }
-    priorStrikes = workStore.get(key.kind, key.scope)?.strikes ?? 0;
-    const held = claim = run.claim;
-    fence.startHeartbeat(held);
-
+  return withStewardRun(options, {
+    kind: EXPECTATIONS_KIND, startedAt,
+    onSkip(status, dueAt) { nextDueAt = dueAt; return result({ status }); },
+    onError(claim, status, reason, signal) {
+      // A worker/read failure can bypass both normal finalizers. Never write after losing the lease.
+      if (claim && deterministic && !expiryAttempted && !signal.aborted) {
+        try { workStore.withFence(claim, expire); }
+        catch (error) {
+          if (error instanceof WorkFenceLostError) return result({ status: "failed", reason: "fence_lost" });
+          errors.push(redactSecrets(String(error)));
+        }
+      }
+      return release(claim, status, reason);
+    },
+  }, async (held, signal, stopHeartbeat) => {
     // Retire unsafe audiences before extraction. Give pending evidence a chance to refresh stale rows before expiry.
     deterministic = workStore.withFence(held, db => {
       ensureExpectationsSchema(db);
@@ -452,8 +450,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
         expire(db);
         if (captured) workStore.stageArtifact(held, { stage: "watermark", artifactJson: JSON.stringify(captured), now: now() });
       });
-      claim = undefined;
-      fence.stopHeartbeat();
+      stopHeartbeat();
       nextDueAt = dueAt;
     };
 
@@ -535,7 +532,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
         })),
         sessions: promptSessions(bucket),
       }));
-      if (data === "aborted") return release("aborted");
+      if (data === "aborted") return release(held, "aborted");
       if ("failed" in data) {
         extractionFailed = true;
         modelError ??= data.failed;
@@ -558,13 +555,12 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
       const bucketPublished: ResolvedExpectation[] = [];
       workStore.withFence(held, db => {
         const at = now();
-        let changed = 0;
         for (const judgment of judgments) {
           if (judgment.status === "still_open") {
             if (touchExpectationEvidence(db, {
               id: judgment.item.id, agentId, evidenceAtMs: judgment.evidenceAtMs, nowMs: at,
               expectedRevision: judgment.item.revision,
-            })) { counts.swept++; changed++; }
+            })) counts.swept++;
             continue;
           }
           if (!resolveExpectation(db, {
@@ -575,7 +571,6 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
           })) continue;
           counts.swept++;
           counts.resolved++;
-          changed++;
           bucketPublished.push({ item: judgment.item, status: judgment.status, surprise: judgment.surpriseScore ?? 0 });
         }
         for (const item of extracted) {
@@ -589,7 +584,7 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
             evidence: { source: "session_steward", sessionRefs: item.sessionRefs, extractedAtMs: startedAt },
             nowMs: at,
           });
-          if (upsert.action !== "unchanged") { counts.extracted++; changed++; }
+          if (upsert.action !== "unchanged") counts.extracted++;
         }
         workStore.stageArtifact(held, { stage: "watermark", now: at, preserveStrikes: true, artifactJson: JSON.stringify({
           schemaVersion: 1, lastCapturedAtMs: watermark.lastCapturedAtMs, sessionMaxSeq,
@@ -625,29 +620,16 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
           workStore.stageArtifact(held, { stage: "watermark", artifactJson: nextArtifactJson, now: now(), preserveStrikes: true });
         }
       });
-      return release("failed", modelError, strikeableFailure);
+      return release(held, "failed", modelError, strikeableFailure);
     }
     finish(captured, yielded ? retryDueAt() : targetDueAt);
     return result({ status: !excerpts.length || (yielded && processedBuckets === 0) ? "empty" : "completed" });
-  } catch (error) {
-    if (options.signal?.aborted) return release("aborted");
-    // A worker/read failure can bypass both normal finalizers. Never write after losing the lease.
-    if (claim && deterministic && !expiryAttempted && !signal.aborted && !fence.lost(error)) {
-      try { workStore.withFence(claim, expire); }
-      catch (expiryError) {
-        if (fence.lost(expiryError)) return release("failed", "fence_lost");
-        errors.push(redactSecrets(String(expiryError)));
-      }
-    }
-    return release("failed", fence.lost(error)
-      ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));
-  } finally { fence.stopHeartbeat(); }
+  });
 
-  function release(status: "aborted" | "failed", reason = "aborted", strikeable?: boolean): ExpectationsPassResult {
+  function release(claim: StewardClaim | undefined, status: "aborted" | "failed", reason = "aborted", strikeable?: boolean): ExpectationsPassResult {
     if (claim) {
       nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs: baseRetryMs,
-        priorStrikes, ...(strikeable === undefined ? {} : { strikeableFailure: strikeable }), usage, now }) ?? nextDueAt;
-      claim = undefined;
+        priorStrikes: claim.strikes, ...(strikeable === undefined ? {} : { strikeableFailure: strikeable }), usage, now }) ?? nextDueAt;
     }
     return result(status === "aborted" ? { status } : { status, reason });
   }

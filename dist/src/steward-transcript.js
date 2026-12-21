@@ -125,22 +125,17 @@ export function readActiveSessionWindows(options, empty, read, missing = empty, 
         COALESCE(w.channel, c.channel) AS provider,
         COALESCE(w.account_id, c.account_id) AS accountId, COALESCE(c.native_direct_user_id, c.peer_id) AS senderId,
         (${pooled.join(" OR ") || "0"}) AS pooled` : "";
-        const rewrites = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transcript_rewrite_watermarks'").get();
         const sessions = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey, w.chat_type AS chatType,
-        c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId${identity},
-        ${rewrites ? "COALESCE(r.generation, '')" : "''"} AS rewriteGeneration
+        c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId${identity}
       FROM session_windows w
       LEFT JOIN conversations c ON c.conversation_id = w.primary_conversation_id
-      ${rewrites ? "LEFT JOIN transcript_rewrite_watermarks r ON r.session_id = w.session_id" : ""}
       WHERE w.chat_type IN (${placeholders}) AND (c.kind IS NULL OR c.kind IN (${placeholders}))`)
             .iterate(...chatTypes, ...chatTypes);
         const owed = owedActivityProbe(db);
         const cursor = new Map(Object.entries(options.cursor ?? {}));
         const windows = [];
-        const generations = new Map();
-        for (const { rewriteGeneration, ...session } of sessions) {
+        for (const session of sessions) {
             const sessionId = String(session.sessionId);
-            generations.set(sessionId, String(rewriteGeneration));
             if (options.skipSessionKey?.(String(session.sessionKey ?? "")))
                 continue;
             const cursorSeq = cursor.get(sessionId);
@@ -150,14 +145,14 @@ export function readActiveSessionWindows(options, empty, read, missing = empty, 
                 windows.push({ ...session, ...activity });
         }
         windows.sort((a, b) => a.latestAt - b.latestAt || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
-        return read(windows, reader, generations);
+        return read(windows, reader);
     }
     finally {
         db.close();
     }
 }
 function readOodaWindows(ooda, options, read, missing) {
-    const branches = new Map(), generations = new Map();
+    const branches = new Map();
     const windows = [];
     for (const session of ooda.listSessions()) {
         // Canonical lanes are more reliable than host-specific automation session key patterns.
@@ -170,7 +165,6 @@ function readOodaWindows(ooda, options, read, missing) {
         const c = branch.conversation, chatType = c.chatType;
         if (chatType === "internal" || (options.excludeChatTypes ?? ["direct"]).includes(chatType))
             continue;
-        generations.set(sessionId, branch.rewriteGeneration);
         const seen = Object.hasOwn(options.cursor ?? {}, sessionId) ? options.cursor[sessionId] : UNSEEN_SEQUENCE;
         if (branch.maxSeq <= seen)
             continue;
@@ -199,7 +193,7 @@ function readOodaWindows(ooda, options, read, missing) {
                     eventJson: JSON.stringify(oodaTranscriptEvent(event, branch.conversation)) }) === false ? false : undefined;
             }, { ...limits, from: options.from, through: options.to, maxSeq: latestSeq, keepUserContext: true });
             return { kind };
-        } }, generations);
+        } });
 }
 /** Every spawned transcript worker until its thread has actually exited (including ones terminated after abort). */
 const liveWorkers = new Set();

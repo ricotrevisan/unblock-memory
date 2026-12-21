@@ -417,7 +417,6 @@ export function createStewardRuntime(api, options) {
                     maxRowsPerPass: outcomeLedger.maxRowsPerPass, publicationChunkSize: outcomeLedger.publicationChunkSize,
                     matchWindowMs: outcomeLedger.matchWindowMs, retentionDays: outcomeLedger.retentionDays,
                     ...(outcomeLedger.lateEvidenceRescanMs === undefined ? {} : { lateEvidenceRescanMs: outcomeLedger.lateEvidenceRescanMs }),
-                    ...(options.pluginConfig ? { baselineMinInteractions: options.pluginConfig.insideOut.baselineMinInteractions } : {}),
                     ...(outcomeCohort ? { responseCohort: outcomeCohort } : {}),
                 }));
             case EXPECTATIONS_KIND:

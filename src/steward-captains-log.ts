@@ -15,7 +15,7 @@ import { conversationAudienceKey, directAudienceKey, redactSecrets, type Expecta
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { waitForPublicationLock } from "./skill-proposals-store.js";
-import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt,
+import { withStewardRun, type StewardClaim, classifyStewardFailure, createStewardBreaker, mergeCompletionUsage, releaseScheduledAttempt,
   scheduledRetryDueAt } from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import {
@@ -23,7 +23,7 @@ import {
   parseTranscriptMessage, readActiveSessionWindows, readSessionCandidates, ROUTINE_PING, runStewardExcerptRead, UNSEEN_SEQUENCE,
   type ActiveSessionWindow, type PartialMessage, type StewardExcerptInput, type TranscriptRole,
 } from "./steward-transcript.js";
-import type { WorkClaim, WorkStore } from "./work-store.js";
+import type { WorkStore } from "./work-store.js";
 import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 
 export const CAPTAINS_LOG_KIND = "captains_log";
@@ -396,7 +396,6 @@ function readDaily(path: string): string {
 
 function appendDaily(workspaceDir: string, expectedPath: string, markdown: string, receipt: PendingAppend,
   verifyFence: () => void): void {
-  if (dailyPath(workspaceDir, receipt.day) !== expectedPath) throw new Error("Captain's Log workspace changed during completion");
   mkdirSync(dirname(expectedPath), { recursive: true });
   if (dailyPath(workspaceDir, receipt.day) !== expectedPath) throw new Error("Captain's Log workspace changed before append");
   withDailyFile(expectedPath, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT, fd => {
@@ -561,21 +560,12 @@ function sectionMatches(log: string, digest: string, chars: number): number {
   return matches;
 }
 
-function recoverWatermark(workspaceDir: string, artifactJson: string | null): {
-  watermark: CaptainsLogWatermark; pending: boolean; recovered?: PendingAppend;
-} {
-  if (artifactJson === null) return { watermark: { schemaVersion: 1, lastCapturedAtMs: 0, sessionMaxSeq: {} }, pending: false };
+function readArtifact(artifactJson: string | null): Static<typeof ARTIFACT> {
+  if (artifactJson === null) return { schemaVersion: 1, lastCapturedAtMs: 0, sessionMaxSeq: {} };
   const data: unknown = clampNegativeTimes(JSON.parse(artifactJson));
   if (!Value.Check(ARTIFACT, data)) throw new Error("Invalid Captain's Log watermark");
-  const { pendingAppend, ...watermark } = data;
-  if (pendingAppend) {
-    const log = readDaily(dailyPath(workspaceDir, pendingAppend.day));
-    if (sectionMatches(log, pendingAppend.hash, pendingAppend.sectionChars) > pendingAppend.priorMatches) {
-      return { pending: true, recovered: pendingAppend,
-        watermark: applyCapture(watermark, pendingAppend, pendingAppend.hash) };
-    }
-  }
-  return { watermark, pending: Boolean(pendingAppend) };
+  const { lastEntryHash: _legacy, ...artifact } = data;
+  return artifact;
 }
 
 /** Older builds could persist a negative (pre-epoch) capture time; recover it as `0` (= the epoch) instead of failing. */
@@ -607,7 +597,7 @@ function captureOf(read: CaptainsLogExcerptRead, startedAt: number): Capture {
     ...(Object.keys(sessionPartial).length ? { sessionPartial } : {}) };
 }
 
-function applyCapture(watermark: CaptainsLogWatermark, capture: Capture, lastEntryHash = watermark.lastEntryHash): CaptainsLogWatermark {
+function applyCapture(watermark: CaptainsLogWatermark, capture: Capture): CaptainsLogWatermark {
   const sessionMaxSeq = { ...watermark.sessionMaxSeq, ...capture.sessionMaxSeq };
   // A session read this pass replaces its partial; a partial its sequence has passed is spent.
   const partials = Object.entries({ ...watermark.sessionPartial }).filter(([id, partial]) =>
@@ -616,7 +606,7 @@ function applyCapture(watermark: CaptainsLogWatermark, capture: Capture, lastEnt
   // A completed read covered any window a missing source held (`resumeAtMs`), so the hold is spent.
   const { sessionPartial: _previous, resumeAtMs: _held, ...rest } = watermark;
   return { ...rest, lastCapturedAtMs: capture.resumeAtMs ?? Math.max(capture.capturedAtMs, watermark.lastCapturedAtMs), sessionMaxSeq,
-    ...(partials.length ? { sessionPartial: Object.fromEntries(partials) } : {}), ...(lastEntryHash ? { lastEntryHash } : {}) };
+    ...(partials.length ? { sessionPartial: Object.fromEntries(partials) } : {}) };
 }
 
 /** Scheduled pass (or read-only preview). Only a live WorkStore attempt may append or move the watermark. */
@@ -641,39 +631,35 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
   // A transient failure retries sooner than a full interval; its window is caught up from the watermark.
   const baseRetryMs = Math.min(interval * 60_000, 15 * 60_000);
   const retryDueAt = () => now() + baseRetryMs;
-  let priorStrikes = 0;
-  const leaseMs = options.leaseMs ?? DEFAULTS.steward.leaseMs;
-  const key = { kind: CAPTAINS_LOG_KIND, scope: agentId, mode: "run" } as const;
-  let claim: WorkClaim | undefined;
-  const fence = workStore && !dryRun ? createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now }) : undefined;
-  const signal = fence?.signal ?? options.signal ?? new AbortController().signal;
   let sessions = 0, usage: StewardUsage | undefined, nextDueAt: number | undefined, distillationError: string | undefined;
   const recoveredEntryIds: string[] = [], errors: string[] = [];
   const result = (outcome: PassOutcome): CaptainsLogPassResult =>
     ({ sessions, ...(errors.length ? { errors } : {}), ...(usage ? { usage } : {}), ...(nextDueAt !== undefined ? { nextDueAt } : {}),
       ...(distillationError && outcome.status !== "failed" && outcome.status !== "aborted" ? { distillationError } : {}),
       ...(recoveredEntryIds.length ? { recoveredEntryIds } : {}), ...outcome });
-  /** Claims the row (enqueueing it if absent); a miss records when it is next due. */
-  const acquire = (workStore: WorkStore, at: number) => {
-    const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: at, ignoreDueAt: options.ignoreDueAt });
-    if (!run.claim) nextDueAt = run.dueAt;
-    return run;
-  };
-  try {
-    if (workStore && !dryRun) {
-      const run = acquire(workStore, startedAt);
-      if (!run.claim) return result({ status: run.status });
-      claim = run.claim;
-      priorStrikes = workStore.get(key.kind, key.scope)?.strikes ?? 0;
-      fence?.startHeartbeat(claim);
-      ensureCaptainsLogSchema(workStore.db);
+  if (dryRun) {
+    try { return await capture(undefined, options.signal ?? new AbortController().signal); }
+    catch (error) {
+      return options.signal?.aborted ? result({ status: "aborted" })
+        : result({ status: "failed", reason: redactSecrets(error instanceof Error ? error.message : String(error)) });
     }
+  }
+  return runAt(workStore, startedAt);
 
-    const readWatermark = () => {
-      const preview = dryRun && db && tableExists(db, "work_items")
-        ? db.prepare("SELECT artifact_json FROM work_items WHERE kind=? AND scope=?").get(key.kind, key.scope)?.artifact_json : null;
-      return recoverWatermark(workspaceDir, claim?.artifactJson ?? (typeof preview === "string" ? preview : null));
-    };
+  function runAt(store: WorkStore, at: number): Promise<CaptainsLogPassResult> {
+    return withStewardRun({ ...options, workStore: store }, {
+      kind: CAPTAINS_LOG_KIND, startedAt: at,
+      onError: (claim, status, reason) => release(claim, status, reason),
+      onSkip(status, dueAt) { nextDueAt = dueAt; return result({ status }); },
+    }, capture);
+  }
+
+  async function capture(claim: StewardClaim | undefined, signal: AbortSignal, stopHeartbeat?: () => void): Promise<CaptainsLogPassResult> {
+    if (claim && workStore) ensureCaptainsLogSchema(workStore.db);
+    const priorStrikes = claim?.strikes ?? 0;
+    const preview = dryRun && db && tableExists(db, "work_items")
+      ? db.prepare("SELECT artifact_json FROM work_items WHERE kind=? AND scope=?").get(CAPTAINS_LOG_KIND, agentId)?.artifact_json : null;
+    let { pendingAppend, ...watermark } = readArtifact(claim?.artifactJson ?? (typeof preview === "string" ? preview : null));
     const usageJson = () => usage ? JSON.stringify(usage) : undefined;
     const finish = (captured?: CaptainsLogWatermark, publish?: (db: DatabaseSync) => void, dueAt = targetDueAt, strikes = 0) => {
       signal.throwIfAborted();
@@ -683,32 +669,27 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
         publish?.(db);
         if (captured) workStore.stageArtifact(held, { stage: "watermark", artifactJson: JSON.stringify(captured), preserveStrikes: true, now: now() });
       });
-      claim = undefined;
-      fence?.stopHeartbeat();
+      stopHeartbeat?.();
       nextDueAt = dueAt;
     };
     const lockPath = join(realpathSync(workspaceDir), ".unblock-memory-captains-log.lock");
-    let snapshot: ReturnType<typeof readWatermark>;
-    const recover = claim ? await waitForPublicationLock(lockPath, signal) : undefined;
-    try {
-      snapshot = readWatermark();
-      while (workStore && claim && snapshot.recovered) {
-        // Commit the recovered rows before a fresh receipt can replace their only durable copy.
-        const { watermark, recovered } = snapshot;
-        // The previous attempt may have stopped after writing bytes but before its fsync.
-        withDailyFile(dailyPath(workspaceDir, recovered.day), constants.O_RDWR, fsyncSync);
-        const at = now();
-        finish(watermark, db => persistEntries(db, agentId, recovered), at);
-        recoveredEntryIds.push(...(recovered.entries ?? []).map((_, ordinal) => entryId(agentId, recovered, ordinal)));
-        const run = acquire(workStore, at);
-        if (!run.claim) return result({ status: run.status });
-        claim = run.claim;
-        fence?.startHeartbeat(claim);
-        snapshot = readWatermark();
-      }
-    } finally { recover?.(); }
-
-    const { watermark, pending } = snapshot;
+    if (pendingAppend) {
+      const unlock = claim ? await waitForPublicationLock(lockPath, signal) : undefined;
+      try {
+        const file = dailyPath(workspaceDir, pendingAppend.day);
+        if (sectionMatches(readDaily(file), pendingAppend.hash, pendingAppend.sectionChars) > pendingAppend.priorMatches) {
+          watermark = applyCapture(watermark, pendingAppend);
+          if (claim && workStore) {
+            // Fsync and commit recovered rows before a fresh receipt can replace their only durable copy.
+            withDailyFile(file, constants.O_RDWR, fsyncSync);
+            const at = now();
+            finish(watermark, db => persistEntries(db, agentId, pendingAppend), at);
+            recoveredEntryIds.push(...(pendingAppend.entries ?? []).map((_, ordinal) => entryId(agentId, pendingAppend, ordinal)));
+            return runAt(workStore, at);
+          }
+        }
+      } finally { unlock?.(); }
+    }
     // Catch up from the last capture after a failed pass or downtime instead of dropping that activity.
     // `lookbackMinutes: 0` = all history; never negative, and a source-unavailable hold (`resumeAtMs`) still opens it.
     const windowStart = captureWindowStart(startedAt, lookback, watermark);
@@ -727,13 +708,12 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       const { resumeAtMs: held, ...released } = watermark;
       finish(read.sourceUnavailable ? { ...watermark, resumeAtMs: Math.min(held ?? windowStart, windowStart) }
         : read.resumeAtMs !== undefined ? applyCapture(watermark, captureOf(read, startedAt))
-        : pending || held !== undefined ? released : undefined);
+        : pendingAppend || held !== undefined ? released : undefined);
       return result({ status: "empty" });
     }
 
     const stamp = dailyStamp(startedAt, resolveTimezone(options.timezone?.trim()));
     const filePath = dailyPath(workspaceDir, stamp.day);
-    const rawExisting = readDaily(filePath);
     const maxExisting = options.maxExistingLogChars ?? 0;
     const directOptIn = !(options.excludeChatTypes ?? ["direct"]).includes("direct");
     const groups = new Map<string | undefined, CaptainsLogExcerpt[]>();
@@ -762,7 +742,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       // can still enter the daily file, but cannot feed any expectation mirror or decision.
       let existing = redactSecrets(audienceKey ? (db ? listCaptainsLogEntries(db, { agentId, day: stamp.day, audienceKey }) : [])
         .sort((a, b) => a.capturedAtMs - b.capturedAtMs || a.ordinal - b.ordinal)
-        .map(({ topic, summary }) => `${topic}: ${summary}`).join("\n") : rawExisting);
+        .map(({ topic, summary }) => `${topic}: ${summary}`).join("\n") : readDaily(filePath));
       if (maxExisting > 0 && existing.length > maxExisting) existing = existing.slice(-maxExisting).replace(/^[\uDC00-\uDFFF]/u, "");
       const prompt = JSON.stringify({ existingDailyLog: existing, sessions: bucket.map(({ chatType, channel, messages }, i) =>
         ({ ref: `s${i + 1}`, chatType, ...(channel ? { channel } : {}), messages: messages.map(promptMessage) })) });
@@ -778,7 +758,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
         if (!completion.ok) {
           const failure = classifyStewardFailure(completion.code, completion.error);
           if (failure.kind === "aborted") {
-            if (!completed.length) return release("aborted");
+            if (!completed.length) return release(claim, "aborted");
             distillationError ??= completion.code;
             break;
           }
@@ -811,7 +791,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
     }
 
     if (distillationError && !completed.length) {
-      return release(distillationError === "aborted" ? "aborted" : "failed", distillationError, strikeableFailure);
+      return release(claim, distillationError === "aborted" ? "aborted" : "failed", distillationError, strikeableFailure);
     }
     if (yielded && !completed.length) {
       finish(undefined, undefined, retryDueAt());
@@ -835,7 +815,7 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
       const digest = hash(JSON.stringify([agentId, stamp.day, startedAt, entries.map(e => [e.audienceKey ?? "", e.topic, e.summary])]));
       const receipt: PendingAppend = { day: stamp.day, hash: digest, sectionChars: 1, priorMatches: 0, ...capture, entries };
       let published: CapturedEntry[] = [];
-      finish(applyCapture(watermark, receipt, digest), db => { published = persistEntries(db, agentId, receipt); }, dueAt, nextStrikes);
+      finish(applyCapture(watermark, receipt), db => { published = persistEntries(db, agentId, receipt); }, dueAt, nextStrikes);
       return result({ status: "appended", filePath, markdown: "", sectionHash: digest, capturedAtMs: startedAt,
         entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });
     }
@@ -847,31 +827,29 @@ export async function runCaptainsLogPass(options: CaptainsLogPassOptions): Promi
     // Files and SQLite cannot commit atomically together. Stage the fingerprint and redacted ledger delta
     // before appending so the exact Markdown section can prove which entries and sequences to commit on retry.
     const digest = hash(section);
-    const receipt: PendingAppend = { day: stamp.day, hash: digest, sectionChars: section.length,
-      priorMatches: sectionMatches(rawExisting, digest, section.length),
-      ...capture, entries };
     signal.throwIfAborted();
     const held = claim;
     let published: CapturedEntry[] = [];
     const releaseAppend = await waitForPublicationLock(lockPath, signal);
+    let receipt: PendingAppend;
     try {
+      if (dailyPath(workspaceDir, stamp.day) !== filePath) throw new Error("Captain's Log workspace changed during completion");
+      receipt = { day: stamp.day, hash: digest, sectionChars: section.length,
+        priorMatches: sectionMatches(readDaily(filePath), digest, section.length), ...capture, entries };
       workStore.stageArtifact(held, { stage: "pending_append", artifactJson: JSON.stringify({ ...watermark, pendingAppend: receipt }), now: now() });
       // Successors cannot recover or replace the staged receipt while this writer finishes the file.
       appendDaily(workspaceDir, filePath, markdown, receipt, () => workStore.withFence(held, () => signal.throwIfAborted()));
-      finish(applyCapture(watermark, receipt, receipt.hash), db => { published = persistEntries(db, agentId, receipt); }, dueAt, nextStrikes);
+      finish(applyCapture(watermark, receipt), db => { published = persistEntries(db, agentId, receipt); }, dueAt, nextStrikes);
     } finally { releaseAppend(); }
     return result({ status: "appended", filePath, markdown, sectionHash: digest, capturedAtMs: startedAt,
       // Grade payloads stay in the private ledger; the CLI result carries only the scalar scores.
       entries: published.map(({ salienceSignals: _signals, ...entry }, ordinal) => ({ ...entry, id: entryId(agentId, receipt, ordinal) })) });
-  } catch (error) {
-    return options.signal?.aborted ? release("aborted") : release("failed", fence?.lost(error)
-      ? "fence_lost" : redactSecrets(error instanceof Error ? error.message : String(error)));
-  } finally { fence?.stopHeartbeat(); }
+  }
 
-  function release(status: "aborted" | "failed", reason = "aborted", strikeable?: boolean): CaptainsLogPassResult {
+  function release(claim: StewardClaim | undefined, status: "aborted" | "failed", reason = "aborted", strikeable?: boolean): CaptainsLogPassResult {
     if (claim && workStore) {
       nextDueAt = releaseScheduledAttempt(workStore, claim, {
-        status, reason, targetDueAt, retryMs: baseRetryMs, priorStrikes,
+        status, reason, targetDueAt, retryMs: baseRetryMs, priorStrikes: claim.strikes,
         ...(strikeable === undefined ? {} : { strikeableFailure: strikeable }), usage, now,
       })
         ?? nextDueAt;

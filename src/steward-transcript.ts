@@ -72,9 +72,6 @@ export type ActiveSessionWindow = {
   provider?: unknown; accountId?: unknown; senderId?: unknown; pooled?: number;
 };
 
-/** Each listed session's transcript rewrite generation (`transcript_rewrite_watermarks.generation`, `""` when unset). */
-type SessionGenerations = ReadonlyMap<string, string>;
-
 /** A session's owed in-window activity past `seen`: what a pass must still judge (or hold capture time for). */
 type OwedActivity = { latestSeq: number; latestAt: number; earliestAt: number };
 
@@ -156,11 +153,11 @@ type WindowReader = Pick<AgentTranscriptReader, "forEachActiveEvent">;
 type WindowOptions = {
   databasePath: string; agentId: string; excludeChatTypes?: readonly ChatType[]; from: number; to: number; identity?: boolean;
   cursor?: Readonly<Record<string, number>>;
-  /** Optional pass-specific key predicate skipped after recording `generations` and before probing `owed()`. */
+  /** Optional pass-specific key predicate evaluated before probing `owed()`. */
   skipSessionKey?: (sessionKey: string) => boolean;
 };
 export function readActiveSessionWindows<T>(options: WindowOptions, empty: T,
-  read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T,
+  read: (windows: readonly ActiveSessionWindow[], reader: WindowReader) => T,
   missing: T = empty, ooda?: OodaTranscriptSource): T {
   if (ooda) return readOodaWindows(ooda, options, read, missing);
   const excluded = options.excludeChatTypes ?? ["direct"];
@@ -185,22 +182,17 @@ export function readActiveSessionWindows<T>(options: WindowOptions, empty: T,
         COALESCE(w.channel, c.channel) AS provider,
         COALESCE(w.account_id, c.account_id) AS accountId, COALESCE(c.native_direct_user_id, c.peer_id) AS senderId,
         (${pooled.join(" OR ") || "0"}) AS pooled` : "";
-    const rewrites = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transcript_rewrite_watermarks'").get();
     const sessions = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey, w.chat_type AS chatType,
-        c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId${identity},
-        ${rewrites ? "COALESCE(r.generation, '')" : "''"} AS rewriteGeneration
+        c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId${identity}
       FROM session_windows w
       LEFT JOIN conversations c ON c.conversation_id = w.primary_conversation_id
-      ${rewrites ? "LEFT JOIN transcript_rewrite_watermarks r ON r.session_id = w.session_id" : ""}
       WHERE w.chat_type IN (${placeholders}) AND (c.kind IS NULL OR c.kind IN (${placeholders}))`)
       .iterate(...chatTypes, ...chatTypes);
     const owed = owedActivityProbe(db);
     const cursor = new Map(Object.entries(options.cursor ?? {}));
     const windows: ActiveSessionWindow[] = [];
-    const generations = new Map<string, string>();
-    for (const { rewriteGeneration, ...session } of sessions) {
+    for (const session of sessions) {
       const sessionId = String(session.sessionId);
-      generations.set(sessionId, String(rewriteGeneration));
       if (options.skipSessionKey?.(String(session.sessionKey ?? ""))) continue;
       const cursorSeq = cursor.get(sessionId);
       const seen = typeof cursorSeq === "number" && Number.isFinite(cursorSeq) ? cursorSeq : UNSEEN_SEQUENCE;
@@ -208,13 +200,13 @@ export function readActiveSessionWindows<T>(options: WindowOptions, empty: T,
       if (activity) windows.push({ ...session, ...activity } as unknown as ActiveSessionWindow);
     }
     windows.sort((a, b) => a.latestAt - b.latestAt || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
-    return read(windows, reader, generations);
+    return read(windows, reader);
   } finally { db.close(); }
 }
 
 function readOodaWindows<T>(ooda: OodaTranscriptSource, options: WindowOptions,
-  read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T, missing: T): T {
-  const branches = new Map<string, { branch: OodaBranch; latestSeq: number }>(), generations = new Map<string, string>();
+  read: (windows: readonly ActiveSessionWindow[], reader: WindowReader) => T, missing: T): T {
+  const branches = new Map<string, { branch: OodaBranch; latestSeq: number }>();
   const windows: ActiveSessionWindow[] = [];
   for (const session of ooda.listSessions()) {
     // Canonical lanes are more reliable than host-specific automation session key patterns.
@@ -224,7 +216,6 @@ function readOodaWindows<T>(ooda: OodaTranscriptSource, options: WindowOptions,
     const { sessionId, sessionKey } = session;
     const c = branch.conversation, chatType = c.chatType;
     if (chatType === "internal" || (options.excludeChatTypes ?? ["direct"]).includes(chatType)) continue;
-    generations.set(sessionId, branch.rewriteGeneration);
     const seen = Object.hasOwn(options.cursor ?? {}, sessionId) ? options.cursor![sessionId]! : UNSEEN_SEQUENCE;
     if (branch.maxSeq <= seen) continue;
     const activity = ooda.windowActivity(branch, seen, options.from, options.to);
@@ -248,7 +239,7 @@ function readOodaWindows<T>(ooda: OodaTranscriptSource, options: WindowOptions,
         eventJson: JSON.stringify(oodaTranscriptEvent(event, branch.conversation)) }) === false ? false : undefined;
     }, { ...limits, from: options.from, through: options.to, maxSeq: latestSeq, keepUserContext: true });
     return { kind };
-  } }, generations);
+  } });
 }
 
 /** Plain, structured-cloneable inputs of a pass's excerpt read (no runner, store or signal). */
@@ -260,8 +251,6 @@ export type StewardExcerptInput = {
   partial?: Readonly<Record<string, PartialMessage>>;
   /** `0` = unlimited. */
   maxSessions: number; maxCharsPerSession: number;
-  /** Report rewrite generations (Expectations sweep pages): for these sessions and every session this read consumed. */
-  watchGenerations?: readonly string[];
 };
 export type StewardExcerptPass = "captains-log" | "expectations";
 export type TranscriptWorkerJob = { pass: StewardExcerptPass; input: StewardExcerptInput };

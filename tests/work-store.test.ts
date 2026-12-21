@@ -3,6 +3,7 @@ import test from "node:test";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { openMemoryDatabase } from "../src/memory-database.js";
+import { withStewardRun } from "../src/steward-pass.js";
 import { WorkFenceLostError, WorkStore, isSqliteBusy, startWorkHeartbeat, type WorkClaim } from "../src/work-store.js";
 import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 import { tempDir, type AfterContext } from "./helpers/temp-dir.js";
@@ -347,6 +348,45 @@ test("interruptOwner only releases the stopping owner's running rows, synchronou
   assert.deepEqual(store.list(KIND).map(r => [r.scope, r.status, r.strikes, r.owner]),
     [["a", "staged", 0, null], ["b", "pending", 0, null], ["c", "running", 0, "gw-2"]]);
   assert.equal(store.interruptOwner("gw-1", 6), 0, "idempotent");
+});
+
+test("withStewardRun skips before enqueue, reports lease and due misses, and stops renewing after exit", async t => {
+  const workStore = new WorkStore(await storePath(t));
+  t.after(() => workStore.close());
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const renew = t.mock.method(workStore, "renew");
+  const options = { workStore, agentId: "main", owner: "first", leaseMs: 30, now: () => 110 };
+  const pass = { kind: "scheduled", startedAt: 100, recipeHash: "v1",
+    onSkip: (status: string, dueAt?: number, owner?: string) => [status, dueAt, owner].join("/"),
+    onError: (_claim: unknown, status: string, reason: string) => [status, reason].join("/") };
+  const skipped = async () => "unexpected work";
+  assert.equal(await withStewardRun({ ...options, signal: AbortSignal.abort() }, pass, skipped), "aborted/aborted");
+  assert.deepEqual(workStore.list(), []);
+  const result = await withStewardRun(options, pass, async (claim, signal) => {
+    assert.equal(claim.recipeHash, "v1");
+    t.mock.timers.tick(10);
+    assert.equal(workStore.get(pass.kind, "main")?.leaseUntil, 140);
+    assert.equal(signal.aborted, false);
+    const other = { ...options, owner: "second", ignoreDueAt: true };
+    assert.equal(await withStewardRun(other, pass, skipped), "already_running/0/first");
+    workStore.commitWithDomain(claim, { nextDueAt: 150, now: 110 }, () => {});
+    return "committed";
+  });
+  assert.equal(result, "committed");
+  assert.equal(await withStewardRun(options, pass, skipped), "not_due/150/");
+  t.mock.timers.tick(30);
+  assert.equal(renew.mock.callCount(), 1);
+  const lost = await withStewardRun(options, { ...pass, recipeHash: "v2" }, async (_, signal) => {
+    workStore.interruptOwner("first", 110);
+    assert.ok(workStore.claim({ kind: pass.kind, owner: "second", leaseMs: 30, now: 110 }));
+    t.mock.timers.tick(10);
+    assert.ok(signal.reason instanceof WorkFenceLostError);
+    throw new Error("wrapped by worker");
+  });
+  assert.equal(lost, "failed/fence_lost");
+  assert.equal(workStore.get(pass.kind, "main")?.owner, "second");
+  t.mock.timers.tick(30);
+  assert.equal(renew.mock.callCount(), 2);
 });
 
 test("heartbeat renews, skips SQLITE_BUSY beats without losing the fence, and reports fence loss exactly once", async t => {

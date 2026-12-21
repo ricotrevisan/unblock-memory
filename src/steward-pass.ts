@@ -1,57 +1,48 @@
 import { DEFAULTS } from "./defaults.js";
+import { redactSecrets } from "./expectations-store.js";
 import { isProviderWideFailure, type StewardErrorCode, type StewardUsage } from "./steward-runner.js";
-import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkHeartbeat, type WorkMode, type WorkStore } from "./work-store.js";
+import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkHeartbeat, type WorkStore } from "./work-store.js";
 
 // Loaded by plain-Node workers and offline tools (`memory-steward overnight`): keep this module free of `openclaw`.
 
-/**
- * Lease mechanics shared by the fenced Steward passes. Acquisition, publication and each pass's retry/abort precedence
- * stay with the pass.
- */
+export type StewardClaim = NonNullable<ReturnType<WorkStore["claim"]>>;
 
-/**
- * One pass's fence. `signal` aborts on the caller's signal, or once the heartbeat loses (or fails to renew) the lease.
- * One heartbeat at a time: `startHeartbeat` arms it for a (re)acquired claim.
- */
-export type StewardFence = {
-  readonly signal: AbortSignal;
-  startHeartbeat(claim: WorkClaim): void;
-  stopHeartbeat(): void;
-  /** `error`, or the reason the heartbeat aborted the fence with, is a lost lease. */
-  lost(error: unknown): boolean;
-};
-
-export function createStewardFence(workStore: WorkStore, options: {
-  signal?: AbortSignal; leaseMs: number; heartbeatMs?: number; now: () => number;
-}): StewardFence {
+/** Own the lease only. The pass decides what to publish, how to release failures and what to report. */
+export async function withStewardRun<T>(options: {
+  workStore: WorkStore; agentId: string; owner: string; signal?: AbortSignal; ignoreDueAt?: boolean;
+  leaseMs?: number; heartbeatMs?: number; now?: () => number;
+}, pass: {
+  kind: string; startedAt: number; recipeHash?: string;
+  onSkip(status: "already_running" | "not_due", nextDueAt?: number, claimedBy?: string): T;
+  onError(claim: StewardClaim | undefined, status: "failed" | "aborted", reason: string, signal: AbortSignal): T;
+}, run: (claim: StewardClaim, signal: AbortSignal, stopHeartbeat: () => void) => Promise<T>): Promise<T> {
+  const { workStore, owner, leaseMs = DEFAULTS.steward.leaseMs, ignoreDueAt, now = Date.now } = options;
+  const { kind, startedAt, recipeHash } = pass;
+  const key = { kind, scope: options.agentId, mode: "run" } as const;
   const fence = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, fence.signal]) : fence.signal;
-  let heartbeat: WorkHeartbeat | undefined;
-  return {
-    signal,
-    startHeartbeat(claim) {
-      heartbeat = startWorkHeartbeat(workStore, claim, {
-        intervalMs: options.heartbeatMs ?? Math.max(1, Math.floor(options.leaseMs / 3)), leaseMs: options.leaseMs, now: options.now,
-        onFenceLost: error => fence.abort(error), onError: error => fence.abort(error),
-      });
-    },
-    stopHeartbeat() { heartbeat?.stop(); },
-    lost: error => error instanceof WorkFenceLostError || fence.signal.reason instanceof WorkFenceLostError,
-  };
-}
-
-/**
- * Enqueues (if absent) and claims a pass's scheduled row. On a miss, says why: another live lease holds the row
- * (`already_running`) or it is not due yet (`not_due`, with when it is due). Arming the heartbeat stays with the pass.
- */
-export function claimStewardRun(workStore: WorkStore, key: { kind: string; scope: string; mode: WorkMode }, options: {
-  owner: string; leaseMs: number; now: number; ignoreDueAt?: boolean;
-}): { claim: WorkClaim; strikes: number } | { claim?: undefined; status: "already_running" | "not_due"; dueAt: number | undefined } {
-  workStore.enqueue({ ...key, dueAt: 0, now: options.now });
-  const claim = workStore.claim({ ...key, ...options });
-  if (claim) return { claim, strikes: claim.strikes };
-  const item = workStore.get(key.kind, key.scope);
-  return { status: item?.status === "running" ? "already_running" : "not_due", dueAt: item?.dueAt };
+  let claim: StewardClaim | undefined, heartbeat: WorkHeartbeat | undefined;
+  try {
+    signal.throwIfAborted();
+    workStore.enqueue({ ...key, recipeHash, now: startedAt });
+    claim = workStore.claim({ ...key, owner, leaseMs, now: startedAt, ignoreDueAt, expectedRecipeHash: recipeHash });
+    if (!claim) {
+      const item = workStore.get(kind, key.scope);
+      return pass.onSkip(item?.status === "running" ? "already_running" : "not_due", item?.dueAt, item?.owner ?? undefined);
+    }
+    const abort = (error: unknown) => fence.abort(error);
+    heartbeat = startWorkHeartbeat(workStore, claim, {
+      intervalMs: options.heartbeatMs ?? Math.max(1, Math.floor(leaseMs / 3)), leaseMs, now, onFenceLost: abort, onError: abort,
+    });
+    // Some passes have post-commit work. Once released, cleanup must never fail that old attempt.
+    return await run(claim, signal, () => { heartbeat?.stop(); claim = undefined; });
+  } catch (error) {
+    const lost = error instanceof WorkFenceLostError || fence.signal.reason instanceof WorkFenceLostError;
+    if (options.signal?.aborted) return pass.onError(lost ? undefined : claim, "aborted", "aborted", signal);
+    // Never release a successor's lease, even when a worker wrapped the original heartbeat error.
+    return pass.onError(lost ? undefined : claim, "failed", lost ? "fence_lost"
+      : redactSecrets(error instanceof Error ? error.message : String(error)), signal);
+  } finally { heartbeat?.stop(); }
 }
 
 /**

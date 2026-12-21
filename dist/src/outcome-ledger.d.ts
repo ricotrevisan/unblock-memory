@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
-import { type WorkStore } from "./work-store.js";
+import type { WorkStore } from "./work-store.js";
 export declare const OUTCOME_LEDGER_KIND = "outcome_ledger";
 export declare class OutcomeLedgerStore {
     #private;
@@ -29,6 +29,7 @@ export type OutcomeLedgerPassOptions = {
     retentionDays?: number;
     leaseMs?: number;
     heartbeatMs?: number;
+    /** Accepted for older callers. Inside Out owns the personal baselines. */
     baselineMinInteractions?: number;
     /** Work recipe and fallback for unstamped People receipts. Recall and skill exposures keep their own tags. */
     recipeHash?: string;
@@ -71,14 +72,5 @@ export declare function summarizeOutcomeMetrics(dbOrStore: DatabaseSync | Outcom
     recipeHash?: string;
 }): Metrics & {
     byRecipe: Record<string, Metrics>;
-};
-/** Net score is the signed count of helpful minus harmful outcomes; ignored is neutral. */
-export declare function getSubjectOutcomeStats(dbOrStore: DatabaseSync | OutcomeLedgerStore, options: {
-    agentId: string;
-    subjectKind: OutcomeSubjectKind;
-    subjectId: string;
-    sinceMs?: number;
-}): VerdictCounts & {
-    netScore: number;
 };
 export {};

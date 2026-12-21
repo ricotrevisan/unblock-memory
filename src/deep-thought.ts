@@ -1203,7 +1203,9 @@ export async function runDeepThoughtInvestigation(deps: DeepThoughtDeps, request
     ...(nonBlank(request.focus) ? { focus: request.focus!.trim() } : {}),
   };
   return runDeepThought(active, params, {
-    ...deps, audienceKey, bypassCache: true, reportGenerations: true, ...(request.skipSave ? { skipSave: true } : {}),
+    ...deps, audienceKey, bypassCache: true, reportGenerations: true,
+    // The caller owns persistence. Keep in-memory admission and cancellation shared.
+    ...(request.skipSave || deps.skipSave ? { skipSave: true, store: undefined } : {}),
     config: { ...deps.config, syncWaitMs: 0 },
   }, request.signal);
 }

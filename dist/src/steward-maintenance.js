@@ -4,7 +4,7 @@ import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
-import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, scheduledRetryDueAt, } from "./steward-pass.js";
+import { withStewardRun, classifyStewardFailure, createStewardBreaker, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, scheduledRetryDueAt, } from "./steward-pass.js";
 import { sliceHeadSafe } from "./text-span.js";
 // Loaded by plain-Node workers and OODA: keep this module free of `openclaw`.
 export const MAINTENANCE_KIND = "steward_maintenance";
@@ -65,7 +65,6 @@ function parseTaskDetail(detail) {
             from: typeof parsed.from === "number" && Number.isSafeInteger(parsed.from) && parsed.from >= 1 ? parsed.from : undefined,
             to: typeof parsed.to === "number" && Number.isSafeInteger(parsed.to) && parsed.to >= 1 ? parsed.to : undefined,
             excerpt: typeof parsed.excerpt === "string" ? parsed.excerpt : undefined,
-            triage: typeof parsed.triage === "string" ? parsed.triage : undefined,
         };
     }
     catch {
@@ -96,7 +95,7 @@ Classify the flagged chunk. You cannot edit source files or session projections.
 - Return decision="defer" only when context is genuinely insufficient to classify.`;
 export async function runStewardMaintenancePass(options) {
     const { maxConsecutiveFailures, maxPassMs } = resolveStewardPassLimits(options);
-    const { agentId, workStore, manager, runner, qualityAudit, intervalMinutes = MAINTENANCE_DEFAULTS.intervalMinutes, maxTasksPerRun = MAINTENANCE_DEFAULTS.maxTasksPerRun, maxTaskAttempts = MAINTENANCE_DEFAULTS.maxTaskAttempts, maxContextChars = MAINTENANCE_DEFAULTS.maxContextChars, timeoutMs = MAINTENANCE_DEFAULTS.timeoutMs, autoAuditQuality = MAINTENANCE_DEFAULTS.autoAuditQuality, auditMaxPagesPerRun = MAINTENANCE_DEFAULTS.auditMaxPagesPerRun, leaseMs = DEFAULTS.steward.leaseMs, heartbeatMs = Math.max(1, Math.floor(leaseMs / 3)), now = Date.now, } = options;
+    const { workStore, manager, runner, qualityAudit, intervalMinutes = MAINTENANCE_DEFAULTS.intervalMinutes, maxTasksPerRun = MAINTENANCE_DEFAULTS.maxTasksPerRun, maxTaskAttempts = MAINTENANCE_DEFAULTS.maxTaskAttempts, maxContextChars = MAINTENANCE_DEFAULTS.maxContextChars, timeoutMs = MAINTENANCE_DEFAULTS.timeoutMs, autoAuditQuality = MAINTENANCE_DEFAULTS.autoAuditQuality, auditMaxPagesPerRun = MAINTENANCE_DEFAULTS.auditMaxPagesPerRun, leaseMs = DEFAULTS.steward.leaseMs, heartbeatMs = Math.max(1, Math.floor(leaseMs / 3)), now = Date.now, } = options;
     for (const [name, value, min] of [
         ["intervalMinutes", intervalMinutes, 1],
         ["maxTasksPerRun", maxTasksPerRun, 0],
@@ -136,29 +135,14 @@ export async function runStewardMaintenancePass(options) {
         ...(usage ? { usage } : {}),
         ...(reason ? { reason } : {}),
     });
-    if (options.signal?.aborted)
-        return makeResult("aborted");
     const startedAt = now();
     const intervalMs = intervalMinutes * MINUTE_MS;
     const targetDueAt = startedAt + intervalMs;
-    const key = { kind: MAINTENANCE_KIND, scope: agentId, mode: "run" };
-    let claim;
-    const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs, now });
-    const { signal } = fence;
-    try {
-        const run = claimStewardRun(workStore, key, {
-            owner: options.owner,
-            leaseMs,
-            now: startedAt,
-            ignoreDueAt: options.ignoreDueAt,
-        });
-        if (!run.claim) {
-            nextDueAt = run.dueAt;
-            return makeResult(run.status);
-        }
-        const held = claim = run.claim;
-        const priorStrikes = run.strikes;
-        fence.startHeartbeat(held);
+    return withStewardRun(options, {
+        kind: MAINTENANCE_KIND, startedAt, onError: release,
+        onSkip(status, dueAt) { nextDueAt = dueAt; return makeResult(status); },
+    }, async (held, signal) => {
+        const priorStrikes = held.strikes;
         const prior = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
         const priorWatermark = prior !== undefined && Value.Check(WATERMARK, prior) ? prior : undefined;
         let auditCursor = priorWatermark?.auditCursor;
@@ -404,18 +388,8 @@ export async function runStewardMaintenancePass(options) {
         });
         nextDueAt = dueAt;
         return breakerTrip ? makeResult("failed", breakerTrip) : makeResult("ok");
-    }
-    catch (error) {
-        if (fence.lost(error))
-            return makeResult("failed", "fence_lost");
-        if (options.signal?.aborted)
-            return release("aborted", "aborted");
-        return release("failed", redactSecrets(error instanceof Error ? error.message : String(error)));
-    }
-    finally {
-        fence.stopHeartbeat();
-    }
-    function release(status, reason) {
+    });
+    function release(claim, status, reason) {
         if (claim) {
             const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
             if (retryAt === undefined)

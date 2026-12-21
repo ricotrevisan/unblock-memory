@@ -7,7 +7,7 @@ import { DEFAULTS } from "./defaults.js";
 import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal } from "./memory-crystals.js";
-import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, } from "./steward-pass.js";
+import { withStewardRun, classifyStewardFailure, createStewardBreaker, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, } from "./steward-pass.js";
 import { classifySyntheticInput, isSyntheticEvidence } from "./synthetic-input.js";
 import { sliceHeadSafe } from "./text-span.js";
 export const CRYSTALS_KIND = "memory_crystals";
@@ -380,22 +380,12 @@ export async function runCrystalsPass(options) {
     let reclustered = false, nextDueAt, usage;
     const result = (outcome) => ({ ...outcome, ...counts, reclustered, errors: [...errors],
         ...(nextDueAt === undefined ? {} : { nextDueAt }), ...(usage ? { usage } : {}) });
-    if (options.signal?.aborted)
-        return result({ status: "aborted" });
     const startedAt = now();
     const targetDueAt = startedAt + intervalMinutes * MINUTE_MS;
-    const key = { kind: CRYSTALS_KIND, scope: agentId, mode: "run" };
-    let claim;
-    const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs, now });
-    const { signal } = fence;
-    try {
-        const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
-        if (!run.claim) {
-            nextDueAt = run.dueAt;
-            return result({ status: run.status });
-        }
-        const held = claim = run.claim;
-        fence.startHeartbeat(held);
+    return withStewardRun(options, {
+        kind: CRYSTALS_KIND, startedAt, onError: release,
+        onSkip(status, dueAt) { nextDueAt = dueAt; return result({ status }); },
+    }, async (held, signal) => {
         const watermark = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
         if (watermark !== undefined && !Value.Check(WATERMARK, watermark))
             throw new Error("Invalid crystals watermark");
@@ -449,37 +439,21 @@ export async function runCrystalsPass(options) {
             };
             // Every member is audited, so reads page by `readPageSize` (`0` = one read); `maxMembersPerCluster` caps ranking only.
             const memberLimit = maxMembersPerCluster || Number.POSITIVE_INFINITY;
-            // Pass-local salience memo invalidated whenever external (`PRAGMA data_version`) or same-connection (`total_changes()`) writes occur.
-            const revisionStmt = workStore.db.prepare("SELECT (SELECT * FROM pragma_data_version) AS dv, total_changes() AS tc");
-            let salienceVersion = undefined;
+            // Rank each path once per pass. Our own publications must not change the hydration digest.
             const salienceCache = new Map();
             const readSalience = (paths) => {
-                if (!prioritizeEmotionalSalience || !paths.length)
-                    return new Map();
-                const revRow = revisionStmt.get();
-                const currentVersion = `${String(revRow?.dv)}:${String(revRow?.tc)}`;
-                if (currentVersion !== salienceVersion) {
-                    salienceCache.clear();
-                    salienceVersion = currentVersion;
-                }
-                const missing = [];
-                for (const path of paths)
-                    if (!salienceCache.has(path))
-                        missing.push(path);
+                if (!prioritizeEmotionalSalience)
+                    return salienceCache;
+                const missing = [...new Set(paths)].filter(path => !salienceCache.has(path));
                 if (missing.length) {
                     const fresh = readPathSalience(workStore.db, agentId, missing, { nowMs: startedAt, baselineMinInteractions: options.baselineMinInteractions });
                     for (const path of missing)
                         salienceCache.set(path, fresh.get(path));
                 }
-                const out = new Map();
-                for (const path of paths) {
-                    const signal = salienceCache.get(path);
-                    if (signal)
-                        out.set(path, signal);
-                }
-                return out;
+                // Legacy digests also inspect discarded duplicates. Expose only this cluster's distinct paths.
+                return new Map(paths.map(path => [path, salienceCache.get(path)]));
             };
-            const readRanked = async (clusterId, availableSize) => {
+            const readRanked = async (clusterId, availableSize, discovery) => {
                 const members = await readWorkspaceEvidence(options, clusterId, availableSize, runId, readPageSize, allowed, signal, minClusterSize);
                 if (!members || members === "audience")
                     return members;
@@ -488,14 +462,14 @@ export async function runCrystalsPass(options) {
                     return undefined;
                 const salience = readSalience(distinct.flatMap(member => member.paths));
                 const ranked = rankCrystalEvidence(distinct, salience, memberLimit);
-                return { ...ranked, legacyDigests: legacyEvidenceDigests(members, memberLimit, salience) };
+                return { ...ranked, legacyDigests: discovery ? legacyEvidenceDigests(members, memberLimit, salience) : [] };
             };
             const processClusters = async () => {
                 const ranked = [];
                 for (const { clusterId, availableSize, size, meanProbability: brightness } of list.clusters) {
                     if (availableSize < minClusterSize)
                         continue;
-                    const discovered = await readRanked(clusterId, availableSize);
+                    const discovered = await readRanked(clusterId, availableSize, true);
                     if (discovered === "audience") {
                         counts.skippedAudience++;
                         continue;
@@ -559,7 +533,7 @@ export async function runCrystalsPass(options) {
                     if (maxPassMs > 0 && (counts.synthesized + gateAttempts) > 0 && now() - startedAt >= maxPassMs)
                         continue;
                     // Discovery retained no excerpts. Re-read only what might be synthesized and recheck its audience and digest.
-                    const hydrated = await readRanked(clusterId, availableSize);
+                    const hydrated = await readRanked(clusterId, availableSize, false);
                     if (hydrated === "audience") {
                         counts.skippedAudience++;
                         continue;
@@ -670,18 +644,8 @@ export async function runCrystalsPass(options) {
         Object.assign(counts, committed);
         nextDueAt = targetDueAt;
         return result({ status: "ok" });
-    }
-    catch (error) {
-        if (fence.lost(error))
-            return result({ status: "failed", reason: "fence_lost" });
-        if (options.signal?.aborted)
-            return release("aborted", "aborted");
-        return release("failed", redactSecrets(error instanceof Error ? error.message : String(error)));
-    }
-    finally {
-        fence.stopHeartbeat();
-    }
-    function release(status, reason) {
+    });
+    function release(claim, status, reason) {
         if (claim) {
             const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
             if (retryAt === undefined)

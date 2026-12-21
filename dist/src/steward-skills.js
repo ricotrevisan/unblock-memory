@@ -9,7 +9,7 @@ import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectati
 import { tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { appendSkillPitfalls, applyApprovedProposalAsync, ensureSkillProposalsSchema, existingSkillPitfalls, isAdmittedSkillPath, latestPitfallProposal, listSkillProposals, replaceSkillDescription, requeueAutoApprovedProposal, reviewSkillProposal, sha256, SKILL_FILE_NAME, SkillProposalError, SkillProposalValidationError, supersedeSkillProposal, upsertSkillProposal, validateSkillProposalInput, } from "./skill-proposals-store.js";
-import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, } from "./steward-pass.js";
+import { withStewardRun, classifyStewardFailure, createStewardBreaker, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, } from "./steward-pass.js";
 import { recallQueryEvidenceText } from "./synthetic-input.js";
 import { sliceHeadSafe } from "./text-span.js";
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
@@ -117,56 +117,30 @@ const WATERMARK = Type.Object({
     schemaVersion: Type.Literal(1),
     attempted: Type.Record(Type.String(), Type.String()),
     failures: Type.Optional(Type.Record(Type.String(), Type.String())),
-    pendingReplay: Type.Optional(Type.Object({ subject: Type.String(), digest: Type.String(), description: Type.String(), rationale: Type.String() })),
+    pendingReplay: Type.Optional(Type.Object({
+        subject: Type.String(), digest: Type.String(), description: Type.String(), rationale: Type.String(),
+        // Older watermarks contain just the draft. A null slot still needs a judgment (false is a completed miss).
+        progress: Type.Optional(Type.Object({
+            key: Type.String(),
+            scores: Type.Optional(Type.Array(Type.Union([Type.Boolean(), Type.Null()]))),
+            entries: Type.Optional(Type.Record(Type.String(), Type.Array(Type.Union([Type.Boolean(), Type.Null()])))),
+            completed: Type.Optional(Type.Integer({ minimum: 0 })),
+            stalls: Type.Integer({ minimum: 0 }),
+        })),
+    })),
     systemicInvalidSignature: Type.Optional(Type.String()),
 });
 const MINUTE_MS = 60_000;
 const DAY_MS = 86_400_000;
 /** `@unblocklabs/decisions` rejects a per-request timeout above 60 s, which would fail every replay judgment. */
 const DECISION_SDK_MAX_TIMEOUT_MS = 60_000;
+// A productive pass finishes at least one of 2N slots. Bound interruptions that finish none as well.
+const MAX_REPLAY_STALLS = 3;
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$/u;
 /* ───────────────────────────── Small helpers ───────────────────────────── */
 const clip = (text, max) => max > 0 && text.length > max ? `${sliceHeadSafe(text, max)}…` : text;
 const clean = (text, max) => clip(redactSecrets(text).replace(/\s+/gu, " ").trim(), max);
 const capReached = (count, max) => max > 0 && count >= max;
-/**
- * A semaphore of `concurrency` slots (`0` = unlimited). A released slot is handed straight to the next waiter, so a caller
- * arriving in between can never overshoot the limit.
- */
-function limiter(concurrency) {
-    if (concurrency <= 0)
-        return fn => fn();
-    let active = 0;
-    const waiting = [];
-    return async (fn) => {
-        if (active < concurrency)
-            active++;
-        else
-            await new Promise(resolve => waiting.push(resolve));
-        try {
-            return await fn();
-        }
-        finally {
-            const next = waiting.shift();
-            if (next)
-                next();
-            else
-                active--;
-        }
-    };
-}
-async function pool(items, concurrency, fn) {
-    const results = new Array(items.length);
-    const width = concurrency > 0 ? Math.min(concurrency, items.length) : items.length;
-    let next = 0;
-    await Promise.all(Array.from({ length: width }, async () => {
-        while (next < items.length) {
-            const index = next++;
-            results[index] = await fn(items[index]);
-        }
-    }));
-    return results;
-}
 const STOPWORDS = new Set(["the", "and", "for", "with", "this", "that", "from", "into", "when", "use", "using", "your", "you", "are",
     "was", "were", "has", "have", "had", "but", "not", "any", "all", "can", "will", "how", "what", "who", "its", "our", "out", "via",
     "skill", "workflow", "about", "after", "before", "then", "than", "them", "they", "their", "should", "would", "could"]);
@@ -399,32 +373,37 @@ function selectExamples(history, path, prompts, max) {
 export async function replaySkillDescription(params) {
     let judgments = 0, failures = 0;
     const concurrency = params.concurrency ?? SKILLS_DEFAULTS.replayConcurrency;
-    const slot = limiter(concurrency);
-    const judge = (prompt, description) => slot(async () => {
-        params.signal?.throwIfAborted();
-        if (params.shouldStop?.())
-            return undefined;
-        judgments++;
-        try {
-            const scores = await params.scoreCatalog({ ...params.decision, onUsage: params.onUsage, timeoutMs: params.timeoutMs,
-                ...(params.signal ? { signal: params.signal } : {}), currentRequest: prompt, history: [],
-                candidates: [{ name: params.skillName, description }], minUsefulness: params.minUsefulness, maxMatches: 1 });
-            params.onJudgment?.(true);
-            return scores.some(score => score.index === 0 && score.score >= params.minUsefulness);
-        }
-        catch {
+    // Flat slots keep the concurrency limit per judgment and allow resuming halfway through an example.
+    const scores = params.scores ?? Array(params.examples.length * 2).fill(null);
+    let next = 0;
+    const width = concurrency > 0 ? Math.min(concurrency, scores.length) : scores.length;
+    await Promise.all(Array.from({ length: width }, async () => {
+        while (next < scores.length) {
+            const slot = next++;
+            if (scores[slot] !== null)
+                continue;
             params.signal?.throwIfAborted();
-            failures++;
-            params.onJudgment?.(false);
-            return undefined;
+            if (params.shouldStop?.())
+                return;
+            const description = slot % 2 ? params.candidateDescription : params.baselineDescription;
+            judgments++;
+            try {
+                const matches = await params.scoreCatalog({ ...params.decision, onUsage: params.onUsage, timeoutMs: params.timeoutMs,
+                    ...(params.signal ? { signal: params.signal } : {}), currentRequest: params.examples[Math.floor(slot / 2)].prompt, history: [],
+                    candidates: [{ name: params.skillName, description }], minUsefulness: params.minUsefulness, maxMatches: 1 });
+                scores[slot] = matches.some(score => score.index === 0 && score.score >= params.minUsefulness);
+            }
+            catch {
+                params.signal?.throwIfAborted();
+                failures++;
+            }
+            params.onJudgment?.(scores[slot] !== null);
         }
+    }));
+    const scored = params.examples.flatMap(({ label }, index) => {
+        const baseline = scores[2 * index], candidate = scores[2 * index + 1];
+        return baseline == null || candidate == null ? [] : [{ label, baseline, candidate }];
     });
-    const rows = await pool(params.examples, concurrency, async (example) => {
-        const [baseline, candidate] = await Promise.all([judge(example.prompt, params.baselineDescription),
-            judge(example.prompt, params.candidateDescription)]);
-        return baseline === undefined || candidate === undefined ? undefined : { label: example.label, baseline, candidate };
-    });
-    const scored = rows.filter(row => row !== undefined);
     const positives = scored.filter(row => row.label === "positive"), negatives = scored.filter(row => row.label === "negative");
     const rate = (rows, side) => rows.length ? rows.filter(row => row[side]).length / rows.length : 0;
     const round = (value) => Math.round(value * 1e6) / 1e6;
@@ -444,7 +423,7 @@ export async function replaySkillDescription(params) {
             falseActivationDeltaPp: round((candidateFalseActivation - baselineFalseActivation) * 100),
             criticalRegressions: positives.filter(row => row.baseline && !row.candidate).length,
             samplesEvaluated: scored.length, positives: positives.length, negatives: negatives.length,
-            examplesFailed: rows.length - scored.length, ...basis,
+            examplesFailed: params.examples.length - scored.length, ...basis,
         },
     };
 }
@@ -587,7 +566,9 @@ async function runDescriptionOptimizerPhase(ctx, phase) {
             return [];
         const samples = history.positives.size + history.negatives.size;
         return samples >= minSamplesPerSkill ? [{ skill, history }] : [];
-    }).sort((a, b) => evidenceCount(b.history) - evidenceCount(a.history) || a.skill.path.localeCompare(b.skill.path));
+    }).sort((a, b) => Number(phase.pendingReplay?.subject === `description_update:${b.skill.path}`) -
+        Number(phase.pendingReplay?.subject === `description_update:${a.skill.path}`) ||
+        evidenceCount(b.history) - evidenceCount(a.history) || a.skill.path.localeCompare(b.skill.path));
     let calls = 0;
     for (const { skill, history } of ranked) {
         signal.throwIfAborted();
@@ -621,7 +602,15 @@ async function runDescriptionOptimizerPhase(ctx, phase) {
         });
         // A deadline can interrupt the replay after the draft was paid for. Resume only the same drafting request.
         const replayDigest = sha256(JSON.stringify([digest, userPrompt, maxDescriptionChars]));
+        const timeoutMs = Math.min(replayTimeoutMs || DEFAULTS.decisionModel.unboundedTimeoutMs, DECISION_SDK_MAX_TIMEOUT_MS);
+        // A moving negative pool invalidates scores, but must not reopen a stalled draft.
+        const inputKey = sha256(JSON.stringify([replayDigest, decision?.endpoint, decision?.model,
+            scorer === scoreSkillCatalog, timeoutMs, replayMinUsefulness]));
+        if (ctx.failures[subject] === inputKey)
+            continue;
         let draft = phase.pendingReplay;
+        if (draft?.subject === subject)
+            phase.saveReplay(undefined);
         if (draft?.subject !== subject || draft.digest !== replayDigest) {
             if (isModelUnavailable())
                 break;
@@ -639,27 +628,52 @@ async function runDescriptionOptimizerPhase(ctx, phase) {
             }
             draft = { subject, digest: replayDigest, description, rationale: clean(completion.data.rationale, 0) };
         }
-        if (phase.pendingReplay?.subject === subject)
-            phase.saveReplay(undefined);
         const proposed = draft.description;
+        const key = sha256(JSON.stringify([inputKey, proposed]));
+        const saved = draft.progress?.key === key ? draft.progress : undefined;
+        const exampleKeys = examples.map(example => sha256(JSON.stringify([example.label, example.prompt])));
+        const scores = Array(examples.length * 2).fill(null);
+        if (saved?.entries) {
+            for (let i = 0; i < exampleKeys.length; i++) {
+                const pair = saved.entries[exampleKeys[i]];
+                if (pair && pair.length === 2) {
+                    scores[2 * i] = pair[0] ?? null;
+                    scores[2 * i + 1] = pair[1] ?? null;
+                }
+            }
+        }
+        const prevCompleted = saved?.completed ?? scores.filter(value => value !== null).length;
+        const remaining = scores.filter(value => value === null).length;
         const replay = await replaySkillDescription({ skillName: skill.name, baselineDescription: baseline,
             candidateDescription: proposed, examples, scoreCatalog: scorer, decision: decision ?? { apiKey: "" },
-            timeoutMs: Math.min(replayTimeoutMs || DEFAULTS.decisionModel.unboundedTimeoutMs, DECISION_SDK_MAX_TIMEOUT_MS),
-            minUsefulness: replayMinUsefulness,
+            timeoutMs, minUsefulness: replayMinUsefulness, scores,
             concurrency: replayConcurrency, signal, shouldStop: isModelUnavailable, onJudgment, onUsage });
         if (replay.failures)
             errors.push(`description_update:${skill.name}:replay_failures=${replay.failures}`);
-        const failure = replay.judgments < examples.length * 2
+        const failure = replay.judgments < remaining || (replay.failures > 0 && isModelUnavailable())
             ? INDETERMINATE + "interrupted" : replayGateFailure(replay.metrics, gates);
-        // An indeterminate replay (scorer outage, or too few examples survived) says nothing about this input: leave it
-        // unattempted so a later pass replays it again instead of waiting for the skill's own evidence to change.
         if (!failure?.startsWith(INDETERMINATE))
             attempted[subject] = digest;
         if (failure) {
             rejected.push({ kind: "description_update", skillName: skill.name, reason: failure, replayMetrics: replay.metrics });
-            if (failure === INDETERMINATE + "interrupted") {
-                if (phase.deadlineExceeded())
-                    phase.saveReplay(draft);
+            if (failure.startsWith(INDETERMINATE) && scores.includes(null)) {
+                const completed = scores.filter(value => value !== null).length;
+                const bestCompleted = Math.max(prevCompleted, completed);
+                const progressed = replay.judgments > replay.failures && completed > prevCompleted;
+                const stalls = progressed ? 0 : (draft.progress?.stalls ?? 0) + 1;
+                if (stalls < MAX_REPLAY_STALLS) {
+                    const entries = {};
+                    for (let i = 0; i < exampleKeys.length; i++) {
+                        const baseScore = scores[2 * i] ?? null, candScore = scores[2 * i + 1] ?? null;
+                        if (baseScore !== null || candScore !== null)
+                            entries[exampleKeys[i]] = [baseScore, candScore];
+                    }
+                    phase.saveReplay({ ...draft, progress: { key, entries, completed: bestCompleted, stalls } });
+                }
+                else {
+                    ctx.failures[subject] = inputKey;
+                    errors.push(`description_update:${skill.name}:replay_stalled`);
+                }
                 break;
             }
             continue;
@@ -843,23 +857,13 @@ export async function runStewardSkillsPass(options) {
         descriptionUpdates: inserted("description_update"), pitfallPatches: inserted("pitfall_patch"), newSkills: inserted("new_skill"),
         modelCalls, replayJudgments, proposals: [...proposals], rejected: [...rejected], errors: [...errors],
         ...(nextDueAt === undefined ? {} : { nextDueAt }), ...(usage ? { usage } : {}) });
-    if (options.signal?.aborted)
-        return result({ status: "aborted" });
     const startedAt = now();
     const targetDueAt = startedAt + intervalMinutes * MINUTE_MS;
     const since = lookbackDays ? startedAt - lookbackDays * DAY_MS : 0;
-    const key = { kind: SKILLS_WORK_KIND, scope: agentId, mode: "run" };
-    let claim;
-    const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs, now });
-    const { signal } = fence;
-    try {
-        const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
-        if (!run.claim) {
-            nextDueAt = run.dueAt;
-            return result({ status: run.status });
-        }
-        const held = claim = run.claim;
-        fence.startHeartbeat(held);
+    return withStewardRun(options, {
+        kind: SKILLS_WORK_KIND, startedAt, onError: release,
+        onSkip(status, dueAt) { nextDueAt = dueAt; return result({ status }); },
+    }, async (held, signal) => {
         const db = workStore.db;
         ensureSkillProposalsSchema(db);
         const prior = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
@@ -940,17 +944,18 @@ export async function runStewardSkillsPass(options) {
             }
             return completion;
         };
-        const deadlineExceeded = () => maxPassMs > 0 && now() - startedAt >= maxPassMs;
-        const isModelUnavailable = () => modelUnavailable || deadlineExceeded();
+        const isModelUnavailable = () => modelUnavailable || (maxPassMs > 0 && now() - startedAt >= maxPassMs);
         const ctx = { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars,
             maxSkillBodyChars, maxDescriptionChars, complete, seen, failures, isModelUnavailable, modelDescription,
             attempted, addDraft, rejected, errors };
         let pendingReplay = prior?.pendingReplay;
+        if (pendingReplay && !skills.some(skill => pendingReplay?.subject === `description_update:${skill.path}`))
+            pendingReplay = undefined;
         if (enableDescriptionOptimizer && runner && skills.length) {
             const scorerBreaker = createStewardBreaker(maxConsecutiveFailures);
             let scorerStopped = false;
             await runDescriptionOptimizerPhase({ ...ctx, isModelUnavailable: () => scorerStopped || isModelUnavailable() }, {
-                pendingReplay, deadlineExceeded, saveReplay: draft => { pendingReplay = draft; },
+                pendingReplay, saveReplay: draft => { pendingReplay = draft; },
                 scorer: options.scoreCatalog ?? (options.decision?.apiKey ? scoreSkillCatalog : undefined), decision: options.decision,
                 gates, minSamplesPerSkill, maxDescriptionsPerRun, maxReplayExamples, replayTimeoutMs, replayMinUsefulness, replayConcurrency,
                 onJudgment: ok => {
@@ -1006,18 +1011,8 @@ export async function runStewardSkillsPass(options) {
         }
         nextDueAt = targetDueAt;
         return result({ status: "ok" });
-    }
-    catch (error) {
-        if (fence.lost(error))
-            return result({ status: "failed", reason: "fence_lost" });
-        if (options.signal?.aborted)
-            return release("aborted", "aborted");
-        return release("failed", redactSecrets(error instanceof Error ? error.message : String(error)));
-    }
-    finally {
-        fence.stopHeartbeat();
-    }
-    function release(status, reason) {
+    });
+    function release(claim, status, reason) {
         if (claim) {
             const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
             if (retryAt === undefined)

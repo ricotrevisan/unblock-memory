@@ -303,6 +303,61 @@ test("persistent failures back off across commits, warn and ack at the cap, then
   assert.deepEqual(b.acks, b.log.map(row => row.seq));
 });
 
+async function checkMalformedSignal(t: TestContext, invalid: Partial<SignalRecord>) {
+  const m = memory(t);
+  m.expect({ summary: "invoice", triggerSpec: { keywords: ["paid"] } });
+  const b = bus({ audience: OPS, summary: "paid poison", ...invalid }, { audience: OPS, summary: "paid later" });
+  let time = NOW;
+  const attempts: unknown[] = [], judged: unknown[] = [];
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, now: () => time,
+    maxSignalVerifyAttempts: 2, logger: { warn(_message, fields) { attempts.push(fields?.attempts); } },
+    verify: { ...verification, decide: async state => {
+      judged.push(state.newSignals[0]!.summary);
+      return { answers: { e1: openVerdict } };
+    } } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  await eventually(() => attempts.length, n => n === 1);
+  time += 999;
+  b.commit({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([attempts, b.acks, judged], [[1], [], []]);
+  time++;
+  b.commit({});
+  await eventually(() => b.cursor(), n => n === b.log.length);
+  assert.deepEqual(attempts, [1, 2]);
+  assert.deepEqual(b.acks, [1, 2, 3, 4]);
+  assert.deepEqual(judged, ["paid later"]);
+}
+
+test("invalid timestamps back off and ack at the cap", t => checkMalformedSignal(t, { ts: Number.MAX_SAFE_INTEGER }));
+test("unserializable payloads back off and ack at the cap", t => checkMalformedSignal(t, { payload: { value: 1n } }));
+
+test("store open failures pause the cursor without spending signal attempts", async t => {
+  const m = memory(t);
+  m.expect({ summary: "invoice", triggerSpec: { keywords: ["paid"] } });
+  const b = bus({ audience: OPS, summary: "paid" });
+  let time = NOW, opens = 0, warnings = 0, calls = 0;
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", now: () => time,
+    get dbPath() { return ++opens <= 3 ? join(m.dbPath, "blocked") : m.dbPath; },
+    maxSignalVerifyAttempts: 1, logger: { warn() { warnings++; } },
+    verify: { ...verification, decide: async () => { calls++; return { answers: { e1: openVerdict } }; } } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  for (const [i, delay] of [1000, 2000, 4000].entries()) {
+    await eventually(() => opens, n => n === i + 1);
+    time += delay - 1;
+    b.commit({});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([opens, warnings, b.cursor(), calls], [i + 1, 1, 0, 0]);
+    time++;
+    b.commit({});
+  }
+  await eventually(() => b.cursor(), n => n === b.log.length);
+  assert.deepEqual([opens, warnings, calls], [4, 1, 1]);
+  assert.deepEqual(b.acks, b.log.map(row => row.seq));
+});
+
 test("missing verdicts and deterministic HTTP errors are acked immediately", async t => {
   const m = memory(t);
   m.expect({ summary: "invoice", triggerSpec: { keywords: ["paid"] } });

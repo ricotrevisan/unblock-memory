@@ -52,8 +52,6 @@ export type ActiveSessionWindow = {
     senderId?: unknown;
     pooled?: number;
 };
-/** Each listed session's transcript rewrite generation (`transcript_rewrite_watermarks.generation`, `""` when unset). */
-type SessionGenerations = ReadonlyMap<string, string>;
 /** A session's owed in-window activity past `seen`: what a pass must still judge (or hold capture time for). */
 type OwedActivity = {
     latestSeq: number;
@@ -102,10 +100,10 @@ type WindowOptions = {
     to: number;
     identity?: boolean;
     cursor?: Readonly<Record<string, number>>;
-    /** Optional pass-specific key predicate skipped after recording `generations` and before probing `owed()`. */
+    /** Optional pass-specific key predicate evaluated before probing `owed()`. */
     skipSessionKey?: (sessionKey: string) => boolean;
 };
-export declare function readActiveSessionWindows<T>(options: WindowOptions, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T, missing?: T, ooda?: OodaTranscriptSource): T;
+export declare function readActiveSessionWindows<T>(options: WindowOptions, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: WindowReader) => T, missing?: T, ooda?: OodaTranscriptSource): T;
 /** Plain, structured-cloneable inputs of a pass's excerpt read (no runner, store or signal). */
 export type StewardExcerptInput = {
     databasePath: string;
@@ -121,8 +119,6 @@ export type StewardExcerptInput = {
     /** `0` = unlimited. */
     maxSessions: number;
     maxCharsPerSession: number;
-    /** Report rewrite generations (Expectations sweep pages): for these sessions and every session this read consumed. */
-    watchGenerations?: readonly string[];
 };
 export type StewardExcerptPass = "captains-log" | "expectations";
 export type TranscriptWorkerJob = {

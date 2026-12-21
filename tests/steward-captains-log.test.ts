@@ -11,6 +11,7 @@ import { CAPTAINS_LOG_KIND, CAPTAINS_LOG_SCHEMA, appendDailyLogFile, listCaptain
 import { purgeEmotionProfile } from "../src/emotion-baselines.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
 import { createStewardRunner } from "../src/steward-runner.js";
+import { tryPublicationLock } from "../src/skill-proposals-store.js";
 import { WorkStore } from "../src/work-store.js";
 import { jsonHash } from "../src/json-hash.js";
 import { compressAgentTranscripts, createAgentDatabase, insertSession } from "./helpers/session-database.js";
@@ -257,7 +258,9 @@ test("appends to the local day without losing flush or human notes and only capt
   const section = "\n\n## Captain's Log (23:30 EST)\n\n- **Release:** Approved the Friday release.\n";
   assert.equal(readFileSync(f.file, "utf8"), flush + manual + section);
   assert.deepEqual(f.artifact()?.sessionMaxSeq, { release: 1 });
-  assert.match(f.artifact()?.lastEntryHash ?? "", /^[a-f0-9]{64}$/u);
+  assert.equal(Object.hasOwn(f.artifact()!, "lastEntryHash"), false);
+  assert.match(first.sectionHash, /^[a-f0-9]{64}$/u);
+  f.store.db.prepare("UPDATE work_items SET artifact_json=json_set(artifact_json,'$.lastEntryHash',?)").run(first.sectionHash);
   assert.equal((await f.run()).status, "not_due");
   f.advance(INTERVAL - 4 * MINUTE);
   addEvent(f.database(), "release", 2, START + INTERVAL - MINUTE, "assistant", "The deployment was verified.");
@@ -266,6 +269,7 @@ test("appends to the local day without losing flush or human notes and only capt
   assert.equal(second.status, "no_append");
   assert.deepEqual(review.prompts[0]?.sessions[0]?.messages, [{ role: "assistant", text: "The deployment was verified." }]);
   assert.deepEqual(f.artifact()?.sessionMaxSeq, { release: 2 });
+  assert.equal(Object.hasOwn(f.artifact()!, "lastEntryHash"), false, "an old hash validates but is not carried forward");
   assert.equal(readFileSync(f.file, "utf8"), flush + manual + section);
 });
 
@@ -281,6 +285,27 @@ test("a no-append decision consumes its window and overlapping events are not re
   assert.equal(prompts.length, 1);
   assert.equal(existsSync(f.memoryDir), false);
   assert.equal(f.item()?.strikes, 0);
+});
+
+test("scoped skips and empty passes neither open the shared log nor wait for the publication lock", async t => {
+  const f = fixture(t);
+  f.seed("release", "Already recorded.");
+  mkdirSync(f.memoryDir);
+  writeFileSync(f.file, "Shared notes");
+  const unlock = tryPublicationLock(join(f.root, "workspace", ".unblock-memory-captains-log.lock"));
+  const opens = t.mock.method(fs, "openSync");
+  syncBuiltinESMExports();
+  try {
+    const count = () => opens.mock.calls.filter(call => call.arguments[0] === f.file).length;
+    try {
+      assert.equal((await f.run({ runner: provider(() => noAppend).runner })).status, "no_append");
+      assert.equal((await f.run({ ignoreDueAt: true })).status, "empty");
+      assert.equal(count(), 0);
+    } finally { unlock(); }
+    addEvent(f.database(), "release", 2, START, "user", "Approved the Friday release.");
+    assert.equal((await f.run({ ignoreDueAt: true })).status, "appended");
+    assert.ok(count() > 0);
+  } finally { opens.mock.restore(); syncBuiltinESMExports(); }
 });
 
 test("dry run gives proposed markdown without creating a path or changing any WorkStore row", async t => {
@@ -488,7 +513,7 @@ test("recovers an appended section after the watermark transaction rolled back, 
       assert.deepEqual(rows, []);
     } else {
       assert.equal(rows.length, 1);
-      assert.equal(rows[0]?.sectionHash, f.artifact()?.lastEntryHash);
+      assert.equal(rows[0]?.sectionHash, JSON.parse(pendingJson).pendingAppend.hash);
       assert.equal(rows[0]?.day, "2026-11-26");
       assert.equal(rows[0]?.capturedAtMs, START);
       assert.deepEqual(rows[0]?.sessionRefs, ["work"]);
@@ -629,10 +654,10 @@ test("appends ordered, queryable entries with sanitized channel context and reso
   assert.equal(db.prepare("SELECT version FROM memory_schema WHERE component='captains_log'").get()?.version, 1);
   const rows = listCaptainsLogEntries(db, { agentId: "main", day: "2026-11-26", sinceMs: START, limit: 0 });
   assert.deepEqual(rows.map(({ sectionHash, ordinal, topic, blocked }) => ({ sectionHash, ordinal, topic, blocked })), [
-    { sectionHash: f.artifact()?.lastEntryHash, ordinal: 0, topic: "Loggie monthly quota", blocked: true },
-    { sectionHash: f.artifact()?.lastEntryHash, ordinal: 1, topic: "Email-agent sign-in", blocked: true },
-    { sectionHash: f.artifact()?.lastEntryHash, ordinal: 2, topic: "Blastoise RAM upgrade", blocked: false },
-    { sectionHash: f.artifact()?.lastEntryHash, ordinal: 3, topic: "Mobile Shop menu", blocked: false },
+    { sectionHash: result.sectionHash, ordinal: 0, topic: "Loggie monthly quota", blocked: true },
+    { sectionHash: result.sectionHash, ordinal: 1, topic: "Email-agent sign-in", blocked: true },
+    { sectionHash: result.sectionHash, ordinal: 2, topic: "Blastoise RAM upgrade", blocked: false },
+    { sectionHash: result.sectionHash, ordinal: 3, topic: "Mobile Shop menu", blocked: false },
   ]);
   const [quota, signIn, upgrade] = rows;
   assert.ok(quota && signIn && upgrade);

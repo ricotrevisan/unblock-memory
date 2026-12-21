@@ -225,6 +225,7 @@ export declare function replaySkillDescription(params: {
     minUsefulness: number;
     concurrency?: number;
     signal?: AbortSignal;
+    scores?: (boolean | null)[];
     shouldStop?: () => boolean;
     onJudgment?: (ok: boolean) => void;
     onUsage?: ScoreParams["onUsage"];
@@ -243,7 +244,7 @@ export type AutoApplySkillProposalsOptions = {
     kinds: readonly SkillProposalKind[];
     /** Maximum proposals applied per pass (`0` = unlimited). */
     maxPerRun: number;
-    gates: Pick<ReplayGates, "minRecallGainPp" | "maxFalseActivationPp" | "maxCriticalRegressions" | "minPositivesEvaluated" | "minNegativesEvaluated" | "minSamplesEvaluated" | "maxReplayFailureRate">;
+    gates: ReplayGates;
     minPitfallEvidence: number;
     lockWaitMs?: number;
     lockStaleMs?: number;

@@ -7,12 +7,12 @@ import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
 import type { QualityCursor } from "./quality-audit.js";
 import {
-  claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, createSystemicInvalidGuard,
+  withStewardRun, type StewardClaim, classifyStewardFailure, createStewardBreaker, createSystemicInvalidGuard,
   mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, scheduledRetryDueAt,
 } from "./steward-pass.js";
 import type { StewardErrorCode, StewardRunner, StewardUsage } from "./steward-runner.js";
 import { sliceHeadSafe } from "./text-span.js";
-import type { WorkClaim, WorkStore } from "./work-store.js";
+import type { WorkStore } from "./work-store.js";
 
 // Loaded by plain-Node workers and OODA: keep this module free of `openclaw`.
 
@@ -148,7 +148,7 @@ function clipText(text: string, maxChars: number) {
   return { text: head, prompt: `${head}\n...[truncated ${clean.length - head.length} chars]` };
 }
 
-function parseTaskDetail(detail: string | null | undefined): { from?: number; to?: number; excerpt?: string; triage?: string } {
+function parseTaskDetail(detail: string | null | undefined): { from?: number; to?: number; excerpt?: string } {
   if (!detail) return {};
   try {
     const parsed = JSON.parse(detail) as Record<string, unknown>;
@@ -156,7 +156,6 @@ function parseTaskDetail(detail: string | null | undefined): { from?: number; to
       from: typeof parsed.from === "number" && Number.isSafeInteger(parsed.from) && parsed.from >= 1 ? parsed.from : undefined,
       to: typeof parsed.to === "number" && Number.isSafeInteger(parsed.to) && parsed.to >= 1 ? parsed.to : undefined,
       excerpt: typeof parsed.excerpt === "string" ? parsed.excerpt : undefined,
-      triage: typeof parsed.triage === "string" ? parsed.triage : undefined,
     };
   } catch {
     return {};
@@ -191,7 +190,6 @@ Classify the flagged chunk. You cannot edit source files or session projections.
 export async function runStewardMaintenancePass(options: StewardMaintenancePassOptions): Promise<StewardMaintenancePassResult> {
   const { maxConsecutiveFailures, maxPassMs } = resolveStewardPassLimits(options);
   const {
-    agentId,
     workStore,
     manager,
     runner,
@@ -251,30 +249,14 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     ...(reason ? { reason } : {}),
   });
 
-  if (options.signal?.aborted) return makeResult("aborted");
-
   const startedAt = now();
   const intervalMs = intervalMinutes * MINUTE_MS;
   const targetDueAt = startedAt + intervalMs;
-  const key = { kind: MAINTENANCE_KIND, scope: agentId, mode: "run" } as const;
-  let claim: WorkClaim | undefined;
-  const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs, now });
-  const { signal } = fence;
-
-  try {
-    const run = claimStewardRun(workStore, key, {
-      owner: options.owner,
-      leaseMs,
-      now: startedAt,
-      ignoreDueAt: options.ignoreDueAt,
-    });
-    if (!run.claim) {
-      nextDueAt = run.dueAt;
-      return makeResult(run.status);
-    }
-    const held = claim = run.claim;
-    const priorStrikes = run.strikes;
-    fence.startHeartbeat(held);
+  return withStewardRun(options, {
+    kind: MAINTENANCE_KIND, startedAt, onError: release,
+    onSkip(status, dueAt) { nextDueAt = dueAt; return makeResult(status); },
+  }, async (held, signal) => {
+    const priorStrikes = held.strikes;
 
     const prior: unknown = held.artifactJson === null ? undefined : JSON.parse(held.artifactJson);
     const priorWatermark = prior !== undefined && Value.Check(WATERMARK, prior) ? prior : undefined;
@@ -518,15 +500,9 @@ export async function runStewardMaintenancePass(options: StewardMaintenancePassO
     });
     nextDueAt = dueAt;
     return breakerTrip ? makeResult("failed", breakerTrip) : makeResult("ok");
-  } catch (error) {
-    if (fence.lost(error)) return makeResult("failed", "fence_lost");
-    if (options.signal?.aborted) return release("aborted", "aborted");
-    return release("failed", redactSecrets(error instanceof Error ? error.message : String(error)));
-  } finally {
-    fence.stopHeartbeat();
-  }
+  });
 
-  function release(status: "failed" | "aborted", reason: string): StewardMaintenancePassResult {
+  function release(claim: StewardClaim | undefined, status: "failed" | "aborted", reason: string): StewardMaintenancePassResult {
     if (claim) {
       const retryAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, usage, now });
       if (retryAt === undefined) return makeResult("failed", "fence_lost");

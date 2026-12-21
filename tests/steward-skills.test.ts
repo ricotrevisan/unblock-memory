@@ -571,7 +571,8 @@ test("a scorer outage is indeterminate and leaves the watermark unattempted, so 
   assert.equal(down.rejected[0]?.replayMetrics?.examplesFailed, 10);
   assert.deepEqual(listSkillProposals(f.db, { agentId: AGENT }), []);
   const recovered = await runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true }));
-  assert.equal(calls.length, 2, "the same input is drafted again once the scorer is back");
+  assert.equal(calls.length, 1, "a scorer outage preserves the paid draft");
+  assert.equal(recovered.replayJudgments, 20, "failed judgments are retried");
   assert.equal(recovered.descriptionUpdates, 1);
   // A partial outage under maxReplayFailureRate still decides; above it, it is indeterminate.
   let n = 0;
@@ -1163,10 +1164,12 @@ test("replay obeys the pass deadline between judgments and accounts for scorer t
   const f = fixture(t);
   seedMissedActivations(f);
   const { runner } = fakeRunner({ description: () => ({ shouldPropose: true, description: "Ship a release to production", rationale: "r" }) });
+  const paid: string[] = [];
   let time = START;
   const opts = f.options({ runner, enableDescriptionOptimizer: true, maxPassMinutes: 1, now: () => time,
     replayConcurrency: 1, scoreCatalog: async params => {
       params.onUsage?.({ inputTokens: 42, outputTokens: 4 });
+      paid.push(JSON.stringify([params.currentRequest, params.candidates[0]!.description]));
       time += MINUTE;
       return keywordScorer(params);
     } });
@@ -1174,8 +1177,112 @@ test("replay obeys the pass deadline between judgments and accounts for scorer t
   assert.equal(result.replayJudgments, 1);
   assert.deepEqual(result.usage, { requests: 2, inputTokens: 52, outputTokens: 4 });
   assert.equal(result.descriptionUpdates, 0);
-  assert.partialDeepStrictEqual(await runStewardSkillsPass({ ...opts, scoreCatalog: keywordScorer }), { descriptionUpdates: 1, modelCalls: 0 });
-  assert.equal((await runStewardSkillsPass(opts)).replayJudgments, 0);
+  for (let pass = 2; pass <= 20; pass++) {
+    const resumed = await runStewardSkillsPass(opts);
+    assert.partialDeepStrictEqual(resumed, { modelCalls: 0, replayJudgments: 1, descriptionUpdates: Number(pass === 20) });
+    assert.deepEqual(resumed.usage, { requests: 1, inputTokens: 42, outputTokens: 4 });
+  }
+  assert.equal(new Set(paid).size, 20, "each example and description is scored exactly once, including misses");
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(opts), { modelCalls: 0, replayJudgments: 0 });
+  assert.equal(paid.length, 20);
+  assert.equal(listSkillProposals(f.db, { agentId: AGENT })[0]?.replayMetrics?.samplesEvaluated, 10);
+});
+
+test("replay resumes successful slots across scorer trips, binds the scorer and examples, and prunes removed skills", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const { runner } = fakeRunner({ description: shipDraft });
+  const paid: string[] = [];
+  const opts = f.options({ runner, enableDescriptionOptimizer: true, replayConcurrency: 1, maxConsecutiveFailures: 1,
+    scoreCatalog: async params => {
+      paid.push(JSON.stringify([params.currentRequest, params.candidates[0]!.description]));
+      if (paid.length % 2 === 0) throw new Error("down");
+      return keywordScorer(params);
+    } });
+  const pending = () => JSON.parse(f.workStore.get(SKILLS_WORK_KIND, AGENT)!.artifactJson!).pendingReplay;
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(opts), { modelCalls: 1, replayJudgments: 2 });
+  assert.doesNotMatch(JSON.stringify(pending()), /test-key|how do I ship/u);
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(opts), { modelCalls: 0, replayJudgments: 2 });
+  assert.equal(paid[2], paid[1], "retry the failed candidate");
+  assert.notEqual(paid[2], paid[0]);
+  const changed = { ...opts, decision: { ...DECISION, model: "other" } };
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(changed), { modelCalls: 0, replayJudgments: 2 });
+  assert.equal(paid[4], paid[0], "a different scorer invalidates the prior scores");
+  f.db.exec("UPDATE recall_queries SET vec_query='a different weather question' WHERE run_id='other-0'");
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(changed), { modelCalls: 0, replayJudgments: 2 });
+  assert.equal(paid[6], paid[1], "unchanged examples stay cached when an unrelated negative changes");
+  assert.ok(pending());
+  await runStewardSkillsPass({ ...changed, catalog: [] });
+  assert.equal(pending(), undefined);
+});
+
+test("a failed final negative retries only that judgment and stops after three stalls", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const { runner, calls } = fakeRunner({ description: shipDraft });
+  const { scorer, seen } = recordingScorer(async params => {
+    if (seen.length >= 20) throw new Error("down");
+    return keywordScorer(params);
+  });
+  const opts = f.options({ runner, enableDescriptionOptimizer: true, replayConcurrency: 1, maxConsecutiveFailures: 3,
+    minNegativesEvaluated: 4, maxReplayFailureRate: 1, scoreCatalog: scorer });
+  for (const count of [20, 1, 1, 1]) {
+    const result = await runStewardSkillsPass(opts);
+    assert.equal(result.rejected[0]?.reason, "indeterminate:insufficient_negatives");
+    assert.equal(result.replayJudgments, count);
+  }
+  assert.match(seen[19]!.request, /weather/u);
+  assert.deepEqual(seen.slice(20), Array(3).fill(seen[19]));
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(opts), { modelCalls: 0, replayJudgments: 0 });
+  assert.deepEqual([calls.length, seen.length], [1, 23]);
+});
+
+test("replay stalls survive negative pool changes and a changed scorer can recover", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const { runner } = fakeRunner({ description: shipDraft });
+  const opts = f.options({ runner, enableDescriptionOptimizer: true, replayConcurrency: 1, maxConsecutiveFailures: 1,
+    scoreCatalog: async () => { throw new Error("down"); } });
+  for (let i = 0; i < 3; i++) {
+    f.db.prepare("UPDATE recall_queries SET vec_query=? WHERE run_id='other-0'").run(`weather question ${i}`);
+    assert.partialDeepStrictEqual(await runStewardSkillsPass(opts), { modelCalls: Number(i === 0), replayJudgments: 1 });
+  }
+  assert.equal(JSON.parse(f.workStore.get(SKILLS_WORK_KIND, AGENT)!.artifactJson!).pendingReplay, undefined);
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(opts), { modelCalls: 0, replayJudgments: 0 });
+  assert.partialDeepStrictEqual(await runStewardSkillsPass({ ...opts, scoreCatalog: keywordScorer, replayMinUsefulness: 0.6 }),
+    { descriptionUpdates: 1, replayJudgments: 20 });
+});
+
+test("resumed replay retains per-example scores and converges when unrelated negatives enter between passes", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const { runner, calls } = fakeRunner({ description: shipDraft });
+  let clock = START;
+  const seen = new Map<string, number>();
+  const scoreCatalog: typeof keywordScorer = async params => {
+    const k = `${params.currentRequest}::${params.candidates[0]!.description}`;
+    seen.set(k, (seen.get(k) ?? 0) + 1);
+    clock += 20_000; // 3 judgments fit in a 1-minute pass
+    return keywordScorer(params);
+  };
+  let published = false;
+  for (let pass = 0; pass < 10 && !published; pass++) {
+    if (pass > 0) f.query(`churn-${pass}`, `unrelated topic ${pass}`, "channel", START - 10_000 + pass * 100);
+    const start = clock;
+    const res = await runStewardSkillsPass(f.options({
+      runner, enableDescriptionOptimizer: true, replayConcurrency: 1, maxPassMinutes: 1,
+      scoreCatalog, now: () => clock, ignoreDueAt: true,
+    }));
+    clock = Math.max(clock, start + 60_000);
+    if (res.descriptionUpdates === 1) published = true;
+  }
+  assert.equal(published, true, "replay should converge despite unrelated negative churn between passes");
+  assert.equal(calls.length, 1, "draft should only be paid once");
+  assert.deepEqual([...seen.values()].filter(n => n > 1), [], "unchanged examples must never be re-judged");
+  assert.partialDeepStrictEqual(await runStewardSkillsPass(f.options({
+    runner, enableDescriptionOptimizer: true, replayConcurrency: 1, maxPassMinutes: 1,
+    scoreCatalog, now: () => clock, ignoreDueAt: true,
+  })), { modelCalls: 0, replayJudgments: 0 });
 });
 
 test("a description apply displaces a pitfall patch, which rebases and converges without another draft", async t => {
@@ -1242,7 +1349,7 @@ test("the replay breaker stops judgments while pitfall and new skill drafting st
     maxConsecutiveFailures: 2, enableDescriptionOptimizer: true, enablePitfallPatches: true, minPitfallEvidence: 1, enableNewSkills: true });
   assert.partialDeepStrictEqual(await runStewardSkillsPass(opts), { replayJudgments: 2, modelCalls: 3, pitfallPatches: 1, newSkills: 1 });
   assert.partialDeepStrictEqual(await runStewardSkillsPass({ ...opts, scoreCatalog: keywordScorer }),
-    { modelCalls: 1, descriptionUpdates: 1, pitfallPatches: 0, newSkills: 0 });
+    { modelCalls: 0, descriptionUpdates: 1, pitfallPatches: 0, newSkills: 0 });
 });
 
 test("an exhausted pass budget prevents even the first description draft", async t => {

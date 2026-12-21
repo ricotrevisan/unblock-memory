@@ -924,6 +924,26 @@ test("Flashbulb evidence takes at most a bounded, high-salience-only reserve; re
     "prioritizeEmotionalSalience: false sends the representative sample only");
 });
 
+test("a salience write between discovery and hydration takes effect only on the next pass", async t => {
+  const f = fixture(t);
+  const path = "qmd://memory/2026-11-19.md";
+  const members = [...cluster("release").members, member("tail", { sourcePaths: [path], eventTimeSource: path })];
+  f.load([{ id: "release", members }]);
+  f.db.exec("CREATE TABLE captains_log_entries (agent_id TEXT, day TEXT, salience_score REAL) STRICT");
+  const fetch = f.analysis.fetchCluster;
+  let reads = 0;
+  f.analysis.fetchCluster = async args => {
+    if (++reads === 2) f.db.exec("INSERT INTO captains_log_entries VALUES ('main','2026-11-19',1)");
+    return fetch(args);
+  };
+  assert.equal((await f.run({ maxMembersPerCluster: 3 })).created, 1);
+  assert.equal(reads, 2);
+  assert.ok(!f.prompts[0]!.members.some(item => item.text === members[3]!.text));
+  f.advance();
+  assert.equal((await f.run({ maxMembersPerCluster: 3 })).synthesized, 1);
+  assert.ok(f.prompts[1]!.members.some(item => item.text === members[3]!.text));
+});
+
 test("chronological sample keeps oldest and newest evidence outside the representative window", async t => {
   const f = fixture(t);
   const day = (date: number) => `2026-11-${String(date).padStart(2, "0")}T19:00:00.000Z`;

@@ -6,7 +6,7 @@ import { type HostDecisionCredential } from "./decision-client.js";
 import { type DeterministicSyncResult, type Expectation, type ExpectationKind, type ResolvedExpectationStatus } from "./expectations-store.js";
 import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
-import type { WorkStore } from "./work-store.js";
+import { type WorkStore } from "./work-store.js";
 import type { SyntheticInputFilterConfig } from "./synthetic-input.js";
 /**
  * Steward Expectations pass: a fenced `WorkStore` run (`kind='expectations'`, `scope=agentId`).

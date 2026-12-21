@@ -121,12 +121,12 @@ export function createExpectationSignals(options: ExpectationSignalsOptions) {
   if (!signals) return undefined;
   const lifetime = new AbortController();
   const emits = new Set<Promise<unknown>>();
-  let match: Promise<Match> | undefined, store: ExpectationsStore | undefined, unsubscribe: (() => void) | undefined;
+  let match: Match | undefined, store: ExpectationsStore | undefined, unsubscribe: (() => void) | undefined;
   let tail = Promise.resolve(), queued = false;
   // Cumulative acks mean only the head of the queue can be in flight.
   const maxAttempts = options.maxSignalVerifyAttempts ?? 3;
   if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) throw new RangeError("Invalid maxSignalVerifyAttempts");
-  let pending: { seq: number; attempts: number; credPauses: number; judged: Set<string>; nextRetryAtMs: number; done: boolean } | undefined;
+  let pending: { seq: number; attempts: number; credPauses: number; storePauses: number; judged: Set<string>; nextRetryAtMs: number; done: boolean } | undefined;
   let timer: NodeJS.Timeout | undefined;
   const warn = (error: unknown) => {
     if (!lifetime.signal.aborted) options.logger.warn("Unblock Memory signal bridge failed", { error: String(error) });
@@ -143,14 +143,7 @@ export function createExpectationSignals(options: ExpectationSignalsOptions) {
   }
 
   async function handle(signal: SignalRecord) {
-    const isMatch = await (match ??= loadMatchSignal());
-    const db = (store ??= new ExpectationsStore(options.dbPath)).db;
-    const allowed = verify?.allowedChatTypes ? new Set(verify.allowedChatTypes) : undefined;
-    const candidates = listExpectations(db, { agentId, status: "open" }).filter(item => item.createdAtMs < signal.ts &&
-      (!allowed || allowed.has(item.chatType)) &&
-      mayInform(signal.audience, item) && triggerMatches(item).some(clause => isMatch(clause, signal)));
-    if (!candidates.length || !verify) return true;
-    if (pending?.seq !== signal.seq) pending = { seq: signal.seq, attempts: 0, credPauses: 0, judged: new Set(), nextRetryAtMs: 0, done: false };
+    if (pending?.seq !== signal.seq) pending = { seq: signal.seq, attempts: 0, credPauses: 0, storePauses: 0, judged: new Set(), nextRetryAtMs: 0, done: false };
     const retry = pending;
     if (retry.done) return true; // ack failed after verification
     const pause = (ms: number) => {
@@ -164,38 +157,56 @@ export function createExpectationSignals(options: ExpectationSignalsOptions) {
       timer = setTimeout(wake, ms).unref();
       return false;
     };
-    let decide = verify.decide;
-    if (!decide) {
-      try { decide = await defaultExpectationDecide<SignalDecisionState>(verify.decisionModel, verify.hostCredential); }
-      catch { /* Missing or unreadable credential. Retry without charging this signal. */ }
-    }
-    lifetime.signal.throwIfAborted();
     const pauseCredentials = (meta: Record<string, unknown>) => {
       const count = retry.credPauses++;
       if (count === 0) options.logger.warn("Signal verification paused: credentials unavailable", meta);
       return pause(Math.min(3_600_000, 60_000 * 2 ** Math.min(count, 6)));
     };
-    if (!decide) return pauseCredentials({ seq: signal.seq });
-    const { kind, source, actor, summary, ts } = signal;
-    let serialized: string;
-    try { serialized = JSON.stringify(signal.payload ?? {}); }
-    catch {
-      options.logger.warn("Acknowledging signal with unserializable payload", { seq: signal.seq });
-      return true;
+    let isMatch: Match, db: ExpectationsStore["db"], open: Expectation[];
+    try {
+      isMatch = match ??= await loadMatchSignal();
+      db = (store ??= new ExpectationsStore(options.dbPath)).db;
+      open = listExpectations(db, { agentId, status: "open" });
+      retry.storePauses = 0;
+    } catch (error) {
+      lifetime.signal.throwIfAborted();
+      const count = retry.storePauses++;
+      if (!count) options.logger.warn("Signal verification paused: expectations unavailable", { seq: signal.seq, error: String(error) });
+      return pause(Math.min(60_000, 1000 * 2 ** Math.min(count, 6)));
     }
-    const payload = serialized.length > 8192 ? sliceHeadSafe(serialized, 8192) + " [truncated]" : signal.payload;
-    const newSignals = [{ kind, source, actor, summary, payload, at: new Date(ts).toISOString() }];
-    const result = await verifyExpectationsFromSignal({ db, agentId, candidates, decide, skipExpectationKeys: retry.judged,
-      minConfidence: verify.minConfidence, timeoutMs: verify.timeoutMs,
-      batchSize: verify.batchSize, nowMs: now(), signal: lifetime.signal, evidenceKey: "newSignals",
-      state: openExpectations => ({ newSignals, openExpectations }), label: "Signal Bus",
-      evidence: { source: SIGNAL_DECISION_SOURCE, signalId: signal.signalId, seq: signal.seq }, onResolved: emitResolved });
-    for (const key of result.judgedKeys) retry.judged.add(key);
-    if ("error" in result) {
-      const { code, status } = decisionErrorFields(result.error);
-      if (code === "missing_credential" || code === "invalid_credential" || status === 401) {
-        return pauseCredentials({ seq: signal.seq, code, status });
+    try {
+      const allowed = verify?.allowedChatTypes ? new Set(verify.allowedChatTypes) : undefined;
+      const candidates = open.filter(item => item.createdAtMs < signal.ts &&
+        (!allowed || allowed.has(item.chatType)) &&
+        mayInform(signal.audience, item) && triggerMatches(item).some(clause => isMatch(clause, signal)));
+      if (!candidates.length || !verify) return true;
+      const { kind, source, actor, summary, ts } = signal;
+      const serialized = JSON.stringify(signal.payload ?? {});
+      const payload = serialized.length > 8192 ? sliceHeadSafe(serialized, 8192) + " [truncated]" : signal.payload;
+      const newSignals = [{ kind, source, actor, summary, payload, at: new Date(ts).toISOString() }];
+      let decide = verify.decide;
+      if (!decide) {
+        try { decide = await defaultExpectationDecide<SignalDecisionState>(verify.decisionModel, verify.hostCredential); }
+        catch { /* Missing or unreadable credential. Retry without charging this signal. */ }
       }
+      lifetime.signal.throwIfAborted();
+      if (!decide) return pauseCredentials({ seq: signal.seq });
+      const result = await verifyExpectationsFromSignal({ db, agentId, candidates, decide, skipExpectationKeys: retry.judged,
+        minConfidence: verify.minConfidence, timeoutMs: verify.timeoutMs,
+        batchSize: verify.batchSize, nowMs: now(), signal: lifetime.signal, evidenceKey: "newSignals",
+        state: openExpectations => ({ newSignals, openExpectations }), label: "Signal Bus",
+        evidence: { source: SIGNAL_DECISION_SOURCE, signalId: signal.signalId, seq: signal.seq }, onResolved: emitResolved });
+      for (const key of result.judgedKeys) retry.judged.add(key);
+      if ("error" in result) {
+        const { code, status } = decisionErrorFields(result.error);
+        if (code === "missing_credential" || code === "invalid_credential" || status === 401) {
+          return pauseCredentials({ seq: signal.seq, code, status });
+        }
+        throw result.error;
+      }
+    } catch (error) {
+      lifetime.signal.throwIfAborted();
+      const { code, status } = decisionErrorFields(error);
       const deterministic = code === "invalid_response" || code === "invalid_config" ||
         (status !== undefined && status >= 400 && status < 500 && ![408, 425, 429].includes(status));
       const attempts = ++retry.attempts;

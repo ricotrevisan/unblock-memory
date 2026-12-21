@@ -123,7 +123,7 @@ test("joy and grief with intensity flow from Inside Out through Captain's Log, O
   for (const row of outcomes) {
     const signals = JSON.parse(String(row.signals_json));
     assert.equal(row.verdict, "helped", `${String(row.subject_id)} was read; grief never turns it into hurt`);
-    assert.equal(signals.sharpDrop, true);
+    assert.equal(Object.hasOwn(signals, "sharpDrop"), false);
     assert.equal(signals.insideOutIntensity, 3);
     assert.equal(signals.negative, false);
   }

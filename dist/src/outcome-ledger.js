@@ -58,7 +58,7 @@ import { INSIDE_OUT_VALENCE_SQL } from "./emotion-baselines.js";
 import { jsonHash } from "./json-hash.js";
 import { ensureSchemaUnderWriteLock, openMemoryDatabase, readTableColumns, tableExists } from "./memory-database.js";
 import { responseOutcome } from "./response-outcome.js";
-import { WorkFenceLostError } from "./work-store.js";
+import { releaseScheduledAttempt, withStewardRun } from "./steward-pass.js";
 export const OUTCOME_LEDGER_KIND = "outcome_ledger";
 const DAY_MS = 86_400_000;
 /** Wall-clock slice after which the scoring loop yields to the event loop. */
@@ -205,7 +205,7 @@ function firstAtOrAfter(values, at, time) {
     }
     return values[lo];
 }
-function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough, errors, ooda, readTranscript) {
+function evidenceReader(db, options, windowMs, from, observedThrough, errors, ooda, readTranscript) {
     const { agentId } = options;
     const routes = tableExists(db, "skill_routing_events");
     const queries = tableExists(db, "recall_queries");
@@ -273,15 +273,6 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
     const liveGrade = insideOut ? db.prepare(`SELECT 1 FROM inside_out WHERE interaction_id=:interaction AND rubric=:rubric
     AND error IS NULL AND human_key IS :human AND (${hasPerson ? "person_id" : "NULL"}) IS :person
     AND (${valence}) IS :valence AND (${intensity}) IS :intensity`) : undefined;
-    const baseline = insideOut ? db.prepare(`SELECT count(*) n, avg(v) mean, avg(v*v) squareMean FROM (
-    SELECT ${valence} v FROM inside_out
-    WHERE ${hasPerson ? "person_id=:person" : "0 AND :person IS NOT NULL"}
-      AND rubric=:rubric AND target_at>=:since AND target_at<:before AND interaction_id!=:interaction AND error IS NULL
-    UNION ALL
-    SELECT ${valence} v FROM inside_out
-    WHERE (:person IS NULL${hasPerson ? " OR person_id IS NULL" : ""}) AND human_key=:human
-      AND rubric=:rubric AND target_at>=:since AND target_at<:before AND interaction_id!=:interaction AND error IS NULL
-  ) WHERE v IS NOT NULL`) : undefined;
     /** Returns null for a memory candidate the model never saw (not delivered and not read): it is not an exposure. */
     const byRun = new Map();
     const bySession = new Map();
@@ -301,7 +292,6 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
     const memoNextTurn = lastMemo();
     const memoAudit = lastMemo();
     const memoGrade = lastMemo();
-    const memoBaseline = lastMemo();
     return async (exposure) => {
         const { kind, subject, at, run } = exposure;
         const through = Math.min(observedThrough, at + windowMs);
@@ -355,26 +345,6 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
             person: gradePerson, sender: exposure.sender,
             provider: exposure.provider, account: exposure.account,
         })) : undefined;
-        let insideOutDelta = null;
-        let insideOutValence = null;
-        let insideOutIntensity = null;
-        let baselineCount = 0;
-        let sharpDrop = false;
-        if (current && baseline && typeof current.valence === "number") {
-            insideOutValence = current.valence;
-            insideOutIntensity = typeof current.intensity === "number" ? current.intensity : null;
-            const since = lookbackMs ? at - lookbackMs : Number.MIN_SAFE_INTEGER;
-            const history = memoBaseline(JSON.stringify([current.person_id, current.human_key, current.rubric, since, at, current.interaction_id]), () => baseline.get({
-                person: current.person_id, human: current.human_key, rubric: current.rubric,
-                since, before: at, interaction: current.interaction_id,
-            }));
-            baselineCount = Number(history.n);
-            if (baselineCount >= (options.baselineMinInteractions ?? DEFAULTS.insideOut.defaultBaselineMinInteractions)) {
-                const mean = Number(history.mean);
-                insideOutDelta = current.valence - mean;
-                sharpDrop = insideOutDelta <= -Math.max(0.25, 2 * Math.sqrt(Math.max(0, Number(history.squareMean) - mean * mean)));
-            }
-        }
         const { verdict, reason, confidence, negative } = scoreOutcome(kind, { delivered: exposure.delivered, read, opened, response });
         const episodeId = stringOrNull(episode?.id);
         const turnId = episodeId ? `episode:${episodeId}` : run ? `run:${run}` : exposure.evidence;
@@ -387,7 +357,7 @@ function evidenceReader(db, options, windowMs, lookbackMs, from, observedThrough
             return action === "post" || action === "update" || action === "upload";
         });
         const outboundDelivered = deliveredIntent ? true : receipts?.some(intent => actionOf(intent) === undefined) ? undefined : false;
-        const emotion = { insideOutDelta, insideOutValence, insideOutIntensity, baselineCount, sharpDrop };
+        const emotion = { insideOutValence: current?.valence ?? null, insideOutIntensity: current?.intensity ?? null };
         return {
             session, verdict, confidence,
             signals: { delivered: exposure.delivered, opened, read, responseOutcome: response?.status ?? null,
@@ -453,7 +423,7 @@ function parseResponse(json) {
 }
 /** No model call. Publish idempotent chunks under the lease fence; only a finished pass advances the sweep cursor. */
 export async function runOutcomeLedgerPass(options) {
-    const { agentId, owner, workStore, signal, now = Date.now } = options;
+    const { agentId, workStore, now = Date.now } = options;
     const intervalMs = (options.intervalMinutes ?? 60) * 60_000;
     const lookbackMs = options.lookbackMs ?? 7 * DAY_MS;
     const rescanMs = options.lateEvidenceRescanMs ?? Math.min(lookbackMs, 2 * DAY_MS);
@@ -474,21 +444,23 @@ export async function runOutcomeLedgerPass(options) {
     }
     if (heartbeatMs > leaseMs)
         throw new RangeError("Outcome ledger heartbeat must not exceed the lease");
-    if (signal?.aborted)
-        return { status: "aborted" };
     const startedAt = now();
     const nextDueAt = startedAt + intervalMs;
-    const key = { kind: OUTCOME_LEDGER_KIND, scope: agentId, mode: "run" };
     const recipeHash = options.recipeHash || "default";
-    workStore.enqueue({ ...key, recipeHash, now: startedAt });
-    const claim = workStore.claim({ ...key, owner, leaseMs, now: startedAt, expectedRecipeHash: recipeHash, ignoreDueAt: options.ignoreDueAt });
-    if (!claim)
-        return { status: workStore.get(key.kind, key.scope)?.status === "running" ? "already_running" : "not_due" };
     let worker;
-    try {
+    return withStewardRun(options, {
+        kind: OUTCOME_LEDGER_KIND, startedAt, recipeHash,
+        onSkip: status => ({ status }),
+        onError(claim, status, reason) {
+            if (claim)
+                releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt: nextDueAt, usage: undefined, now });
+            return status === "aborted" ? { status } : { status, reason };
+        },
+    }, async (claim, signal) => {
         const env_1 = { stack: [], error: void 0, hasError: false };
         try {
             const ooda = __addDisposableResource(env_1, options.transcriptSource?.kind === "ooda" ? await OodaTranscriptSource.open(options.transcriptSource) : undefined, false);
+            signal.throwIfAborted();
             const { db } = new OutcomeLedgerStore(workStore.db);
             const watermark = readWatermark(claim.artifactJson);
             const retentionFloor = retentionMs ? startedAt - retentionMs : Number.MIN_SAFE_INTEGER;
@@ -499,15 +471,14 @@ export async function runOutcomeLedgerPass(options) {
             const sweepBudget = watermark.lastMeasuredAtMs ? (rescanMs || lookbackMs) : lookbackMs;
             const sweep = watermark.sweep ?? { through, from: sweepBudget
                     ? Math.min(through, (watermark.lastMeasuredAtMs || through) - sweepBudget) : Number.MIN_SAFE_INTEGER };
-            let heartbeatAt = performance.now();
-            let yieldAt = heartbeatAt;
+            let yieldAt = performance.now();
             const page = exposures(db, agentId, { ...sweep, from: Math.max(sweep.from, retentionFloor) }, maxRows ? maxRows + 1 : -1);
             const hasMore = maxRows > 0 && page.length > maxRows;
             if (hasMore)
                 page.pop();
             const source = options.transcriptSource;
             const errors = [];
-            const evaluate = evidenceReader(db, options, windowMs, lookbackMs, Number(page[0]?.at ?? startedAt), startedAt, errors, ooda, source?.kind === "ooda" ? request => {
+            const evaluate = evidenceReader(db, options, windowMs, Number(page[0]?.at ?? startedAt), startedAt, errors, ooda, source?.kind === "ooda" ? request => {
                 worker ??= openWorkerReader(resolveWorkerSpec(new URL("./outcome-transcript-worker.ts", import.meta.url)), { workerData: source, signal });
                 return worker.request(request);
             } : undefined);
@@ -539,9 +510,8 @@ export async function runOutcomeLedgerPass(options) {
             let preparedErasureRevision = 0n;
             let measured = 0;
             const publish = () => {
-                signal?.throwIfAborted();
+                signal.throwIfAborted();
                 workStore.withFence(claim, () => {
-                    // A baseline can include grades linked to someone other than the current (unlinked) reply.
                     // Any intervening purge invalidates the prepared emotion only; non-emotion evidence still commits.
                     const erasuresUnchanged = erasureRevision() === preparedErasureRevision;
                     for (const write of writes)
@@ -553,12 +523,8 @@ export async function runOutcomeLedgerPass(options) {
             for (const row of page) {
                 if (performance.now() - yieldAt >= YIELD_SLICE_MS) {
                     await setImmediate();
-                    signal?.throwIfAborted();
+                    signal.throwIfAborted();
                     yieldAt = performance.now();
-                }
-                if (performance.now() - heartbeatAt >= heartbeatMs) {
-                    workStore.renew(claim, leaseMs, now());
-                    heartbeatAt = performance.now();
                 }
                 const exposure = last = decodeExposure(row);
                 if (!writes.length)
@@ -598,7 +564,7 @@ export async function runOutcomeLedgerPass(options) {
                 publish();
             async function maintain(select, write) {
                 for (let after = "";;) {
-                    signal?.throwIfAborted();
+                    signal.throwIfAborted();
                     const ids = select(after);
                     if (!ids.length)
                         return;
@@ -608,10 +574,6 @@ export async function runOutcomeLedgerPass(options) {
                     if (ids.length < chunkSize)
                         return;
                     await setImmediate();
-                    if (performance.now() - heartbeatAt >= heartbeatMs) {
-                        workStore.renew(claim, leaseMs, now());
-                        heartbeatAt = performance.now();
-                    }
                 }
             }
             if (!watermark.valenceAttributionRepaired) {
@@ -630,7 +592,7 @@ export async function runOutcomeLedgerPass(options) {
             const artifact = { schemaVersion: 1, lastMeasuredAtMs,
                 ...(hasMore && cursor ? { sweep: { from: sweep.from, through: sweep.through, after: cursor } } : {}),
                 valenceAttributionRepaired: true };
-            signal?.throwIfAborted();
+            signal.throwIfAborted();
             workStore.commitWithDomain(claim, { nextDueAt, keepArtifact: true, now: now() }, () => {
                 workStore.stageArtifact(claim, { stage: "watermark", artifactJson: JSON.stringify(artifact), now: now() });
             });
@@ -643,22 +605,7 @@ export async function runOutcomeLedgerPass(options) {
         finally {
             __disposeResources(env_1);
         }
-    }
-    catch (error) {
-        const reason = signal?.aborted ? "aborted" : error instanceof WorkFenceLostError ? "fence_lost"
-            : error instanceof Error ? error.message : String(error);
-        try {
-            workStore.fail(claim, { error: reason, retryAt: nextDueAt, now: now() });
-        }
-        catch (failure) {
-            if (!(failure instanceof WorkFenceLostError))
-                throw failure;
-        }
-        return signal?.aborted ? { status: "aborted" } : { status: "failed", reason };
-    }
-    finally {
-        await worker?.close();
-    }
+    }).finally(() => worker?.close());
 }
 function verdictCounts(row) {
     return { helped: Number(row?.helped ?? 0), ignored: Number(row?.ignored ?? 0), hurt: Number(row?.hurt ?? 0) };
@@ -710,15 +657,4 @@ export function summarizeOutcomeMetrics(dbOrStore, options) {
         ...metrics(rows.find(row => row.recipe === null)),
         byRecipe: Object.fromEntries(rows.flatMap(row => typeof row.recipe === "string" ? [[row.recipe, metrics(row)]] : [])),
     };
-}
-/** Net score is the signed count of helpful minus harmful outcomes; ignored is neutral. */
-export function getSubjectOutcomeStats(dbOrStore, options) {
-    const db = dbFor(dbOrStore);
-    const row = tableExists(db, "memory_outcomes") ? db.prepare(`SELECT
-    count(*) FILTER (WHERE verdict='helped') helped, count(*) FILTER (WHERE verdict='ignored') ignored,
-    count(*) FILTER (WHERE verdict='hurt') hurt FROM memory_outcomes
-    WHERE agent_id=? AND subject_kind=? AND subject_id=? AND measured_at>=?`)
-        .get(options.agentId, options.subjectKind, options.subjectId, options.sinceMs ?? Number.MIN_SAFE_INTEGER) : undefined;
-    const counts = verdictCounts(row);
-    return { ...counts, netScore: counts.helped - counts.hurt };
 }
