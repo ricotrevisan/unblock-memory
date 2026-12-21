@@ -15,7 +15,6 @@ import { compiledModule, runPlainNode } from "./helpers/plain-node.js";
 const NOW = Date.parse("2026-11-27T12:00:00Z");
 const MINUTE = 60_000;
 const BLOCKER_AUDIENCE = "channel:slack:team:C1";
-const blockerKey = (topic: string) => `captains_log_topic:${JSON.stringify([BLOCKER_AUDIENCE, topic])}`;
 
 // Exact production DDL (steward-captains-log.ts / people-store.ts) so ingestion runs against the real shapes.
 const CAPTAINS_LOG_DDL = `CREATE TABLE IF NOT EXISTS captains_log_entries (

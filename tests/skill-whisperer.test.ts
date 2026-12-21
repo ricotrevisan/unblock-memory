@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { resolveConfig, type UnblockMemoryConfig } from "../src/config.js";
+import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { WhispererDiagnostics } from "../src/diagnostics.js";
 import { runOutcomeLedgerPass, summarizeOutcomeMetrics } from "../src/outcome-ledger.js";
@@ -19,7 +19,6 @@ import { WorkStore } from "../src/work-store.js";
 import { MAX_SKILL_QUERY_CHARS } from "../src/whisperer-context.js";
 
 type Runtime = Parameters<typeof registerSkillWhisperer>[1];
-type DecisionModel = UnblockMemoryConfig["decisionModel"];
 type Context = { trigger: string; agentId: string; sessionId: string; sessionKey?: string; runId: string };
 type Prompt = (event: { prompt: string; messages: unknown[] }, context: Context) => Promise<{ appendContext: string } | undefined>;
 type Read = (event: { toolName: string; params: Record<string, unknown>; error?: string; result?: unknown },

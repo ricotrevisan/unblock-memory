@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { Type, type Static } from "typebox";
-import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import type { DeepThoughtOutcome } from "./deep-thought.js";
+import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 /**
@@ -47,7 +48,7 @@ export type OvernightInvestigateParams = {
     signal?: AbortSignal;
 };
 export type OvernightInvestigateResult = {
-    status: "complete" | string;
+    status: DeepThoughtOutcome["status"];
     answer?: string;
     confidence?: string;
     citations: OvernightCitation[];

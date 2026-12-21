@@ -28,7 +28,7 @@ type Prompt = {
     promptCacheKey?: string;
     signal?: AbortSignal;
 };
-export type StewardCompleteRequest<T> = Prompt & {
+export type StewardCompleteRequest<_T = unknown> = Prompt & {
     schema: Schema;
     timeoutMs?: number;
     maxRetries?: number;
@@ -51,7 +51,7 @@ export type StewardCompleteResult<T> = Failure | {
     model?: string;
     backend: Backend;
 };
-export type StewardRunRequest<T> = Prompt & {
+export type StewardRunRequest<_T = unknown> = Prompt & {
     tools: readonly StewardToolDef[];
     submitSchema: Schema;
     submitDescription?: string;

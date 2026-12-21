@@ -9,8 +9,7 @@ import { redactSecrets, redactStructured, WORKSPACE_AUDIENCE } from "./expectati
 import { tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { appendSkillPitfalls, applyApprovedProposalAsync, ensureSkillProposalsSchema, isAdmittedSkillPath, listSkillProposals, replaceSkillDescription, requeueAutoApprovedProposal, reviewSkillProposal, sha256, SKILL_FILE_NAME, SkillProposalError, SkillProposalValidationError, supersedeSkillProposal, upsertSkillProposal, validateSkillProposalInput, } from "./skill-proposals-store.js";
-import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
-import { isProviderWideFailure } from "./steward-runner.js";
+import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
 /**
  * Self-writing skills, review-only. One fenced, per-agent pass drafts three proposal kinds into `skill_proposals`
@@ -852,7 +851,7 @@ export async function runStewardSkillsPass(options) {
         };
         const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
         const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
-        let consecutiveProviderFailures = 0;
+        const breaker = createStewardBreaker(maxConsecutiveFailures);
         let modelUnavailable = false;
         const complete = async (purpose, schema, systemPrompt, userPrompt) => {
             const completion = await abortable(runner.complete({ purpose: `${SKILLS_WORK_KIND}:${purpose}`, schema,
@@ -861,24 +860,21 @@ export async function runStewardSkillsPass(options) {
             modelCalls++;
             if (!completion.ok) {
                 signal.throwIfAborted();
-                if (completion.code === "missing_credentials" || completion.code === "auth_denied" || completion.code === "aborted") {
+                const failure = classifyStewardFailure(completion.code, completion.error);
+                if (failure.stopImmediately) {
                     modelUnavailable = true;
                 }
-                else if (isProviderWideFailure(completion.code, completion.error)) {
-                    consecutiveProviderFailures++;
-                    if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
-                        modelUnavailable = true;
+                else if (failure.countsForBreaker && breaker.recordFailure()) {
+                    modelUnavailable = true;
                 }
             }
             else {
-                consecutiveProviderFailures = 0;
+                breaker.recordSuccess();
             }
             return completion;
         };
         const modelFailed = (kind, name, code) => {
             errors.push(`${kind}:${name}:${code}`);
-            if (code === "missing_credentials" || code === "auth_denied")
-                modelUnavailable = true;
         };
         const isModelUnavailable = () => modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs);
         const ctx = { db, agentId, since, signal, skills, turns, routeRun, maxEvidencePerSkill, maxEvidenceChars,

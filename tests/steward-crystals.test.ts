@@ -985,4 +985,35 @@ test("converging clusters do not ping-pong across passes, invalid/empty synthesi
   const p3 = await f3.run({ runner: outageRunner, maxConsecutiveFailures: 2 });
   assert.equal(p3.status, "ok");
   assert.equal(outageCalls, 3, "interleaved invalid_output does not reset consecutiveProviderFailures; breaker stops on 2nd provider failure");
+
+  // Ambiguous failures (timeout, non-overload provider_error) trip maxConsecutiveFailures WITHOUT caching
+  // permanent skips, so a provider hiccup mid-pass stops cleanly and recovers on the next pass.
+  for (const code of ["timeout", "provider_error"] as const) {
+    const fAmb = fixture(t);
+    fAmb.load([
+      { id: "amb-1", members: [member("a1a"), member("a1b"), member("a1c")] },
+      { id: "amb-2", members: [member("a2a"), member("a2b"), member("a2c")] },
+      { id: "amb-3", members: [member("a3a"), member("a3b"), member("a3c")] },
+      { id: "amb-4", members: [member("a4a"), member("a4b"), member("a4c")] },
+    ]);
+    let ambCalls = 0;
+    let healthy = false;
+    const ambRunner: CrystalsPassOptions["runner"] = { async complete<T>(req: { userPrompt: string }) {
+      ambCalls += 1;
+      if (healthy || req.userPrompt.includes("a1a")) {
+        const title = req.userPrompt.includes("a1a") ? "Crystal A1"
+          : req.userPrompt.includes("a2a") ? "Crystal A2"
+          : req.userPrompt.includes("a3a") ? "Crystal A3" : "Crystal A4";
+        return { ok: true, data: synthesis(["m1", "m2"], title, `${title} summary`) as T, usage: { requests: 1 }, backend: "host_llm" };
+      }
+      return { ok: false, code, error: "provider=openai, stopReason=error", retryable: false, usage: { requests: 1 } };
+    } };
+    const p1Amb = await fAmb.run({ runner: ambRunner, modelId: "m-amb", maxConsecutiveFailures: 2 });
+    assert.equal(p1Amb.created, 1, `${code}: first cluster succeeds`);
+    assert.equal(ambCalls, 3, `${code}: stops after 2 consecutive failures mid-pass (1 ok + 2 fails)`);
+    healthy = true;
+    fAmb.advance();
+    const p2Amb = await fAmb.run({ runner: ambRunner, modelId: "m-amb", maxConsecutiveFailures: 2 });
+    assert.equal(p2Amb.created, 3, `${code}: failed clusters are NOT permanently skipped and recover on pass 2`);
+  }
 });

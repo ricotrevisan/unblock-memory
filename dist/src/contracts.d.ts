@@ -8,7 +8,7 @@ export type MemoryPluginRuntimeContract = NonNullable<MemoryPluginCapability["ru
 type ManagerLookup = Awaited<ReturnType<MemoryPluginRuntimeContract["getMemorySearchManager"]>>;
 export type MemorySearchManagerContract = NonNullable<ManagerLookup["manager"]>;
 export type MemoryProviderStatus = ReturnType<MemorySearchManagerContract["status"]>;
-export type MemorySearchResult = Awaited<ReturnType<MemorySearchManagerContract["search"]>>[number];
+type MemorySearchResult = Awaited<ReturnType<MemorySearchManagerContract["search"]>>[number];
 export type CorpusMemorySearchResult = MemorySearchResult & {
     corpus: string;
     session?: SessionMetadata;

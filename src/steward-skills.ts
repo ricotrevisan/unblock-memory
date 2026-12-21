@@ -18,8 +18,8 @@ import {
   type SkillProposal, type SkillProposalInput, type SkillProposalKind,
   type SkillProposalUpsertResult, type SkillReplayMetrics, type SkillSource,
 } from "./skill-proposals-store.js";
-import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
-import { isProviderWideFailure, type StewardCompleteResult, type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import type { StewardCompleteResult, StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
 
 // Loaded by plain-Node workers and offline tools (`memory-steward skills`): keep this module free of `openclaw`.
@@ -987,7 +987,7 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
     };
     const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
     const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
-    let consecutiveProviderFailures = 0;
+    const breaker = createStewardBreaker(maxConsecutiveFailures);
     let modelUnavailable = false;
     const complete = async <T>(purpose: string, schema: CompleteSchema, systemPrompt: string, userPrompt: string) => {
       const completion = await abortable(runner!.complete<T>({ purpose: `${SKILLS_WORK_KIND}:${purpose}`, schema,
@@ -996,20 +996,19 @@ export async function runStewardSkillsPass(options: StewardSkillsPassOptions): P
       modelCalls++;
       if (!completion.ok) {
         signal.throwIfAborted();
-        if (completion.code === "missing_credentials" || completion.code === "auth_denied" || completion.code === "aborted") {
+        const failure = classifyStewardFailure(completion.code, completion.error);
+        if (failure.stopImmediately) {
           modelUnavailable = true;
-        } else if (isProviderWideFailure(completion.code, completion.error)) {
-          consecutiveProviderFailures++;
-          if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
+        } else if (failure.countsForBreaker && breaker.recordFailure()) {
+          modelUnavailable = true;
         }
       } else {
-        consecutiveProviderFailures = 0;
+        breaker.recordSuccess();
       }
       return completion;
     };
     const modelFailed = (kind: SkillProposalKind, name: string, code: string) => {
       errors.push(`${kind}:${name}:${code}`);
-      if (code === "missing_credentials" || code === "auth_denied") modelUnavailable = true;
     };
     const isModelUnavailable = () => modelUnavailable || (maxPassMs > 0 && modelCalls > 0 && now() - startedAt >= maxPassMs);
 

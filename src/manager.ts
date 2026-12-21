@@ -48,7 +48,6 @@ import type {
   MemoryReadResult,
   MemoryRequestContext,
   MemorySearchManagerContract,
-  MemorySearchResult,
   MemorySyncParams,
   SessionSearchFilter,
 } from "./contracts.js";

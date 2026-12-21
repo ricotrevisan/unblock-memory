@@ -11,8 +11,7 @@ import { conversationAudienceKey, directAudienceKey, redactSecrets } from "./exp
 import { immediateTransaction, tableExists } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { waitForPublicationLock } from "./skill-proposals-store.js";
-import { claimStewardRun, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseScheduledAttempt, scheduledRetryDueAt } from "./steward-pass.js";
-import { isProviderWideFailure } from "./steward-runner.js";
+import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt, scheduledRetryDueAt } from "./steward-pass.js";
 import { budgetSequencePrefix, captureWindowStart, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA, parseTranscriptMessage, readActiveSessionWindows, readSessionCandidates, ROUTINE_PING, runStewardExcerptRead, UNSEEN_SEQUENCE, } from "./steward-transcript.js";
 export const CAPTAINS_LOG_KIND = "captains_log";
 export const CAPTAINS_LOG_SCHEMA = Type.Object({
@@ -499,7 +498,7 @@ function clampNegativeTimes(data) {
  * The capture a read earns: per-session sequences and partial-message offsets. Capture time never passes a message a
  * budget still owes (`resumeAtMs`, which may hold it back) and otherwise never moves backwards.
  */
-function captureOf(watermark, read, startedAt) {
+function captureOf(read, startedAt) {
     const sessionMaxSeq = Object.fromEntries(read.excerpts.map(({ sessionId, maxSeq }) => [sessionId, maxSeq]));
     const sessionPartial = Object.fromEntries(read.excerpts.flatMap(({ sessionId, partial }) => partial ? [[sessionId, partial]] : []));
     return { capturedAtMs: startedAt, ...(read.resumeAtMs !== undefined ? { resumeAtMs: read.resumeAtMs } : {}), sessionMaxSeq,
@@ -631,7 +630,7 @@ export async function runCaptainsLogPass(options) {
             // A complete empty read covered the held window, so it releases the hold.
             const { resumeAtMs: held, ...released } = watermark;
             finish(read.sourceUnavailable ? { ...watermark, resumeAtMs: Math.min(held ?? windowStart, windowStart) }
-                : read.resumeAtMs !== undefined ? applyCapture(watermark, captureOf(watermark, read, startedAt))
+                : read.resumeAtMs !== undefined ? applyCapture(watermark, captureOf(read, startedAt))
                     : pending || held !== undefined ? released : undefined);
             return result({ status: "empty" });
         }
@@ -653,7 +652,7 @@ export async function runCaptainsLogPass(options) {
         const allowedDaily = new Set(options.dailyLogChatTypes ?? ["workspace", "channel"]);
         const dailyEligible = new WeakSet();
         let skipReason;
-        let consecutiveProviderFailures = 0;
+        const breaker = createStewardBreaker(maxConsecutiveFailures);
         let attempted = 0;
         let yielded = false;
         let strikeableFailure = false;
@@ -686,22 +685,22 @@ export async function runCaptainsLogPass(options) {
                 }), signal);
                 usage = mergeCompletionUsage(usage, completion.usage);
                 if (!completion.ok) {
-                    if (completion.code === "aborted") {
+                    const failure = classifyStewardFailure(completion.code, completion.error);
+                    if (failure.kind === "aborted") {
                         if (!completed.length)
                             return release("aborted");
                         distillationError ??= completion.code;
                         break;
                     }
                     distillationError ??= completion.code;
-                    strikeableFailure ||= isStrikeableScheduledFailure(completion.code);
-                    if (isProviderWideFailure(completion.code, completion.error)) {
-                        consecutiveProviderFailures++;
-                        if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
-                            break;
-                    }
+                    strikeableFailure ||= failure.strikeable;
+                    if (failure.kind === "auth")
+                        break;
+                    if (failure.countsForBreaker && breaker.recordFailure())
+                        break;
                     continue;
                 }
-                consecutiveProviderFailures = 0;
+                breaker.recordSuccess();
                 skipReason ??= completion.data.skipReason;
                 if (completion.data.shouldAppend) {
                     const captured = captureEntries(completion.data.entries, bucket, audienceKey);
@@ -717,8 +716,7 @@ export async function runCaptainsLogPass(options) {
                 const message = redactSecrets(error instanceof Error ? error.message : String(error));
                 distillationError ??= message;
                 strikeableFailure = true;
-                consecutiveProviderFailures++;
-                if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures)
+                if (breaker.recordFailure())
                     break;
             }
         }
@@ -732,7 +730,7 @@ export async function runCaptainsLogPass(options) {
         const partialPass = Boolean(distillationError) || yielded;
         const strikeablePartial = Boolean(distillationError) && strikeableFailure;
         const nextStrikes = strikeablePartial ? priorStrikes + 1 : 0;
-        const capture = captureOf(watermark, partialPass ? { excerpts: completed, resumeAtMs: windowStart } : read, startedAt);
+        const capture = captureOf(partialPass ? { excerpts: completed, resumeAtMs: windowStart } : read, startedAt);
         const dueAt = strikeablePartial ? scheduledRetryDueAt(now(), baseRetryMs, priorStrikes)
             : partialPass ? retryDueAt() : targetDueAt;
         if (!entries.length) {

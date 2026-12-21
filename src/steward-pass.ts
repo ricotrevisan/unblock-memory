@@ -1,4 +1,4 @@
-import type { StewardErrorCode, StewardUsage } from "./steward-runner.js";
+import { isProviderWideFailure, type StewardErrorCode, type StewardUsage } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkHeartbeat, type WorkMode, type WorkStore } from "./work-store.js";
 
 // Loaded by plain-Node workers and offline tools (`memory-steward overnight`): keep this module free of `openclaw`.
@@ -91,13 +91,114 @@ const STRIKEABLE_ERROR_CODES = {
   provider_error: true,
 } as const satisfies Record<StewardErrorCode, boolean>;
 
+type StewardFailureKind =
+  | "aborted"
+  | "auth"
+  | "provider_wide"
+  | "ambiguous_provider"
+  | "invalid_output"
+  | "item_limit";
+
+const STEWARD_FAILURE_KIND = {
+  aborted: "aborted",
+  missing_credentials: "auth",
+  auth_denied: "auth",
+  lifecycle_reload: "provider_wide",
+  transient_provider: "provider_wide",
+  gateway_timeout: "provider_wide",
+  timeout: "ambiguous_provider",
+  provider_error: "ambiguous_provider",
+  invalid_output: "invalid_output",
+  context_overflow: "item_limit",
+  budget_exhausted: "item_limit",
+} as const satisfies Record<StewardErrorCode, StewardFailureKind>;
+
+const FORMAT_PROVIDER_DETAIL_CODES = {
+  aborted: false,
+  missing_credentials: false,
+  auth_denied: false,
+  lifecycle_reload: false,
+  transient_provider: true,
+  gateway_timeout: true,
+  timeout: true,
+  provider_error: true,
+  invalid_output: false,
+  context_overflow: false,
+  budget_exhausted: false,
+} as const satisfies Record<StewardErrorCode, boolean>;
+
+export type StewardFailureClassification = {
+  readonly code: StewardErrorCode;
+  readonly kind: StewardFailureKind;
+  /** True for `aborted` or `auth` faults that must stop the pass immediately without advancing the breaker. */
+  readonly stopImmediately: boolean;
+  /** True for provider-wide outages (`transient_provider`, `gateway_timeout`, `lifecycle_reload`, or overload details). */
+  readonly providerWide: boolean;
+  /** True when the failure advances a pass's consecutive-failure circuit breaker (`provider_wide` or `ambiguous_provider`). */
+  readonly countsForBreaker: boolean;
+  /** True for deterministic item-scoped faults (`invalid_output`, `context_overflow`, `budget_exhausted`). */
+  readonly itemScoped: boolean;
+  /** True when a scheduled `mode='run'` pass should increment strikes for exponential backoff. */
+  readonly strikeable: boolean;
+  /** True when provider/backend error detail should be formatted into the failure string. */
+  readonly formatProviderDetail: boolean;
+  /** True when formatting provider detail should also prefix the specific error code (false for generic `provider_error`). */
+  readonly includeCodeInDetail: boolean;
+};
+
+/** Single canonical owner for classifying `StewardErrorCode` outcomes across all Steward passes. */
+export function classifyStewardFailure(code: StewardErrorCode, error?: string): StewardFailureClassification {
+  const baseKind: StewardFailureKind = Object.hasOwn(STEWARD_FAILURE_KIND, code)
+    ? STEWARD_FAILURE_KIND[code]
+    : "ambiguous_provider";
+  const promotedProviderWide = baseKind === "ambiguous_provider" && isProviderWideFailure(code, error);
+  const kind: StewardFailureKind = promotedProviderWide ? "provider_wide" : baseKind;
+  return {
+    code,
+    kind,
+    stopImmediately: kind === "aborted" || kind === "auth",
+    providerWide: kind === "provider_wide",
+    countsForBreaker: kind === "provider_wide" || kind === "ambiguous_provider",
+    itemScoped: kind === "invalid_output" || kind === "item_limit",
+    strikeable: Object.hasOwn(STRIKEABLE_ERROR_CODES, code) ? STRIKEABLE_ERROR_CODES[code] : true,
+    formatProviderDetail: Object.hasOwn(FORMAT_PROVIDER_DETAIL_CODES, code) ? FORMAT_PROVIDER_DETAIL_CODES[code] : true,
+    includeCodeInDetail: code !== "provider_error",
+  };
+}
+
+export type StewardBreaker = {
+  /** Number of consecutive counted failures since the last model success. */
+  readonly count: number;
+  /** True once `count >= maxConsecutiveFailures` (never trips when `maxConsecutiveFailures <= 0`). */
+  readonly tripped: boolean;
+  /** Reset the streak on a genuine model success only. */
+  recordSuccess(): void;
+  /** Advance the streak by one failure; returns whether the breaker is now tripped. */
+  recordFailure(): boolean;
+};
+
+/** Shared consecutive-failure circuit breaker for Steward passes; only genuine successes may reset the streak. */
+export function createStewardBreaker(maxConsecutiveFailures: number): StewardBreaker {
+  const limit = Math.max(0, maxConsecutiveFailures);
+  let failures = 0;
+  return {
+    get count() { return failures; },
+    get tripped() { return limit > 0 && failures >= limit; },
+    recordSuccess() { failures = 0; },
+    recordFailure() {
+      failures += 1;
+      return limit > 0 && failures >= limit;
+    },
+  };
+}
+
 /**
  * Whether a scheduled `mode='run'` failure should increment consecutive strikes for exponential backoff.
  * Provider timeouts (including Cloudflare 524 / 504 / 408), context overflows, malformed output, budget exhaustion
  * and persistent provider errors back off; graceful aborts, missing credentials, auth denials, short-lived transient
  * provider blips and local filesystem guards stay at 0 strikes.
  */
-export function isStrikeableScheduledFailure(reason: string): boolean {
+function isStrikeableScheduledFailure(reason: string): boolean {
   if (!reason) return false;
   if (Object.hasOwn(STRIKEABLE_ERROR_CODES, reason)) {
     return STRIKEABLE_ERROR_CODES[reason as StewardErrorCode];

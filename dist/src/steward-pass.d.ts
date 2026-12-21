@@ -1,4 +1,4 @@
-import type { StewardUsage } from "./steward-runner.js";
+import { type StewardErrorCode, type StewardUsage } from "./steward-runner.js";
 import { type WorkClaim, type WorkMode, type WorkStore } from "./work-store.js";
 /**
  * Lease mechanics shared by the fenced Steward passes. Acquisition, publication and each pass's retry/abort precedence
@@ -57,14 +57,41 @@ export declare function releaseScheduledAttempt(workStore: WorkStore, claim: Wor
     usage: StewardUsage | undefined;
     now: () => number;
 }): number | undefined;
-/**
- * Whether a scheduled `mode='run'` failure should increment consecutive strikes for exponential backoff.
- * Provider timeouts (including Cloudflare 524 / 504 / 408), context overflows, malformed output, budget exhaustion
- * and persistent provider errors back off; graceful aborts, missing credentials, auth denials, short-lived transient
- * provider blips and local filesystem guards stay at 0 strikes.
- */
-export declare function isStrikeableScheduledFailure(reason: string): boolean;
+type StewardFailureKind = "aborted" | "auth" | "provider_wide" | "ambiguous_provider" | "invalid_output" | "item_limit";
+export type StewardFailureClassification = {
+    readonly code: StewardErrorCode;
+    readonly kind: StewardFailureKind;
+    /** True for `aborted` or `auth` faults that must stop the pass immediately without advancing the breaker. */
+    readonly stopImmediately: boolean;
+    /** True for provider-wide outages (`transient_provider`, `gateway_timeout`, `lifecycle_reload`, or overload details). */
+    readonly providerWide: boolean;
+    /** True when the failure advances a pass's consecutive-failure circuit breaker (`provider_wide` or `ambiguous_provider`). */
+    readonly countsForBreaker: boolean;
+    /** True for deterministic item-scoped faults (`invalid_output`, `context_overflow`, `budget_exhausted`). */
+    readonly itemScoped: boolean;
+    /** True when a scheduled `mode='run'` pass should increment strikes for exponential backoff. */
+    readonly strikeable: boolean;
+    /** True when provider/backend error detail should be formatted into the failure string. */
+    readonly formatProviderDetail: boolean;
+    /** True when formatting provider detail should also prefix the specific error code (false for generic `provider_error`). */
+    readonly includeCodeInDetail: boolean;
+};
+/** Single canonical owner for classifying `StewardErrorCode` outcomes across all Steward passes. */
+export declare function classifyStewardFailure(code: StewardErrorCode, error?: string): StewardFailureClassification;
+export type StewardBreaker = {
+    /** Number of consecutive counted failures since the last model success. */
+    readonly count: number;
+    /** True once `count >= maxConsecutiveFailures` (never trips when `maxConsecutiveFailures <= 0`). */
+    readonly tripped: boolean;
+    /** Reset the streak on a genuine model success only. */
+    recordSuccess(): void;
+    /** Advance the streak by one failure; returns whether the breaker is now tripped. */
+    recordFailure(): boolean;
+};
+/** Shared consecutive-failure circuit breaker for Steward passes; only genuine successes may reset the streak. */
+export declare function createStewardBreaker(maxConsecutiveFailures: number): StewardBreaker;
 /** Exponential retry timestamp for scheduled `mode='run'` stewards: baseDelayMs * 2^strikes, capped at maxBackoffMs (default 6h). */
 export declare function scheduledRetryDueAt(nowMs: number, baseDelayMs: number, consecutiveStrikes: number, maxBackoffMs?: number): number;
 /** Sums two completion receipts; a token or cost field appears once either side reported it. */
 export declare function mergeCompletionUsage(total: StewardUsage | undefined, next: StewardUsage): StewardUsage;
+export {};

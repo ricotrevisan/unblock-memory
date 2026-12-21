@@ -15,8 +15,8 @@ import {
 import { nonBlank } from "./guards.js";
 import { inTransaction } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
-import { claimStewardRun, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
-import { isProviderWideFailure, providerExceptionDetail, type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import { providerExceptionDetail, type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import {
   budgetSequencePrefix, captureWindowStart, earliestOwed, humanChannelLabel, isCronSessionKey, outstandingAt, PARTIAL_MESSAGE_SCHEMA,
   parseTranscriptMessage, readActiveSessionWindows, readSessionCandidates, ROUTINE_PING, runStewardExcerptRead, UNSEEN_SEQUENCE,
@@ -463,9 +463,9 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
     const mirrorSelfWork = options.mirrorSelfWork !== false;
     const systemPrompt = mirrorSelfWork ? EXTRACTION_PROMPT : EXTRACTION_PROMPT + OTHERS_ONLY;
 
-    const complete = async (userPrompt: string): Promise<ExpectationExtraction | "aborted" | { failed: string; providerWide: boolean; strikeable: boolean }> => {
-      const failure = (detail: string, providerWide: boolean, strikeable: boolean) =>
-        ({ failed: `provider_error(extraction, ${redactSecrets(detail).split(/[\r\n]/u, 1)[0]})`, providerWide, strikeable });
+    const complete = async (userPrompt: string): Promise<ExpectationExtraction | "aborted" | { failed: string; countsForBreaker: boolean; stopImmediately: boolean; strikeable: boolean }> => {
+      const failure = (detail: string, countsForBreaker: boolean, strikeable: boolean, stopImmediately = false) =>
+        ({ failed: `provider_error(extraction, ${redactSecrets(detail).split(/[\r\n]/u, 1)[0]})`, countsForBreaker, stopImmediately, strikeable });
       let completion;
       try {
         completion = await abortable(runner.complete<ExpectationExtraction>({
@@ -477,14 +477,13 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
       }
       usage = mergeCompletionUsage(usage, completion.usage);
       if (!completion.ok) {
-        if (completion.code === "aborted") return "aborted";
-        const providerWide = isProviderWideFailure(completion.code, completion.error);
-        const strikeable = isStrikeableScheduledFailure(completion.code);
-        if (!["provider_error", "transient_provider", "timeout", "gateway_timeout"].includes(completion.code)) {
-          return { failed: completion.code, providerWide, strikeable };
+        const classified = classifyStewardFailure(completion.code, completion.error);
+        if (classified.kind === "aborted") return "aborted";
+        if (!classified.formatProviderDetail) {
+          return { failed: completion.code, countsForBreaker: classified.countsForBreaker, stopImmediately: classified.stopImmediately, strikeable: classified.strikeable };
         }
-        return failure([completion.backend && `backend=${completion.backend}`, completion.code !== "provider_error" && completion.code,
-          completion.error].filter(Boolean).join(", "), providerWide, strikeable);
+        return failure([completion.backend && `backend=${completion.backend}`, classified.includeCodeInDetail && completion.code,
+          completion.error].filter(Boolean).join(", "), classified.countsForBreaker, classified.strikeable, classified.stopImmediately);
       }
       return completion.data;
     };
@@ -493,7 +492,8 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
     const sessionMaxSeq = { ...watermark.sessionMaxSeq };
     const sessionPartial = { ...watermark.sessionPartial };
     const maxPassMs = maxPassMinutes * 60_000;
-    let extractionFailed = false, yielded = false, attemptedBuckets = 0, processedBuckets = 0, consecutiveProviderFailures = 0;
+    const breaker = createStewardBreaker(maxConsecutiveFailures);
+    let extractionFailed = false, yielded = false, attemptedBuckets = 0, processedBuckets = 0;
     let modelError: string | undefined;
     let strikeableFailure = false;
 
@@ -515,13 +515,11 @@ export async function runExpectationsPass(options: ExpectationsPassOptions): Pro
         extractionFailed = true;
         modelError ??= data.failed;
         strikeableFailure ||= data.strikeable;
-        if (data.providerWide) {
-          consecutiveProviderFailures++;
-          if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) break;
-        }
+        if (data.stopImmediately) break;
+        if (data.countsForBreaker && breaker.recordFailure()) break;
         continue;
       }
-      consecutiveProviderFailures = 0;
+      breaker.recordSuccess();
       const extracted = captureExtraction(data, bucket, audienceKey, mirrorSelfWork);
       const judgments = captureJudgments(data, openItems, bucket, startedAt);
       for (const { sessionId, maxSeq, partial } of bucket) {

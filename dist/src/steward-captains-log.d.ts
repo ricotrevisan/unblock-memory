@@ -3,7 +3,7 @@ import { Type, type Static } from "typebox";
 import type { ChatType } from "./config.js";
 import { type EmotionalSalienceOptions, type EmotionalSalienceSignal } from "./emotional-salience.js";
 import { type ExpectationChatType } from "./expectations-store.js";
-import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { type PartialMessage, type StewardExcerptInput, type TranscriptRole } from "./steward-transcript.js";
 import type { WorkStore } from "./work-store.js";
 import type { SyntheticInputFilterConfig } from "./synthetic-input.js";

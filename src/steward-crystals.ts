@@ -9,8 +9,8 @@ import { DEFAULTS } from "./defaults.js";
 import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal, type MemoryCrystal } from "./memory-crystals.js";
-import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
-import { isProviderWideFailure, type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import { classifySyntheticInput, isSyntheticEvidence, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
 
@@ -621,8 +621,10 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
         seenDigests.add(plan.inputDigest);
       };
       // No further model calls after credential/provider-outage faults; unchanged crystals still re-verify for free.
+      const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
+      const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
       let modelUnavailable = false;
-      let consecutiveProviderFailures = 0;
+      const breaker = createStewardBreaker(maxConsecutiveFailures);
       let consecutiveInvalidOutput = 0;
       let succeededSyntheses = 0;
       const pendingInvalidSkips: Array<{ inputDigest: string; code: string }> = [];
@@ -631,8 +633,6 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
         pendingInvalidSkips.length = 0;
       };
       let gateAttempts = 0;
-      const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
-      const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
       const passCacheKey = createHash("sha256").update(`steward:crystals:${agentId}:${startedAt}`).digest("hex").slice(0, 48);
       // The cap counts synthesis attempts only: unchanged, private or ineligible clusters never consume the budget.
       for (const { clusterId, availableSize, brightness, inputDigest, legacyDigests, quotes } of ranked) {
@@ -684,15 +684,15 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
         usage = mergeCompletionUsage(usage, completion.usage);
         counts.synthesized++;
         if (!completion.ok) {
-          // Cancellation and fence loss stop further writes; provider-wide faults trip the breaker.
+          // Cancellation and fence loss stop further writes; systemic/provider faults trip the breaker.
           signal.throwIfAborted();
           errors.push(`${clusterId}:${completion.code}`);
-          if (completion.code === "missing_credentials" || completion.code === "auth_denied" || completion.code === "aborted") {
+          const failure = classifyStewardFailure(completion.code, completion.error);
+          if (failure.stopImmediately) {
             modelUnavailable = true;
-          } else if (isProviderWideFailure(completion.code, completion.error)) {
-            consecutiveProviderFailures++;
-            if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
-          } else if (completion.code === "invalid_output") {
+          } else if (failure.countsForBreaker) {
+            if (breaker.recordFailure()) modelUnavailable = true;
+          } else if (failure.kind === "invalid_output") {
             if (succeededSyntheses > 0) {
               cacheSkip(inputDigest, completion.code, faultRecipeHash);
             } else {
@@ -716,13 +716,13 @@ export async function runCrystalsPass(options: CrystalsPassOptions): Promise<Cry
                 modelUnavailable = true;
               }
             }
-          } else if (completion.code === "context_overflow" || completion.code === "budget_exhausted") {
+          } else if (failure.kind === "item_limit") {
             cacheSkip(inputDigest, completion.code, faultRecipeHash);
           }
           continue;
         }
         succeededSyntheses++;
-        consecutiveProviderFailures = 0;
+        breaker.recordSuccess();
         consecutiveInvalidOutput = 0;
         nextSystemicInvalidSignature = undefined;
         flushInvalidSkips();

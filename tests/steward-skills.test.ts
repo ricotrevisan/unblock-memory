@@ -943,3 +943,33 @@ test("a replay timeout above the decisions SDK ceiling is clamped to 60 s instea
   assert.ok(timeouts.length > 0, "the replay ran");
   assert.ok(timeouts.every(ms => ms === 60_000), JSON.stringify([...new Set(timeouts)]));
 });
+
+test("repeated timeout or plain provider_error trips maxConsecutiveFailures in Skills", async t => {
+  for (const code of ["timeout", "provider_error"] as const) {
+    const runWithCap = async (maxConsecutiveFailures: number) => {
+      const f = fixture(t);
+      f.crystal("c-1", { title: "SOP One", corpora: ["memory"], summary: "Follow checklist one." });
+      f.crystal("c-2", { title: "SOP Two", corpora: ["memory"], summary: "Follow checklist two." });
+      f.crystal("c-3", { title: "SOP Three", corpora: ["memory"], summary: "Follow checklist three." });
+      let calls = 0;
+      const runner = {
+        async complete() {
+          calls += 1;
+          return { ok: false as const, code, error: "HTTP 400 bad schema", retryable: false, usage: { requests: 1 } };
+        },
+      };
+      const result = await runStewardSkillsPass(f.options({
+        runner,
+        enableDescriptionOptimizer: false,
+        enablePitfallPatches: false,
+        enableNewSkills: true,
+        maxNewSkillsPerRun: 0,
+        maxConsecutiveFailures,
+      }));
+      assert.equal(result.status, "ok");
+      return calls;
+    };
+    assert.equal(await runWithCap(0), 3, `${code}: positive control reaches all 3 candidates when breaker is disabled`);
+    assert.equal(await runWithCap(2), 2, `${code}: trips maxConsecutiveFailures breaker at 2 calls`);
+  }
+});

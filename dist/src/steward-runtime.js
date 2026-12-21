@@ -145,6 +145,49 @@ function crystalsAnalysis(manager, analysisExecutable) {
     };
 }
 const crystalWorthiness = { worthy: noul({ question: CRYSTAL_WORTHINESS_QUESTION }) };
+/** One Maintenance pass, shared by the background tick and `memory-steward maintenance --run`. */
+async function maintenancePassOptions(stewardConfig, base, runner, manager, pluginConfig, hostCredential) {
+    const maintenance = stewardConfig.maintenance;
+    const maintenanceManager = {
+        listMaintenanceTasks: params => manager.listMaintenanceTasks(params),
+        ...(manager.recordMaintenanceTaskFailure
+            ? { recordMaintenanceTaskFailure: params => manager.recordMaintenanceTaskFailure(params) }
+            : {}),
+        updateMaintenanceTask: params => manager.updateMaintenanceTask(params),
+        readFile: params => manager.readFile(params),
+        ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality(params) } : {}),
+    };
+    const qaCfg = pluginConfig?.qualityAudit;
+    const decision = qaCfg?.enabled && maintenance.autoAuditQuality
+        ? await skillReplayDecision(pluginConfig, hostCredential)
+        : undefined;
+    return {
+        ...base,
+        manager: maintenanceManager,
+        ...(runner ? { runner } : {}),
+        ...(qaCfg?.enabled && decision?.apiKey ? {
+            qualityAudit: {
+                enabled: true,
+                corpora: qaCfg.corpora,
+                minNoise: qaCfg.minNoise,
+                apiKey: decision.apiKey,
+                ...(decision.endpoint ? { endpoint: decision.endpoint } : {}),
+                ...(decision.model ? { model: decision.model } : {}),
+                timeoutMs: pluginConfig?.decisionModel.timeoutMs ?? DEFAULTS.decisionModel.timeoutMs,
+            },
+        } : {}),
+        intervalMinutes: maintenance.intervalMinutes,
+        maxTasksPerRun: maintenance.maxTasksPerRun,
+        maxTaskAttempts: maintenance.maxTaskAttempts,
+        maxContextChars: maintenance.maxContextChars,
+        timeoutMs: maintenance.timeoutMs,
+        autoAuditQuality: maintenance.autoAuditQuality,
+        auditMaxPagesPerRun: maintenance.auditMaxPagesPerRun,
+        maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
+        maxPassMinutes: stewardConfig.maxPassMinutes,
+        ...(stewardConfig.model ? { modelId: stewardConfig.model } : {}),
+    };
+}
 /** One Crystals pass, shared by the background tick and `memory-steward crystals --run`. */
 function crystalsPassOptions(stewardConfig, base, runner, manager, analysisExecutable, pluginConfig, hostCredential) {
     const config = stewardConfig.crystals;
@@ -503,45 +546,7 @@ export function createStewardRuntime(api, options) {
                     throw new Error(error ?? "memory manager unavailable");
                 if (!manager.listMaintenanceTasks || !manager.updateMaintenanceTask || !manager.readFile)
                     break;
-                const maintenanceManager = {
-                    listMaintenanceTasks: params => manager.listMaintenanceTasks(params),
-                    ...(manager.recordMaintenanceTaskFailure
-                        ? { recordMaintenanceTaskFailure: params => manager.recordMaintenanceTaskFailure(params) }
-                        : {}),
-                    updateMaintenanceTask: params => manager.updateMaintenanceTask(params),
-                    readFile: params => manager.readFile(params),
-                    ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality(params) } : {}),
-                };
-                const qaCfg = options.pluginConfig?.qualityAudit;
-                const decision = qaCfg?.enabled && maintenance.autoAuditQuality
-                    ? await skillReplayDecision(options.pluginConfig, options.hostCredential)
-                    : undefined;
-                return save(lastMaintenanceResults, await runStewardMaintenancePass({
-                    ...common,
-                    manager: maintenanceManager,
-                    runner,
-                    ...(qaCfg?.enabled && decision?.apiKey ? {
-                        qualityAudit: {
-                            enabled: true,
-                            corpora: qaCfg.corpora,
-                            minNoise: qaCfg.minNoise,
-                            apiKey: decision.apiKey,
-                            ...(decision.endpoint ? { endpoint: decision.endpoint } : {}),
-                            ...(decision.model ? { model: decision.model } : {}),
-                            timeoutMs: options.pluginConfig?.decisionModel.timeoutMs ?? DEFAULTS.decisionModel.timeoutMs,
-                        },
-                    } : {}),
-                    intervalMinutes: maintenance.intervalMinutes,
-                    maxTasksPerRun: maintenance.maxTasksPerRun,
-                    maxTaskAttempts: maintenance.maxTaskAttempts,
-                    maxContextChars: maintenance.maxContextChars,
-                    timeoutMs: maintenance.timeoutMs,
-                    autoAuditQuality: maintenance.autoAuditQuality,
-                    auditMaxPagesPerRun: maintenance.auditMaxPagesPerRun,
-                    maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
-                    maxPassMinutes: options.config.maxPassMinutes,
-                    ...(options.config.model ? { modelId: options.config.model } : {}),
-                }));
+                return save(lastMaintenanceResults, await runStewardMaintenancePass(await maintenancePassOptions(options.config, common, runner, manager, options.pluginConfig, options.hostCredential)));
             }
         }
         return { status: "unavailable" };
@@ -1333,49 +1338,13 @@ export function registerStewardCli(api, options, dbPathForAgent, openWorkStore, 
                 return;
             }
             try {
-                const qaCfg = options.pluginConfig?.qualityAudit;
-                const decision = qaCfg?.enabled && options.config.maintenance.autoAuditQuality
-                    ? await skillReplayDecision(options.pluginConfig, options.hostCredential)
-                    : undefined;
-                const maintenanceManager = {
-                    listMaintenanceTasks: params => manager.listMaintenanceTasks(params),
-                    ...(manager.recordMaintenanceTaskFailure
-                        ? { recordMaintenanceTaskFailure: params => manager.recordMaintenanceTaskFailure(params) }
-                        : {}),
-                    updateMaintenanceTask: params => manager.updateMaintenanceTask(params),
-                    readFile: params => manager.readFile(params),
-                    ...(manager.auditQuality ? { auditQuality: params => manager.auditQuality(params) } : {}),
-                };
                 await withStoreAsync(dbPath, async (store) => {
-                    const result = await runStewardMaintenancePass({
+                    const result = await runStewardMaintenancePass(await maintenancePassOptions(options.config, {
                         agentId: opts.agent,
                         workStore: store,
                         owner: `steward-cli:${process.pid}:${randomUUID()}`,
                         ignoreDueAt: true,
-                        manager: maintenanceManager,
-                        runner: options.createRunner(),
-                        ...(qaCfg?.enabled && decision?.apiKey ? {
-                            qualityAudit: {
-                                enabled: true,
-                                corpora: qaCfg.corpora,
-                                minNoise: qaCfg.minNoise,
-                                apiKey: decision.apiKey,
-                                ...(decision.endpoint ? { endpoint: decision.endpoint } : {}),
-                                ...(decision.model ? { model: decision.model } : {}),
-                                timeoutMs: options.pluginConfig?.decisionModel.timeoutMs ?? DEFAULTS.decisionModel.timeoutMs,
-                            },
-                        } : {}),
-                        intervalMinutes: options.config.maintenance.intervalMinutes,
-                        maxTasksPerRun: options.config.maintenance.maxTasksPerRun,
-                        maxTaskAttempts: options.config.maintenance.maxTaskAttempts,
-                        maxContextChars: options.config.maintenance.maxContextChars,
-                        timeoutMs: options.config.maintenance.timeoutMs,
-                        autoAuditQuality: options.config.maintenance.autoAuditQuality,
-                        auditMaxPagesPerRun: options.config.maintenance.auditMaxPagesPerRun,
-                        maxConsecutiveFailures: options.config.provider.maxConsecutiveFailures,
-                        maxPassMinutes: options.config.maxPassMinutes,
-                        ...(options.config.model ? { modelId: options.config.model } : {}),
-                    });
+                    }, options.createRunner(), manager, options.pluginConfig, options.hostCredential));
                     console.log(JSON.stringify(result, null, 2));
                     if (result.status === "failed")
                         process.exitCode = 1;

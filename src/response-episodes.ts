@@ -5,6 +5,7 @@ import { setImmediate } from "node:timers/promises";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart, type ResponseAuditConfig } from "./response-config.js";
 import { messageText } from "./whisperer-context.js";
+import { isExactControlToken } from "./synthetic-input.js";
 import { responseUserText } from "./response-text.js";
 import { jsonHash } from "./json-hash.js";
 import { detachString, record } from "./guards.js";
@@ -102,7 +103,7 @@ function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: Respons
     return block?.type === "toolCall" && (block.name === "memory_search" || block.name === "memory_get");
   }).length : 0;
   const text = messageText(m)?.text;
-  if (!text || text === "NO_REPLY" || text === "HEARTBEAT_OK" || text === "NO_HEARTBEAT" || m.channel === "analysis") return { kind: "assistant", memorySearchCalls };
+  if (!text || isExactControlToken(text) || m.channel === "analysis") return { kind: "assistant", memorySearchCalls };
   return { kind: "assistant", memorySearchCalls, reply: {
     text: detachString(text),
     model: typeof m.model === "string" ? m.model : "unknown",

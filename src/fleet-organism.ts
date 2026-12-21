@@ -6,7 +6,7 @@ import { detectSentimentDrift, type SentimentDriftMetric, type SentimentDriftOpt
 import { ExpectationsStore } from "./expectations-store.js";
 import { isHttpsOrLoopbackUrl } from "./guards.js";
 import { summarizeCrystals } from "./memory-crystals.js";
-import { readTableColumns, tableExists } from "./memory-database.js";
+import { tableExists } from "./memory-database.js";
 import { summarizeOutcomeMetrics } from "./outcome-ledger.js";
 import {
   FALLBACK_TOOLS, summarizeFallbackSearchMetrics, TURN_SOURCES, WHISPERER_STATES,
@@ -156,10 +156,6 @@ function readFallbackSearch(db: DatabaseSync | undefined, agentId: string, since
 
 /** Pending proposals through the store's own reader (`skill-proposals-store.ts`); a missing table reads as none. */
 const pendingProposals = (db: DatabaseSync, agentId: string) => listSkillProposals(db, { agentId, status: "pending" });
-
-function hasColumns(columns: ReadonlySet<string>, names: readonly string[]): boolean {
-  return names.every(name => columns.has(name));
-}
 
 function flaggedDrift(db: DatabaseSync | undefined, drift: SnapshotOptions["drift"], now: number) {
   return db ? detectSentimentDrift(db, { ...drift, now }).filter(report => report.flagged) : [];

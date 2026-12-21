@@ -22,7 +22,7 @@ import {
 import { PERSON_MATCH, openInsideOutStore, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 import { jsonHash } from "./json-hash.js";
 import { conversationUserText } from "./response-text.js";
-import { humanEvidenceText, type SyntheticInputFilterConfig } from "./synthetic-input.js";
+import { humanEvidenceText, isExactControlToken, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { readTableColumns, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import { WorkFenceLostError, WorkStore, safeDeadline, startWorkHeartbeat, type WorkClaim } from "./work-store.js";
 import { LEASE_MS, HEARTBEAT_MS } from "./inside-out-config.js";
@@ -117,7 +117,7 @@ export function humanIdentity(source: InsideOutSource, message: NonNullable<Insi
 /** A message's gradeable text, or `undefined` for a bare control reply that grading skips without touching history. */
 function gradeableText(text: string, strip: (text: string) => string): string | undefined {
   const stripped = strip(text).trim();
-  return ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(stripped) ? undefined : stripped;
+  return isExactControlToken(stripped) ? undefined : stripped;
 }
 
 const HOST_PREFIX = /^(?:\[cron:|\[OpenClaw heartbeat poll\]|\[Inter-session message\]|\[Subagent Context\]|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>)/;

@@ -8,6 +8,7 @@ import { detachString, record, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { isInteractionCategory } from "./people-background.js";
 import { messageText } from "./whisperer-context.js";
+import { isExactControlToken } from "./synthetic-input.js";
 import { responseUserText } from "./response-text.js";
 import { reviewWindow } from "./people-learning-time.js";
 import { manifestRevision } from "./people-learning-store.js";
@@ -287,7 +288,7 @@ function sessionInventory(session, window, byIdentity, classify) {
                 mediaUrls: Array.isArray(mediaUrls) ? mediaUrls.filter(url => typeof url === "string") : [],
             });
         }
-        if (!text || ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(text.trim()))
+        if (!text || isExactControlToken(text))
             return;
         markParticipant(personId);
         keep({ seq: row.seq, role: "assistant", timestamp: row.createdAt, text });

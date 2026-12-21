@@ -116,6 +116,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Architectural invariants
+        run: npm run lint:invariants
+
       - name: Dist parity (fresh build vs tracked dist/)
         run: npm run dist:check
 

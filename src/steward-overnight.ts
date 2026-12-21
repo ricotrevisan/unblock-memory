@@ -15,8 +15,9 @@ import { MEMORY_CRYSTALS_COMPONENT, MEMORY_CRYSTALS_SCHEMA_VERSION, recordCoreMe
 import { ensureSchemaUnderWriteLock, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import { resolveTimezone } from "./session-projector.js";
 import { appendDailyLogFile } from "./steward-captains-log.js";
-import { claimStewardRun, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
-import { isProviderWideFailure, type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import type { DeepThoughtOutcome } from "./deep-thought.js";
+import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
 import { humanEvidenceText, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 
@@ -118,7 +119,7 @@ export type OvernightCitation = { corpus?: string; path?: string; source?: strin
 
 export type OvernightInvestigateParams = { question: string; corpora: readonly string[]; audienceKey: string; signal?: AbortSignal };
 export type OvernightInvestigateResult = {
-  status: "complete" | string;
+  status: DeepThoughtOutcome["status"];
   answer?: string;
   confidence?: string;
   citations: OvernightCitation[];
@@ -1054,9 +1055,21 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       const deadline = createDisposableLongSignal(timeoutMs);
       return { signal: AbortSignal.any([signal, deadline.signal]), dispose: deadline.dispose };
     };
+    const INVESTIGATE_STATUS_POLICY = {
+      complete: "complete",
+      incomplete: "terminal",
+      needs_decision: "terminal",
+      invalid_request: "terminal",
+      busy: "stop_investigator",
+      cancelled: "stop_investigator",
+      unavailable: "stop_model",
+      running: "retryable",
+      timed_out: "retryable",
+      failed: "retryable",
+    } as const satisfies Record<DeepThoughtOutcome["status"], "complete" | "terminal" | "stop_investigator" | "stop_model" | "retryable">;
     let modelUnavailable = false;
     let investigatorUnavailable = false;
-    let consecutiveProviderFailures = 0;
+    const breaker = createStewardBreaker(maxConsecutiveFailures);
     let modelActions = 0;
     const isModelUnavailable = (ignoreDeadline = false) =>
       modelUnavailable || (!ignoreDeadline && maxPassMs > 0 && modelActions > 0 && now() - startedAt >= maxPassMs);
@@ -1102,29 +1115,23 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       const completion = await abortable(runner.complete<T>({ schema, purpose, systemPrompt, userPrompt: JSON.stringify(payload),
         timeoutMs, signal }), signal);
       usage = mergeCompletionUsage(usage, completion.usage);
-      if (completion.ok) { consecutiveProviderFailures = 0; return { ok: true, data: completion.data }; }
-      if (completion.code === "aborted") {
-        if (signal.aborted) signal.throwIfAborted();
-        result.errors.push(`${purpose}:${completion.code}`);
-        modelUnavailable = true;
-        return { ok: false, kind: "stopped" };
-      }
+      if (completion.ok) { breaker.recordSuccess(); return { ok: true, data: completion.data }; }
+      const failure = classifyStewardFailure(completion.code, completion.error);
+      if (failure.kind === "aborted" && signal.aborted) signal.throwIfAborted();
       result.errors.push(`${purpose}:${completion.code}`);
-      if (completion.code === "missing_credentials" || completion.code === "auth_denied") {
+      if (failure.stopImmediately) {
         modelUnavailable = true;
         return { ok: false, kind: "stopped" };
       }
-      if (isProviderWideFailure(completion.code, completion.error)) {
-        consecutiveProviderFailures++;
-        if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
+      if (failure.kind === "provider_wide") {
+        if (breaker.recordFailure()) modelUnavailable = true;
         return { ok: false, kind: "provider" };
       }
-      if (completion.code === "invalid_output" || completion.code === "context_overflow" || completion.code === "budget_exhausted") {
+      if (failure.itemScoped) {
         return { ok: false, kind: "item" };
       }
-      // Ambiguous faults (timeout, provider_error, unknown) advance both the provider breaker and bounded item retries.
-      consecutiveProviderFailures++;
-      if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
+      // Ambiguous faults (timeout, provider_error) advance both the provider breaker and bounded item retries.
+      if (breaker.recordFailure()) modelUnavailable = true;
       return { ok: false, kind: "item" };
     };
     const investigated = new Set<string>();
@@ -1143,31 +1150,32 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       } catch (error) {
         if (signal.aborted) throw error;
         result.errors.push(`${label}:${local.aborted ? "timeout" : "investigate_failed"}`);
-        consecutiveProviderFailures++;
-        if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
+        if (breaker.recordFailure()) modelUnavailable = true;
         return { failureKind: "retryable" };
       } finally { call.dispose(); }
       if (outcome?.usage) usage = mergeCompletionUsage(usage, outcome.usage);
       const answer = nonBlank(outcome?.answer);
-      if (!outcome || outcome.status !== "complete" || !answer) {
+      const policy = outcome && Object.hasOwn(INVESTIGATE_STATUS_POLICY, outcome.status)
+        ? INVESTIGATE_STATUS_POLICY[outcome.status]
+        : "retryable";
+      if (!outcome || policy !== "complete" || !answer) {
         const status = outcome?.status;
         result.errors.push(`${label}:${oneLine(String(status ?? "no_outcome")).slice(0, 40)}`);
-        if (status === "busy" || status === "cancelled") {
+        if (policy === "stop_investigator") {
           investigatorUnavailable = true;
           return { failureKind: "stopped" };
         }
-        if (status === "unavailable") {
+        if (policy === "stop_model") {
           modelUnavailable = true;
           return { failureKind: "stopped" };
         }
-        if (status === "incomplete" || status === "needs_decision" || status === "invalid_request" || (status === "complete" && !answer)) {
+        if (policy === "terminal" || (policy === "complete" && !answer)) {
           return { failureKind: "terminal" };
         }
-        consecutiveProviderFailures++;
-        if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) modelUnavailable = true;
+        if (breaker.recordFailure()) modelUnavailable = true;
         return { failureKind: "retryable" };
       }
-      consecutiveProviderFailures = 0;
+      breaker.recordSuccess();
       const cleaned: OvernightInvestigateResult = { ...outcome, answer, citations: cleanCitations(outcome.citations) };
       // Only a fully grounded answer may be saved, diffed against the prior conclusion, or published.
       const dropped = Number(outcome.unverifiedCitationsDropped ?? 0);

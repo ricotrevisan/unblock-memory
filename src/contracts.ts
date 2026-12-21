@@ -13,7 +13,7 @@ type ManagerLookup = Awaited<
 
 export type MemorySearchManagerContract = NonNullable<ManagerLookup["manager"]>;
 export type MemoryProviderStatus = ReturnType<MemorySearchManagerContract["status"]>;
-export type MemorySearchResult = Awaited<
+type MemorySearchResult = Awaited<
   ReturnType<MemorySearchManagerContract["search"]>
 >[number];
 export type CorpusMemorySearchResult = MemorySearchResult & {

@@ -92,9 +92,6 @@ function readFallbackSearch(db, agentId, sinceMs, untilMs) {
 }
 /** Pending proposals through the store's own reader (`skill-proposals-store.ts`); a missing table reads as none. */
 const pendingProposals = (db, agentId) => listSkillProposals(db, { agentId, status: "pending" });
-function hasColumns(columns, names) {
-    return names.every(name => columns.has(name));
-}
 function flaggedDrift(db, drift, now) {
     return db ? detectSentimentDrift(db, { ...drift, now }).filter(report => report.flagged) : [];
 }

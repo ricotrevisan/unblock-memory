@@ -3,6 +3,7 @@ import type { OutboundIntentRecord } from "@unblocklabs/ooda-sdk";
 import { OodaTranscriptSource, oodaMessage, visibleOodaEvent } from "./ooda-transcript-reader.js";
 import type { OodaTranscriptSourceDescriptor } from "./transcript-source.js";
 import { messageText } from "./whisperer-context.js";
+import { isExactControlToken } from "./synthetic-input.js";
 import { serveWorkerReader } from "./worker-threads.js";
 
 type Window = { from: number; through: number };
@@ -30,8 +31,8 @@ serveWorkerReader(parentPort!, (request: OutcomeTranscriptRequest): OutcomeTrans
     if (!visibleOodaEvent(event)) return;
     if (event.kind === "user" && event.visibility.isBot === false) users.push(event.occurredAt);
     if (event.kind !== "assistant" || !event.runId) return;
-    const text = messageText(oodaMessage(event))?.text.replace(/^[\s`]+|[\s`]+$/gu, "");
-    if (!text || ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(text)) return;
+    const raw = messageText(oodaMessage(event))?.text;
+    if (!raw || !raw.replace(/^[\s`]+|[\s`]+$/gu, "") || isExactControlToken(raw, { stripBackticks: true })) return;
     const run = replies.get(event.runId) ?? [];
     if (!run.length) replies.set(event.runId, run);
     run.push({ at: event.occurredAt, id: event.eventId });

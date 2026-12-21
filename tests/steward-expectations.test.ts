@@ -182,7 +182,7 @@ test("extracts grounded items and judges open items in a single call per audienc
 
 test("unified judgments map kept/broken/right/wrong/expired/dismissed, reject ungrounded/future-expired, and ignore pre-open evidence", async t => {
   const aud = "channel:slack:workspace:native-public";
-  const f = fixture(t, { extract: prompt => ({
+  const f = fixture(t, { extract: () => ({
     expectations: [],
     judgments: [
       { ref: "e1", verdict: "kept", surpriseScore: 0.1, resolutionNote: "Shipped.", sessionRefs: ["s1"] },

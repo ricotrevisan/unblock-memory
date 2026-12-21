@@ -11,6 +11,7 @@ import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore } from "
 import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, writeDossierInTransaction } from "./people-database.js";
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
+import { createStewardBreaker } from "./steward-pass.js";
 import { isProviderWideFailure } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
 // Steward People Learning: adjudicates immutable People Learning manifest assertions.
@@ -1197,9 +1198,7 @@ async function callModel(ctx, task, claim, priorUsage, request) {
         else if (policy !== "ambiguous_provider") {
             return { ok: false, stop: false };
         }
-        ctx.consecutiveFailures += 1;
-        const tripped = ctx.maxConsecutiveFailures > 0 && ctx.consecutiveFailures >= ctx.maxConsecutiveFailures;
-        return { ok: false, stop: tripped };
+        return { ok: false, stop: ctx.breaker.recordFailure() };
     }
     if (!Value.Check(request.schema, completion.data)) {
         tryFail(options.workStore, claim, "proposal failed schema validation", true, maxStrikes, usageJson);
@@ -1207,7 +1206,7 @@ async function callModel(ctx, task, claim, priorUsage, request) {
         result.items.push({ scope, outcome: "rejected", detail: "schema_invalid" });
         return { ok: false, stop: false };
     }
-    ctx.consecutiveFailures = 0;
+    ctx.breaker.recordSuccess();
     ctx.timedOutPeople.clear();
     return { ok: true, data: completion.data, usage };
 }
@@ -1646,7 +1645,7 @@ export async function runPeopleShadowPass(options) {
             options, result, leaseMs: options.leaseMs ?? DEFAULT_LEASE_MS, mode, now, recipe, interactionRecipe,
             exportRoot: options.exportRoot ?? join(dirname(options.dbPath), "people-learning", "exports"),
             maxItems: options.maxItems && options.maxItems > 0 ? options.maxItems : Number.POSITIVE_INFINITY,
-            startedAt, maxPassMs, maxConsecutiveFailures, consecutiveFailures: 0, timedOutPeople: new Set(),
+            startedAt, maxPassMs, breaker: createStewardBreaker(maxConsecutiveFailures), timedOutPeople: new Set(),
             minConfidence: options.minConfidence ?? "medium",
             bootstrap: publishing && options.inventoryContext?.bootstrapDossiers === true,
             people, exportCache: new ExportCache(),

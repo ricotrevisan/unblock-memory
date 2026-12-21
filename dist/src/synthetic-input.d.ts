@@ -27,6 +27,10 @@ type Classification = {
     reason: string;
 };
 export declare function syntheticFamilyEnabled(family: SyntheticInputFamily, config?: SyntheticInputFilterConfig): boolean;
+/** True when `text` is strictly an internal control token (optionally stripping surrounding backticks). */
+export declare function isExactControlToken(text: string, options?: {
+    stripBackticks?: boolean;
+}): boolean;
 /** Classify host input, not general prose about OpenClaw or its controls. */
 export declare function classifySyntheticInput(input: string | Input, config?: SyntheticInputFilterConfig): Classification;
 /**

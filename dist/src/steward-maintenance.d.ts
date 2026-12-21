@@ -1,6 +1,6 @@
 import type { CurationStore, MaintenanceStatus, MaintenanceTask, TemporalBasis } from "./curation.js";
 import type { QualityCursor } from "./quality-audit.js";
-import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
 export declare const MAINTENANCE_KIND = "steward_maintenance";
 export declare const MAINTENANCE_DEFAULTS: {

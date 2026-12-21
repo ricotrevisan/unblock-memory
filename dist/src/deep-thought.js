@@ -722,12 +722,22 @@ async function executeDeepThoughtJob(admitted, job) {
         const elapsedMs = Math.max(0, now() - started);
         const counts = { hopsUsed: run.turns, toolCallsUsed: job.toolCallsUsed, elapsedMs, usage: run.usage, corpora: approvedCorpora };
         if (!run.ok) {
-            const status = jobController.signal.aborted ? "cancelled"
-                : run.code === "timeout" ? "timed_out"
-                    : run.code === "aborted" ? (timeoutSignal?.aborted ? "timed_out" : "cancelled")
-                        : run.code === "budget_exhausted" ? "incomplete"
-                            : run.code === "missing_credentials" ? "unavailable"
-                                : "failed";
+            const errorStatus = {
+                aborted: timeoutSignal?.aborted ? "timed_out" : "cancelled",
+                timeout: "timed_out",
+                budget_exhausted: "incomplete",
+                missing_credentials: "unavailable",
+                auth_denied: "unavailable",
+                gateway_timeout: "failed",
+                lifecycle_reload: "failed",
+                context_overflow: "failed",
+                transient_provider: "failed",
+                invalid_output: "failed",
+                provider_error: "failed",
+            };
+            const status = jobController.signal.aborted
+                ? "cancelled"
+                : Object.hasOwn(errorStatus, run.code) ? errorStatus[run.code] : "failed";
             return { status, citations: [], openQuestions: [], ...counts, error: clip(run.error, 300) };
         }
         const result = Value.Check(DEEP_THOUGHT_RESULT_SCHEMA, run.data) ? run.data : undefined;

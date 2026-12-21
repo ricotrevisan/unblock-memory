@@ -19,7 +19,7 @@ export type StewardToolDef<TParams = JsonObject> = { name: string; description: 
   execute: (params: TParams, signal: AbortSignal) => Promise<unknown> };
 type Prompt = { purpose: string; systemPrompt: string; userPrompt: string; model?: string;
   reasoning?: StewardConfig["reasoning"]; cachedPrefix?: string; promptCacheKey?: string; signal?: AbortSignal };
-export type StewardCompleteRequest<T> = Prompt & { schema: Schema; timeoutMs?: number; maxRetries?: number };
+export type StewardCompleteRequest<_T = unknown> = Prompt & { schema: Schema; timeoutMs?: number; maxRetries?: number };
 export const STEWARD_ERROR_CODES = [
   "aborted",
   "timeout",
@@ -38,7 +38,7 @@ type Backend = "host_llm" | "responses_api";
 type Failure = { ok: false; code: StewardErrorCode; error: string; retryable: boolean; usage: StewardUsage; backend?: Backend };
 export type StewardCompleteResult<T> = Failure | { ok: true; data: T; usage: StewardUsage; model?: string;
   backend: Backend };
-export type StewardRunRequest<T> = Prompt & { tools: readonly StewardToolDef[]; submitSchema: Schema; submitDescription?: string;
+export type StewardRunRequest<_T = unknown> = Prompt & { tools: readonly StewardToolDef[]; submitSchema: Schema; submitDescription?: string;
   /** Maximum investigation turns (`0` = unlimited). */
   maxTurns: number;
   /** Maximum tool calls (`0` = unlimited). */

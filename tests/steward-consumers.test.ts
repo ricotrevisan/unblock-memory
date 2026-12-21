@@ -313,19 +313,19 @@ test("runStewardMaintenancePass resolves stale, dated, evergreen, duplicate, and
     type: "quality_review", corpus: "memory", collection: "mem", path: "gone.md",
     reason: "possible_ingestion_noise", contentFingerprint: "fp-gone",
   });
-  const datedTask = curation.addTask({
+  curation.addTask({
     type: "ambiguous_event_time", corpus: "memory", collection: "mem", path: "launch.md",
     reason: "cluster chronology has no reliable event time", contentFingerprint: "fp-launch",
   });
-  const evergreenTask = curation.addTask({
+  curation.addTask({
     type: "ambiguous_event_time", corpus: "knowledge", collection: "kb", path: "glossary.md",
     reason: "cluster chronology has no reliable event time", contentFingerprint: "fp-glossary",
   });
-  const dupTask = curation.addTask({
+  curation.addTask({
     type: "exact_duplicate", corpus: "memory", collection: "mem", path: "template.md",
     reason: "exact chunk content repeats in this source document", contentFingerprint: "fp-dup",
   });
-  const qaTask = curation.addTask({
+  curation.addTask({
     type: "quality_review", corpus: "sessions", collection: "sess", path: "s1.md",
     reason: "possible_double_encoded_message", contentFingerprint: "fp-qa",
     detail: JSON.stringify({ from: 10, to: 15, excerpt: "{\\\"hello\\\":1}" }),

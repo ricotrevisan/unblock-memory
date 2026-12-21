@@ -4,8 +4,7 @@ import { Value } from "typebox/value";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
 import { redactSecrets } from "./expectations-store.js";
-import { claimStewardRun, createStewardFence, isStrikeableScheduledFailure, mergeCompletionUsage, releaseScheduledAttempt, scheduledRetryDueAt, } from "./steward-pass.js";
-import { isProviderWideFailure } from "./steward-runner.js";
+import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt, scheduledRetryDueAt, } from "./steward-pass.js";
 // Loaded by plain-Node workers and OODA: keep this module free of `openclaw`.
 export const MAINTENANCE_KIND = "steward_maintenance";
 export const MAINTENANCE_DEFAULTS = {
@@ -209,9 +208,11 @@ export async function runStewardMaintenancePass(options) {
         }
         // Phase 2: Drain pending maintenance_tasks (deterministic stale cleanup + model-backed triage/dating).
         const tasks = await abortable(manager.listMaintenanceTasks({ status: "pending", limit: maxTasksPerRun }), signal);
+        const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
+        const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
         let breakerTrip;
         let breakerStrikeable = false;
-        let consecutiveProviderFailures = 0;
+        const breaker = createStewardBreaker(maxConsecutiveFailures);
         let consecutiveInvalidOutput = 0;
         let succeededCalls = 0;
         let strikeableStreak = false;
@@ -226,8 +227,6 @@ export async function runStewardMaintenancePass(options) {
             }
             pendingInvalidFailures.length = 0;
         };
-        const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
-        const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
         for (const task of tasks) {
             signal.throwIfAborted();
             tasksExamined += 1;
@@ -300,12 +299,13 @@ export async function runStewardMaintenancePass(options) {
             if (!completion.ok) {
                 const { code } = completion;
                 errors.push(`${task.type}:${task.id}:${code}`);
-                if (code === "aborted") {
+                const classified = classifyStewardFailure(code, completion.error);
+                if (classified.stopImmediately) {
                     breakerTrip = code;
                     breakerStrikeable = false;
                     continue;
                 }
-                if (code === "invalid_output" || code === "context_overflow" || code === "budget_exhausted") {
+                if (classified.itemScoped) {
                     // Hash the bounded prompt, schema, and model so rediscovery never restarts the allowance,
                     // while switching to a fixed model automatically resets per-task failure counts.
                     const inputRevision = createHash("sha256")
@@ -313,7 +313,7 @@ export async function runStewardMaintenancePass(options) {
                         task.contentFingerprint, systemPrompt, schema, taskHeader,
                         options.modelId ?? "",
                     ])).digest("hex");
-                    if (code === "invalid_output") {
+                    if (classified.kind === "invalid_output") {
                         if (succeededCalls > 0) {
                             const failure = manager.recordMaintenanceTaskFailure?.({
                                 id: task.id, inputRevision, maxAttempts: maxTaskAttempts, note: code,
@@ -354,14 +354,9 @@ export async function runStewardMaintenancePass(options) {
                             deferred += 1;
                     }
                 }
-                else if (code === "missing_credentials" || code === "auth_denied") {
-                    breakerTrip = code;
-                    breakerStrikeable = false;
-                }
-                else if (code === "timeout" || code === "provider_error" || isProviderWideFailure(code, completion.error)) {
-                    consecutiveProviderFailures += 1;
-                    strikeableStreak ||= isStrikeableScheduledFailure(code);
-                    if (maxConsecutiveFailures > 0 && consecutiveProviderFailures >= maxConsecutiveFailures) {
+                else if (classified.countsForBreaker) {
+                    strikeableStreak ||= classified.strikeable;
+                    if (breaker.recordFailure()) {
                         breakerTrip = code;
                         breakerStrikeable = strikeableStreak;
                     }
@@ -369,7 +364,7 @@ export async function runStewardMaintenancePass(options) {
                 continue;
             }
             succeededCalls += 1;
-            consecutiveProviderFailures = 0;
+            breaker.recordSuccess();
             consecutiveInvalidOutput = 0;
             strikeableStreak = false;
             nextSystemicInvalidSignature = undefined;

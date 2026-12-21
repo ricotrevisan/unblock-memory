@@ -7,12 +7,20 @@ export const SYNTHETIC_INPUT_FAMILIES = [
 export function syntheticFamilyEnabled(family, config) {
     return config?.enabled !== false && (config?.skipFamilies ?? SYNTHETIC_INPUT_FAMILIES).includes(family);
 }
+/** Single canonical list of exact internal control-token replies that memory/audit readers skip. */
+const EXACT_CONTROL_TOKENS = ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"];
+const EXACT_CONTROL_TOKEN_SET = new Set(EXACT_CONTROL_TOKENS);
+/** True when `text` is strictly an internal control token (optionally stripping surrounding backticks). */
+export function isExactControlToken(text, options) {
+    const normalized = options?.stripBackticks
+        ? text.replace(/^[\s`]+|[\s`]+$/gu, "")
+        : text.trim();
+    return EXACT_CONTROL_TOKEN_SET.has(normalized);
+}
 const EXACT = new Map([
     ["Continue the OpenClaw runtime event.", "completion_wake"],
     ["OpenClaw: Continue the OpenClaw runtime event.", "completion_wake"],
-    ["NO_REPLY", "heartbeat_control"],
-    ["HEARTBEAT_OK", "heartbeat_control"],
-    ["NO_HEARTBEAT", "heartbeat_control"],
+    ...EXACT_CONTROL_TOKENS.map((token) => [token, "heartbeat_control"]),
 ]);
 const INTERNAL_BEGIN = "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>";
 const INTERNAL_END = "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>";

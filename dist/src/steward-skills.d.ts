@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { SkillCatalogEntry } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
 import { type SkillProposalKind, type SkillProposalUpsertResult, type SkillReplayMetrics, type SkillSource } from "./skill-proposals-store.js";
-import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkStore } from "./work-store.js";
 /**
  * Self-writing skills, review-only. One fenced, per-agent pass drafts three proposal kinds into `skill_proposals`

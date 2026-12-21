@@ -1,6 +1,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { OodaTranscriptSource, oodaMessage, visibleOodaEvent } from "./ooda-transcript-reader.js";
 import { messageText } from "./whisperer-context.js";
+import { isExactControlToken } from "./synthetic-input.js";
 import { serveWorkerReader } from "./worker-threads.js";
 const source = await OodaTranscriptSource.open(workerData);
 serveWorkerReader(parentPort, (request) => {
@@ -20,8 +21,8 @@ serveWorkerReader(parentPort, (request) => {
             users.push(event.occurredAt);
         if (event.kind !== "assistant" || !event.runId)
             return;
-        const text = messageText(oodaMessage(event))?.text.replace(/^[\s`]+|[\s`]+$/gu, "");
-        if (!text || ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(text))
+        const raw = messageText(oodaMessage(event))?.text;
+        if (!raw || !raw.replace(/^[\s`]+|[\s`]+$/gu, "") || isExactControlToken(raw, { stripBackticks: true }))
             return;
         const run = replies.get(event.runId) ?? [];
         if (!run.length)

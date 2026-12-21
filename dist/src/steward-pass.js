@@ -1,3 +1,4 @@
+import { isProviderWideFailure } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
 export function createStewardFence(workStore, options) {
     const fence = new AbortController();
@@ -62,13 +63,72 @@ const STRIKEABLE_ERROR_CODES = {
     budget_exhausted: true,
     provider_error: true,
 };
+const STEWARD_FAILURE_KIND = {
+    aborted: "aborted",
+    missing_credentials: "auth",
+    auth_denied: "auth",
+    lifecycle_reload: "provider_wide",
+    transient_provider: "provider_wide",
+    gateway_timeout: "provider_wide",
+    timeout: "ambiguous_provider",
+    provider_error: "ambiguous_provider",
+    invalid_output: "invalid_output",
+    context_overflow: "item_limit",
+    budget_exhausted: "item_limit",
+};
+const FORMAT_PROVIDER_DETAIL_CODES = {
+    aborted: false,
+    missing_credentials: false,
+    auth_denied: false,
+    lifecycle_reload: false,
+    transient_provider: true,
+    gateway_timeout: true,
+    timeout: true,
+    provider_error: true,
+    invalid_output: false,
+    context_overflow: false,
+    budget_exhausted: false,
+};
+/** Single canonical owner for classifying `StewardErrorCode` outcomes across all Steward passes. */
+export function classifyStewardFailure(code, error) {
+    const baseKind = Object.hasOwn(STEWARD_FAILURE_KIND, code)
+        ? STEWARD_FAILURE_KIND[code]
+        : "ambiguous_provider";
+    const promotedProviderWide = baseKind === "ambiguous_provider" && isProviderWideFailure(code, error);
+    const kind = promotedProviderWide ? "provider_wide" : baseKind;
+    return {
+        code,
+        kind,
+        stopImmediately: kind === "aborted" || kind === "auth",
+        providerWide: kind === "provider_wide",
+        countsForBreaker: kind === "provider_wide" || kind === "ambiguous_provider",
+        itemScoped: kind === "invalid_output" || kind === "item_limit",
+        strikeable: Object.hasOwn(STRIKEABLE_ERROR_CODES, code) ? STRIKEABLE_ERROR_CODES[code] : true,
+        formatProviderDetail: Object.hasOwn(FORMAT_PROVIDER_DETAIL_CODES, code) ? FORMAT_PROVIDER_DETAIL_CODES[code] : true,
+        includeCodeInDetail: code !== "provider_error",
+    };
+}
+/** Shared consecutive-failure circuit breaker for Steward passes; only genuine successes may reset the streak. */
+export function createStewardBreaker(maxConsecutiveFailures) {
+    const limit = Math.max(0, maxConsecutiveFailures);
+    let failures = 0;
+    return {
+        get count() { return failures; },
+        get tripped() { return limit > 0 && failures >= limit; },
+        recordSuccess() { failures = 0; },
+        recordFailure() {
+            failures += 1;
+            return limit > 0 && failures >= limit;
+        },
+    };
+}
 /**
  * Whether a scheduled `mode='run'` failure should increment consecutive strikes for exponential backoff.
  * Provider timeouts (including Cloudflare 524 / 504 / 408), context overflows, malformed output, budget exhaustion
  * and persistent provider errors back off; graceful aborts, missing credentials, auth denials, short-lived transient
  * provider blips and local filesystem guards stay at 0 strikes.
  */
-export function isStrikeableScheduledFailure(reason) {
+function isStrikeableScheduledFailure(reason) {
     if (!reason)
         return false;
     if (Object.hasOwn(STRIKEABLE_ERROR_CODES, reason)) {
