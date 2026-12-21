@@ -203,7 +203,7 @@ export class WorkStore {
                 return undefined;
             return {
                 kind: current.kind, scope: current.scope, mode: current.mode, attempt: current.attempt + 1, owner: options.owner,
-                stage: current.stage, artifactJson: current.artifactJson, inputRevision: current.inputRevision, recipeHash: current.recipeHash,
+                strikes: current.strikes, stage: current.stage, artifactJson: current.artifactJson, inputRevision: current.inputRevision, recipeHash: current.recipeHash,
             };
         });
     }

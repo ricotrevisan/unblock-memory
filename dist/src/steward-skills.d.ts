@@ -3,6 +3,7 @@ import type { SkillCatalogEntry } from "./manager.js";
 import { scoreSkillCatalog } from "./decision-ranking.js";
 import { type SkillProposalKind, type SkillProposalUpsertResult, type SkillReplayMetrics, type SkillSource } from "./skill-proposals-store.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import type { WorkStore } from "./work-store.js";
 /**
  * Self-writing skills, review-only. One fenced, per-agent pass drafts three proposal kinds into `skill_proposals`
@@ -94,6 +95,8 @@ export type StewardSkillsPassOptions = {
     workStore: WorkStore;
     runner?: Pick<StewardRunner, "complete">;
     catalog: readonly SkillCatalogEntry[];
+    modelId?: string;
+    syntheticInput?: SyntheticInputFilterConfig;
     /** Replay scorer; defaults to production `scoreSkillCatalog` (which needs `decision.apiKey`). */
     scoreCatalog?: SkillCatalogScorer;
     decision?: SkillReplayDecision;

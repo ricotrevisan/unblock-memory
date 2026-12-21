@@ -7,7 +7,7 @@
  * Rules:
  *   1. closed-union-policy: No raw `===`, `!==`, `==`, `!=`, `switch`, `.includes()`, or `.has()` on
  *      guarded closed unions (`StewardErrorCode`, `DeepThoughtOutcome["status"]`) outside their owners.
- *   2. single-breaker-owner: No `consecutive*Failures` identifiers outside `src/steward-pass.ts`.
+ *   2. single-breaker-owner: No `consecutive*Failures` or `consecutiveInvalid*` identifiers outside `src/steward-pass.ts`.
  *   3. single-control-token-owner: No exact control-token literals (derived from `EXACT_CONTROL_TOKENS`
  *      in `src/synthetic-input.ts`) outside `src/synthetic-input.ts`.
  *   4. display-content-owner: No `openclawDisplayContent` (property, literal, or destructuring) or
@@ -71,6 +71,7 @@ const REQUIRED_OWNER_SYMBOLS = [
   { file: "src/steward-runner.ts", symbol: "STEWARD_ERROR_CODES" },
   { file: "src/steward-pass.ts", symbol: "classifyStewardFailure" },
   { file: "src/steward-pass.ts", symbol: "createStewardBreaker" },
+  { file: "src/steward-pass.ts", symbol: "createSystemicInvalidGuard" },
   { file: "src/synthetic-input.ts", symbol: "isExactControlToken" },
   { file: "src/whisperer-context.ts", symbol: "messageText" },
   { file: "src/ooda-transcript-reader.ts", symbol: "callVisit" },
@@ -348,13 +349,13 @@ export function checkInvariants({ rootDir = DEFAULT_ROOT, overrides = {}, oldPro
       }
 
       // Rule 2: single-breaker-owner
-      if (rel !== "src/steward-pass.ts" && ts.isIdentifier(node) && /^consecutive\w*Failures$/u.test(node.text)) {
+      if (rel !== "src/steward-pass.ts" && ts.isIdentifier(node) && /^consecutive(?:\w*Failures|Invalid\w*)$/u.test(node.text)) {
         report(
           "single-breaker-owner",
           rel,
           sf,
           node,
-          `Hand-rolled '${node.text}' counter outside src/steward-pass.ts; use createStewardBreaker() instead`,
+          `Hand-rolled '${node.text}' counter outside src/steward-pass.ts; use createStewardBreaker() or createSystemicInvalidGuard() instead`,
         );
       }
 

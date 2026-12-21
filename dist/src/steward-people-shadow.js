@@ -3,6 +3,7 @@ import { dirname, join, relative, isAbsolute } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { DEFAULTS } from "./defaults.js";
+import { redactSecrets } from "./expectations-store.js";
 import { jsonHash } from "./json-hash.js";
 import { stripInjectedUserScaffolding } from "./response-text.js";
 import { record, nonBlank } from "./guards.js";
@@ -11,8 +12,9 @@ import { manifestRevision, LEARNING_RECEIPT_SCHEMA, PeopleLearningStore } from "
 import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, recordDossierVerificationInTransaction, writeDossierInTransaction } from "./people-database.js";
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
-import { createStewardBreaker } from "./steward-pass.js";
+import { createStewardBreaker, resolveStewardPassLimits } from "./steward-pass.js";
 import { isProviderWideFailure } from "./steward-runner.js";
+import { sliceHeadSafe } from "./text-span.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
 // Steward People Learning: adjudicates immutable People Learning manifest assertions.
 //
@@ -308,7 +310,7 @@ function readApprovedExport(exportRoot, session, person, maxExportBytes, cache) 
 }
 /** `max <= 0` = unlimited. */
 function clip(text, max) {
-    return max <= 0 || text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+    return max <= 0 || text.length <= max ? text : `${sliceHeadSafe(text, max - 1)}…`;
 }
 /** Non-negative configured limit; `undefined` (or non-finite) and `0` mean unlimited, matching the config default. */
 function limit(value) {
@@ -1043,7 +1045,7 @@ function addUsage(totals, usage) {
 /* ───────────────────────────── Pass ───────────────────────────── */
 function safeError(error) {
     const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-    return clip(text.replace(/\s+/gu, " "), 300);
+    return clip(redactSecrets(text).replace(/\s+/gu, " "), 300);
 }
 /** Usage recorded on the row so far plus this attempt's: failed, rejected and timed-out attempts still cost tokens. */
 function cumulativeUsage(priorJson, usage) {
@@ -1296,6 +1298,7 @@ function claimItem(ctx, kind, scope, inputRevision, recipe) {
 }
 /** A host-verification failure is the item's fault: strike it toward quarantine, billing the attempt's usage. */
 function rejectProposal(ctx, scope, claim, reason, priorUsage, usage) {
+    reason = redactSecrets(reason);
     tryFail(ctx.options.workStore, claim, reason, true, ctx.options.maxStrikes, cumulativeUsage(priorUsage, usage));
     ctx.result.rejected += 1;
     ctx.result.items.push({ scope, outcome: "rejected", detail: reason });
@@ -1584,6 +1587,7 @@ function checkpointPassManifests(ctx, people, manifestsById, interactionLearning
  * and the run's `LearningReceipt` is checkpointed afterwards.
  */
 export async function runPeopleShadowPass(options) {
+    const { maxConsecutiveFailures, maxPassMs } = resolveStewardPassLimits(options, 0);
     const now = options.now ?? Date.now;
     const mode = options.mode ?? "shadow";
     const publishing = mode === "publish";
@@ -1639,8 +1643,6 @@ export async function runPeopleShadowPass(options) {
     const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(options.inventoryContext?.config?.people)) : undefined;
     try {
         const startedAt = now();
-        const maxPassMs = Math.max(0, options.maxPassMinutes ?? 0) * 60_000;
-        const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
         const ctx = {
             options, result, leaseMs: options.leaseMs ?? DEFAULT_LEASE_MS, mode, now, recipe, interactionRecipe,
             exportRoot: options.exportRoot ?? join(dirname(options.dbPath), "people-learning", "exports"),

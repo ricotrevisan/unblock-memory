@@ -1,3 +1,4 @@
+import { DEFAULTS } from "./defaults.js";
 import { isProviderWideFailure, type StewardErrorCode, type StewardUsage } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkHeartbeat, type WorkMode, type WorkStore } from "./work-store.js";
 
@@ -45,10 +46,10 @@ export function createStewardFence(workStore: WorkStore, options: {
  */
 export function claimStewardRun(workStore: WorkStore, key: { kind: string; scope: string; mode: WorkMode }, options: {
   owner: string; leaseMs: number; now: number; ignoreDueAt?: boolean;
-}): { claim: WorkClaim } | { claim?: undefined; status: "already_running" | "not_due"; dueAt: number | undefined } {
+}): { claim: WorkClaim; strikes: number } | { claim?: undefined; status: "already_running" | "not_due"; dueAt: number | undefined } {
   workStore.enqueue({ ...key, dueAt: 0, now: options.now });
   const claim = workStore.claim({ ...key, ...options });
-  if (claim) return { claim };
+  if (claim) return { claim, strikes: claim.strikes };
   const item = workStore.get(key.kind, key.scope);
   return { status: item?.status === "running" ? "already_running" : "not_due", dueAt: item?.dueAt };
 }
@@ -60,14 +61,14 @@ export function claimStewardRun(workStore: WorkStore, key: { kind: string; scope
  * exponentially from it instead.
  */
 export function releaseScheduledAttempt(workStore: WorkStore, claim: WorkClaim, options: {
-  status: "failed" | "aborted"; reason: string; targetDueAt: number; retryMs?: number; priorStrikes?: number;
+  status: "failed" | "aborted"; reason: string; targetDueAt: number; retryMs?: number; maxRetryMs?: number; priorStrikes?: number;
   strikeableFailure?: boolean; usage: StewardUsage | undefined; now: () => number;
 }): number | undefined {
-  const { status, reason, retryMs, priorStrikes, usage, now } = options;
+  const { status, reason, retryMs, maxRetryMs, priorStrikes, usage, now } = options;
   const addStrike = status === "failed" && priorStrikes !== undefined &&
     (options.strikeableFailure ?? isStrikeableScheduledFailure(reason));
   const retryAt = status === "aborted" || retryMs === undefined ? options.targetDueAt
-    : addStrike ? scheduledRetryDueAt(now(), retryMs, priorStrikes) : now() + retryMs;
+    : addStrike ? scheduledRetryDueAt(now(), retryMs, priorStrikes, maxRetryMs) : now() + retryMs;
   try {
     workStore.fail(claim, { error: reason, retryAt, addStrike, usageJson: usage && JSON.stringify(usage), now: now() });
     return retryAt;
@@ -163,6 +164,55 @@ export function classifyStewardFailure(code: StewardErrorCode, error?: string): 
     strikeable: Object.hasOwn(STRIKEABLE_ERROR_CODES, code) ? STRIKEABLE_ERROR_CODES[code] : true,
     formatProviderDetail: Object.hasOwn(FORMAT_PROVIDER_DETAIL_CODES, code) ? FORMAT_PROVIDER_DETAIL_CODES[code] : true,
     includeCodeInDetail: code !== "provider_error",
+  };
+}
+
+/** Validate direct callers before claiming work. People Shadow defaults to an unlimited wall clock. */
+export function resolveStewardPassLimits(options: { maxConsecutiveFailures?: number; maxPassMinutes?: number },
+  defaultMinutes = DEFAULTS.steward.maxPassMinutes) {
+  const { maxConsecutiveFailures = DEFAULTS.steward.provider.maxConsecutiveFailures, maxPassMinutes = defaultMinutes } = options;
+  for (const [name, limit] of Object.entries({ maxConsecutiveFailures, maxPassMinutes })) {
+    if (!Number.isFinite(limit) || limit < 0) throw new RangeError(`${name} must be finite and non-negative`);
+  }
+  return { maxConsecutiveFailures, maxPassMs: maxPassMinutes * 60_000 };
+}
+
+/**
+ * Before the first successful response, spare a whole batch of malformed replies once. A repeat of the
+ * same batch confirms item faults. Short batches and isolated faults flush without a systemic trip.
+ */
+export function createSystemicInvalidGuard<T>(limit: number, priorSignature: string | undefined,
+  key: (item: T) => string, persist: (item: T) => void) {
+  const pending: T[] = [];
+  let signature = priorSignature;
+  let succeeded = false;
+  function flush() {
+    for (const item of pending) persist(item);
+    pending.length = 0;
+  }
+  return {
+    get signature() { return signature; },
+    /** True stops further model calls this pass, including on the confirming trip. */
+    recordInvalid(item: T): boolean {
+      if (succeeded) { persist(item); return false; }
+      pending.push(item);
+      if (limit === 0 || pending.length < limit) return false;
+      const batch = pending.map(key).sort().join("|");
+      if (batch === priorSignature) {
+        flush();
+        signature = undefined;
+      } else {
+        pending.length = 0;
+        signature = batch;
+      }
+      return true;
+    },
+    recordSuccess() {
+      succeeded = true;
+      signature = undefined;
+      flush();
+    },
+    flush,
   };
 }
 

@@ -475,7 +475,10 @@ test("per-phase caps are configurable and 0 means unlimited", async t => {
 
 test("schedule, abort and validation", async t => {
   const f = fixture(t);
-  const scheduled = await runStewardSkillsPass(f.options({ ignoreDueAt: false }));
+  for (const key of ["maxPassMinutes", "maxConsecutiveFailures"]) {
+    await assert.rejects(runStewardSkillsPass(f.options({ [key]: NaN })), RangeError);
+  }
+  const scheduled = await runStewardSkillsPass(f.options({ ignoreDueAt: false, maxPassMinutes: 0, maxConsecutiveFailures: 0 }));
   assert.equal(scheduled.status, "ok");
   assert.equal(scheduled.nextDueAt, START + SKILLS_DEFAULTS.intervalMinutes * MINUTE);
   const early = await runStewardSkillsPass(f.options({ ignoreDueAt: false }));
@@ -942,6 +945,166 @@ test("a replay timeout above the decisions SDK ceiling is clamped to 60 s instea
   assert.equal(result.status, "ok", JSON.stringify(result));
   assert.ok(timeouts.length > 0, "the replay ran");
   assert.ok(timeouts.every(ms => ms === 60_000), JSON.stringify([...new Set(timeouts)]));
+});
+
+test("a confirmed description fault frees the only slot and retries on a model or prompt change", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const path = join(f.root, "skills", "weather", "SKILL.md");
+  mkdirSync(join(f.root, "skills", "weather"));
+  writeFileSync(path, DEPLOY);
+  f.catalog.push({ name: "weather", path, description: "Weather reports" });
+  for (let i = 0; i < 5; i++) {
+    f.query(`weather-${i}`, `weather forecast ${i}`);
+    f.open(`weather-${i}`, path, false);
+  }
+  const calls: string[] = [];
+  const runner: Pick<StewardRunner, "complete"> = {
+    async complete<T>(req: StewardCompleteRequest<T>) {
+      const { skill } = JSON.parse(req.userPrompt);
+      calls.push(skill.name);
+      if (skill.name === "deploy") return { ok: false, code: "invalid_output", error: "bad", retryable: false, usage: { requests: 1 } };
+      return { ok: true, data: decline() as T, usage: { requests: 1 }, backend: "host_llm" };
+    },
+  };
+  const run = (modelId = "a") => runStewardSkillsPass(f.options({ runner, modelId, scoreCatalog: keywordScorer,
+    enableDescriptionOptimizer: true, maxDescriptionsPerRun: 1, maxConsecutiveFailures: 1 }));
+  const watermark = () => JSON.parse(f.workStore.get(SKILLS_WORK_KIND, AGENT)!.artifactJson!);
+  assert.equal((await run()).modelCalls, 1);
+  assert.ok(watermark().systemicInvalidSignature);
+  assert.equal(watermark().failures, undefined);
+  assert.equal((await run()).modelCalls, 1);
+  assert.equal(watermark().systemicInvalidSignature, undefined);
+  assert.deepEqual(Object.keys(watermark().failures), [`description_update:${f.skillPath}`]);
+  assert.equal((await run()).rejected[0]?.skillName, "weather");
+  assert.equal((await run()).modelCalls, 0);
+  assert.deepEqual(calls, ["deploy", "deploy", "weather"]);
+  assert.equal((await run("b")).modelCalls, 1);
+  assert.equal((await run("b")).modelCalls, 1);
+  assert.equal((await run("b")).modelCalls, 0);
+  f.db.prepare("UPDATE recall_queries SET vec_query='ship changed release' WHERE run_id='miss-0'").run();
+  assert.equal((await run("b")).modelCalls, 1, "same evidence IDs, changed prompt");
+  assert.deepEqual(calls.slice(3), ["deploy", "deploy", "deploy"]);
+});
+
+test("Skills systemic invalid guard confirms across changing prompts via stable subject signature", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const betaPath = join(f.root, "skills", "beta", "SKILL.md");
+  mkdirSync(join(f.root, "skills", "beta"));
+  writeFileSync(betaPath, DEPLOY);
+  f.catalog.push({ name: "beta", path: betaPath, description: "Run beta deploys" });
+  for (let i = 0; i < 5; i++) {
+    f.query(`beta-${i}`, `beta deploy ${i}`);
+    f.open(`beta-${i}`, betaPath, false);
+  }
+  let failDeploy = true;
+  const calls: string[] = [];
+  const runner: Pick<StewardRunner, "complete"> = {
+    async complete<T>(req: StewardCompleteRequest<T>) {
+      const { skill } = JSON.parse(req.userPrompt) as { skill: { name: string } };
+      calls.push(skill.name);
+      if (failDeploy) {
+        return { ok: false as const, code: "invalid_output" as const, error: "bad json", retryable: false, usage: { requests: 1 } };
+      }
+      return { ok: true as const, data: decline() as T, usage: { requests: 1 }, backend: "host_llm" as const };
+    },
+  };
+  const run = () => runStewardSkillsPass(f.options({ runner, modelId: "m1", scoreCatalog: keywordScorer,
+    enableDescriptionOptimizer: true, maxDescriptionsPerRun: 2, maxConsecutiveFailures: 2 }));
+  const watermark = () => JSON.parse(f.workStore.get(SKILLS_WORK_KIND, AGENT)!.artifactJson!);
+  assert.equal((await run()).modelCalls, 2);
+  assert.ok(watermark().systemicInvalidSignature, "pass 1 buffers systemic trip without parking failures");
+  assert.equal(watermark().failures, undefined);
+  // Prompt text shifts between passes as an exposure updates, while failing subjects stay identical.
+  f.db.prepare("UPDATE recall_queries SET vec_query='ship release v2' WHERE run_id='miss-0'").run();
+  assert.equal((await run()).modelCalls, 2);
+  assert.equal(watermark().systemicInvalidSignature, undefined, "pass 2 confirms systemic trip despite changed prompt");
+  assert.equal(Object.keys(watermark().failures ?? {}).length, 2, "both failing subjects are now parked");
+  failDeploy = false;
+  assert.equal((await run()).modelCalls, 0, "pass 3 converges to 0 calls for parked failing subjects");
+  assert.equal(calls.length, 4);
+});
+
+test("Skills skips item limits and isolated invalid output without starving capped lower ranks", async t => {
+  const f = fixture(t);
+  for (const title of ["Alpha", "Beta", "Gamma"]) f.crystal(title, { title, summary: "Reconcile invoices", corpora: ["memory"] });
+  const calls: string[] = [];
+  const runner: Pick<StewardRunner, "complete"> = {
+    async complete<T>(req: StewardCompleteRequest<T>) {
+      const { crystal } = JSON.parse(req.userPrompt);
+      calls.push(crystal.title);
+      if (crystal.title === "Gamma") return { ok: true, data: RELEASE_DRAFT(req) as T, usage: { requests: 1 }, backend: "host_llm" };
+      return { ok: false, code: crystal.title === "Alpha" ? "invalid_output" : "context_overflow",
+        error: "item", retryable: false, usage: { requests: 1 } };
+    },
+  };
+  const run = () => runStewardSkillsPass(f.options({ runner, enableNewSkills: true, maxNewSkillsPerRun: 1 }));
+  assert.equal((await run()).modelCalls, 1);
+  assert.equal((await run()).modelCalls, 1);
+  assert.equal((await run()).newSkills, 1);
+  assert.equal((await run()).modelCalls, 0);
+  assert.deepEqual(calls, ["Alpha", "Beta", "Gamma"]);
+  f.db.exec("UPDATE memory_crystals SET status='retired' WHERE title='Alpha'");
+  assert.equal((await run()).modelCalls, 0);
+  assert.deepEqual(Object.keys(JSON.parse(f.workStore.get(SKILLS_WORK_KIND, AGENT)!.artifactJson!).failures), ["new_skill:Beta"]);
+});
+
+test("pitfall provider faults retry, item limits wait for a new model", async t => {
+  const f = fixture(t);
+  f.outcome("bad", f.skillPath, "hurt", "rk");
+  const calls: string[] = [];
+  const runner: Pick<StewardRunner, "complete"> = { async complete(req) {
+    calls.push(req.purpose);
+    return { ok: false, code: calls.length === 1 ? "provider_error" : "budget_exhausted",
+      error: "fault", retryable: false, usage: { requests: 1 } };
+  } };
+  const run = (modelId = "a") => runStewardSkillsPass(f.options({ modelId, runner, maxConsecutiveFailures: 1,
+    enablePitfallPatches: true, minPitfallEvidence: 1 }));
+  assert.deepEqual((await run()).errors, ["pitfall_patch:deploy:provider_error"]);
+  assert.deepEqual((await run()).errors, ["pitfall_patch:deploy:budget_exhausted"]);
+  assert.equal((await run()).modelCalls, 0);
+  assert.equal((await run("b")).modelCalls, 1);
+  assert.equal(calls.length, 3);
+});
+
+test("routing evidence retains automation tasks and mixed requests, strips controls before draft and replay", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const prompts = ["[cron:job] release report", "release notes\nOpenClaw runtime context:\nHIDDEN\nEnd OpenClaw runtime context.",
+    "HEARTBEAT_OK", "local control", " \t ", "[OpenClaw heartbeat poll]\nrelease reminders"];
+  prompts.forEach((text, i) => f.db.prepare("UPDATE recall_queries SET vec_query=?, lex_query=? WHERE run_id=?")
+    .run(text, i === 4 ? "release fallback" : "never exposed", `miss-${i}`));
+  f.route("miss-0", "mixed", []);
+  f.db.exec("UPDATE skill_routing_events SET request_text='[cron:job] release report' WHERE event_key='mixed'");
+  const { runner, calls } = fakeRunner({ description: shipDraft });
+  const { scorer, seen } = recordingScorer();
+  const run = () => runStewardSkillsPass(f.options({ runner, scoreCatalog: scorer, enableDescriptionOptimizer: true,
+    minSamplesPerSkill: 4, syntheticInput: { extraExactAliases: ["local control"] } }));
+  assert.equal((await run()).status, "ok");
+  const expected = ["release fallback", "release notes", "release reminders", "release report"];
+  assert.deepEqual(JSON.parse(calls[0].userPrompt).missedRequests.sort(), expected);
+  const requests = new Set(seen.map(r => r.request));
+  for (const text of expected) assert.ok(requests.has(text));
+  assert.doesNotMatch(JSON.stringify([...requests]), /cron:|HIDDEN|HEARTBEAT_OK|local control|never exposed/u);
+  assert.equal((await run()).modelCalls, 0);
+  assert.equal(calls.length, 1);
+});
+
+test("Skills keeps the BMP digest and suffix and clips a split emoji before JSON serialization", async t => {
+  const f = fixture(t);
+  seedMissedActivations(f);
+  const { runner, calls } = fakeRunner({ description: decline });
+  const run = () => runStewardSkillsPass(f.options({ runner, scoreCatalog: keywordScorer, enableDescriptionOptimizer: true,
+    maxSkillBodyChars: 3 }));
+  assert.equal((await run()).modelCalls, 1);
+  assert.equal(JSON.parse(calls[0].userPrompt).skill.body, "---…");
+  const watermark = JSON.parse(f.workStore.get(SKILLS_WORK_KIND, AGENT)!.artifactJson!);
+  assert.equal(watermark.attempted[`description_update:${f.skillPath}`], "76337f6779fe6e4c4fbd0a1da35f7bb93bd6733c6084065aa9c5611d306c82f1");
+  assert.equal((await run()).modelCalls, 0);
+  writeFileSync(f.skillPath, "ab😀d");
+  assert.equal((await run()).modelCalls, 1);
+  assert.equal(JSON.parse(calls[1].userPrompt).skill.body, "ab…");
 });
 
 test("repeated timeout or plain provider_error trips maxConsecutiveFailures in Skills", async t => {

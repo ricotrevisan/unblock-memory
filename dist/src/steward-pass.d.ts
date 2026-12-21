@@ -36,6 +36,7 @@ export declare function claimStewardRun(workStore: WorkStore, key: {
     ignoreDueAt?: boolean;
 }): {
     claim: WorkClaim;
+    strikes: number;
 } | {
     claim?: undefined;
     status: "already_running" | "not_due";
@@ -52,6 +53,7 @@ export declare function releaseScheduledAttempt(workStore: WorkStore, claim: Wor
     reason: string;
     targetDueAt: number;
     retryMs?: number;
+    maxRetryMs?: number;
     priorStrikes?: number;
     strikeableFailure?: boolean;
     usage: StewardUsage | undefined;
@@ -78,6 +80,25 @@ export type StewardFailureClassification = {
 };
 /** Single canonical owner for classifying `StewardErrorCode` outcomes across all Steward passes. */
 export declare function classifyStewardFailure(code: StewardErrorCode, error?: string): StewardFailureClassification;
+/** Validate direct callers before claiming work. People Shadow defaults to an unlimited wall clock. */
+export declare function resolveStewardPassLimits(options: {
+    maxConsecutiveFailures?: number;
+    maxPassMinutes?: number;
+}, defaultMinutes?: number): {
+    maxConsecutiveFailures: number;
+    maxPassMs: number;
+};
+/**
+ * Before the first successful response, spare a whole batch of malformed replies once. A repeat of the
+ * same batch confirms item faults. Short batches and isolated faults flush without a systemic trip.
+ */
+export declare function createSystemicInvalidGuard<T>(limit: number, priorSignature: string | undefined, key: (item: T) => string, persist: (item: T) => void): {
+    readonly signature: string | undefined;
+    /** True stops further model calls this pass, including on the confirming trip. */
+    recordInvalid(item: T): boolean;
+    recordSuccess(): void;
+    flush: () => void;
+};
 export type StewardBreaker = {
     /** Number of consecutive counted failures since the last model success. */
     readonly count: number;

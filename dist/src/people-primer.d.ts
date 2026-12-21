@@ -52,7 +52,7 @@ export declare function primePersonDossier(params: {
     questions?: undefined;
     evidence?: undefined;
 } | {
-    status: "partial" | "ok";
+    status: "ok" | "partial";
     personId: string;
     name: string;
     version: string;

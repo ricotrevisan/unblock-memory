@@ -1,3 +1,4 @@
+import { DEFAULTS } from "./defaults.js";
 import { isProviderWideFailure } from "./steward-runner.js";
 import { startWorkHeartbeat, WorkFenceLostError } from "./work-store.js";
 export function createStewardFence(workStore, options) {
@@ -24,7 +25,7 @@ export function claimStewardRun(workStore, key, options) {
     workStore.enqueue({ ...key, dueAt: 0, now: options.now });
     const claim = workStore.claim({ ...key, ...options });
     if (claim)
-        return { claim };
+        return { claim, strikes: claim.strikes };
     const item = workStore.get(key.kind, key.scope);
     return { status: item?.status === "running" ? "already_running" : "not_due", dueAt: item?.dueAt };
 }
@@ -35,11 +36,11 @@ export function claimStewardRun(workStore, key, options) {
  * exponentially from it instead.
  */
 export function releaseScheduledAttempt(workStore, claim, options) {
-    const { status, reason, retryMs, priorStrikes, usage, now } = options;
+    const { status, reason, retryMs, maxRetryMs, priorStrikes, usage, now } = options;
     const addStrike = status === "failed" && priorStrikes !== undefined &&
         (options.strikeableFailure ?? isStrikeableScheduledFailure(reason));
     const retryAt = status === "aborted" || retryMs === undefined ? options.targetDueAt
-        : addStrike ? scheduledRetryDueAt(now(), retryMs, priorStrikes) : now() + retryMs;
+        : addStrike ? scheduledRetryDueAt(now(), retryMs, priorStrikes, maxRetryMs) : now() + retryMs;
     try {
         workStore.fail(claim, { error: reason, retryAt, addStrike, usageJson: usage && JSON.stringify(usage), now: now() });
         return retryAt;
@@ -106,6 +107,58 @@ export function classifyStewardFailure(code, error) {
         strikeable: Object.hasOwn(STRIKEABLE_ERROR_CODES, code) ? STRIKEABLE_ERROR_CODES[code] : true,
         formatProviderDetail: Object.hasOwn(FORMAT_PROVIDER_DETAIL_CODES, code) ? FORMAT_PROVIDER_DETAIL_CODES[code] : true,
         includeCodeInDetail: code !== "provider_error",
+    };
+}
+/** Validate direct callers before claiming work. People Shadow defaults to an unlimited wall clock. */
+export function resolveStewardPassLimits(options, defaultMinutes = DEFAULTS.steward.maxPassMinutes) {
+    const { maxConsecutiveFailures = DEFAULTS.steward.provider.maxConsecutiveFailures, maxPassMinutes = defaultMinutes } = options;
+    for (const [name, limit] of Object.entries({ maxConsecutiveFailures, maxPassMinutes })) {
+        if (!Number.isFinite(limit) || limit < 0)
+            throw new RangeError(`${name} must be finite and non-negative`);
+    }
+    return { maxConsecutiveFailures, maxPassMs: maxPassMinutes * 60_000 };
+}
+/**
+ * Before the first successful response, spare a whole batch of malformed replies once. A repeat of the
+ * same batch confirms item faults. Short batches and isolated faults flush without a systemic trip.
+ */
+export function createSystemicInvalidGuard(limit, priorSignature, key, persist) {
+    const pending = [];
+    let signature = priorSignature;
+    let succeeded = false;
+    function flush() {
+        for (const item of pending)
+            persist(item);
+        pending.length = 0;
+    }
+    return {
+        get signature() { return signature; },
+        /** True stops further model calls this pass, including on the confirming trip. */
+        recordInvalid(item) {
+            if (succeeded) {
+                persist(item);
+                return false;
+            }
+            pending.push(item);
+            if (limit === 0 || pending.length < limit)
+                return false;
+            const batch = pending.map(key).sort().join("|");
+            if (batch === priorSignature) {
+                flush();
+                signature = undefined;
+            }
+            else {
+                pending.length = 0;
+                signature = batch;
+            }
+            return true;
+        },
+        recordSuccess() {
+            succeeded = true;
+            signature = undefined;
+            flush();
+        },
+        flush,
     };
 }
 /** Shared consecutive-failure circuit breaker for Steward passes; only genuine successes may reset the streak. */

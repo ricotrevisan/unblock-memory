@@ -84,7 +84,9 @@ export declare class WorkStore {
         ignoreDueAt?: boolean;
         expectedInputRevision?: string;
         expectedRecipeHash?: string;
-    }): WorkClaim | undefined;
+    }): (WorkClaim & {
+        readonly strikes: number;
+    }) | undefined;
     /** Extend a live lease. Fenced by `attempt` only: a clock jump past `lease_until` never fails a healthy renew. */
     renew(claim: WorkClaim, leaseMs: number, now?: number, options?: {
         busyTimeoutMs?: number;

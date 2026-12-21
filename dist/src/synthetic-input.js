@@ -1,5 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
-import { record } from "./guards.js";
+import { redactSecrets } from "./expectations-store.js";
+import { nonBlank, record } from "./guards.js";
 export const SYNTHETIC_INPUT_FAMILIES = [
     "completion_wake", "internal_context", "heartbeat_control", "intersession_subagent",
     "cron_wrapper", "exec_system_handoff", "reset_compaction", "human_framing",
@@ -235,6 +236,15 @@ export function classifySyntheticInput(input, config) {
 export function humanEvidenceText(input, config) {
     const classified = classifySyntheticInput(input, config);
     return isSyntheticEvidence(classified) || !classified.text.trim() ? undefined : classified.text;
+}
+/** Select the query before filtering: a synthetic vector query must never expose its lexical fallback.
+ * Routing can use the task inside an automation wrapper. Human-only readers exclude the entire family. */
+export function recallQueryEvidenceText(vec, lex, purpose, config) {
+    const raw = nonBlank(vec) ?? nonBlank(lex);
+    if (!raw)
+        return undefined;
+    const text = purpose === "human" ? humanEvidenceText(raw, config) : classifySyntheticInput(raw, config).text;
+    return text ? redactSecrets(text) : undefined;
 }
 /** Human-evidence consumers don't mine unattended tasks, even if those tasks have a usable retrieval payload. */
 export function isSyntheticEvidence(input) {

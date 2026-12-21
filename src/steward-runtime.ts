@@ -417,8 +417,8 @@ async function skillReplayDecision(pluginConfig: UnblockMemoryConfig | undefined
 
 /** One Skills pass, shared by the background tick and `memory-steward skills --run`. */
 function skillsPassOptions(
-  stewardConfig: Pick<StewardConfig, "skills" | "maxPassMinutes" | "provider">,
-  base: Pick<StewardSkillsPassOptions, "agentId" | "workStore" | "owner" | "signal" | "ignoreDueAt">,
+  stewardConfig: Pick<StewardConfig, "skills" | "maxPassMinutes" | "provider" | "model">,
+  base: Pick<StewardSkillsPassOptions, "syntheticInput" | "agentId" | "workStore" | "owner" | "signal" | "ignoreDueAt">,
   runner: Pick<StewardRunner, "complete">,
   catalog: readonly SkillCatalogEntry[],
   decision: SkillReplayDecision | undefined,
@@ -427,7 +427,8 @@ function skillsPassOptions(
   const config = stewardConfig.skills;
   const { enabled: _enabled, autoApplyEnabled: _aae, autoApplyKinds: _aak, autoApplyMaxPerRun: _aam, ...tuning } = config;
   return { ...base, ...tuning, maxConsecutiveFailures: stewardConfig.provider.maxConsecutiveFailures,
-    maxPassMinutes: stewardConfig.maxPassMinutes, runner, catalog, ...(decision ? { decision } : {}), ...(allowedSkillSources ? { allowedSkillSources } : {}) };
+    maxPassMinutes: stewardConfig.maxPassMinutes, modelId: stewardConfig.model, runner, catalog,
+    ...(decision ? { decision } : {}), ...(allowedSkillSources ? { allowedSkillSources } : {}) };
 }
 
 /**
@@ -616,7 +617,7 @@ export function createStewardRuntime(api: Pick<OpenClawPluginApi, "config" | "on
         const catalog = await memory.skillCatalog({ cfg: api.config, agentId });
         const decision = await skillReplayDecision(options.pluginConfig, options.hostCredential);
         const sources = skillSources(options.pluginConfig, workspaceDirForAgent(api.config, agentId));
-        const passResult = await runStewardSkillsPass(skillsPassOptions(options.config, common, runner, catalog, decision, sources));
+        const passResult = await runStewardSkillsPass(skillsPassOptions(options.config, { ...common, syntheticInput }, runner, catalog, decision, sources));
         if (skills.autoApplyEnabled && passResult.status === "ok" && sources?.length && !signal.aborted) {
           const applied = await autoApplySkillProposals({
             db: store.db,
@@ -1178,6 +1179,7 @@ export function registerStewardCli(
           finally { try { await memory.release?.(opts.agent); } catch {} }
           await withStoreAsync(dbPath, async store => {
             const result = await runStewardSkillsPass(skillsPassOptions(options.config, {
+              syntheticInput: options.pluginConfig?.syntheticInput,
               agentId: opts.agent, workStore: store, owner: `steward-cli:${process.pid}:${randomUUID()}`, ignoreDueAt: true,
             }, runner, catalog, await skillReplayDecision(options.pluginConfig, options.hostCredential), sources));
             if (options.config.skills.autoApplyEnabled && result.status === "ok" && sources?.length) {

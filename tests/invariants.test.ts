@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 // @ts-expect-error — ESM script without a declaration file
 import { checkInvariants } from "../scripts/check-invariants.mjs";
 import { classifyStewardFailure, createStewardBreaker } from "../src/steward-pass.js";
@@ -54,6 +55,9 @@ test("check-invariants passes on the live repo and fires positive controls for e
 
   // Positive controls 1–5 + negative control for unrelated 3-state status union in one incremental program reuse.
   const combined = run({
+    "src/steward-pass.ts": readFileSync(new URL("../src/steward-pass.ts", import.meta.url), "utf8") +
+      "\nlet consecutiveInvalidOutput = 0;",
+    "src/invalid-probe.ts": "let consecutiveInvalidOutput = 0; let consecutiveSuccesses = 0;",
     "src/invariant-probe.ts": `
       import type { StewardErrorCode } from "./steward-runner.js";
       import type { DeepThoughtOutcome } from "./deep-thought.js";
@@ -96,6 +100,9 @@ test("check-invariants passes on the live repo and fires positive controls for e
   assert.equal(closedHits.length, 5, JSON.stringify(closedHits));
   assert.ok(!closedHits.some(v => v.line === 8), "unrelated 3-state status union must not false-positive");
   assert.ok(combined.violations.some(v => v.rule === "single-breaker-owner" && v.file === "src/invariant-probe.ts"));
+  const invalidHits = combined.violations.filter(v => v.rule === "single-breaker-owner" && v.file !== "src/invariant-probe.ts");
+  assert.deepEqual(invalidHits.map(v => v.file), ["src/invalid-probe.ts"]);
+  assert.match(invalidHits[0].message, /consecutiveInvalidOutput/u);
   assert.equal(combined.violations.filter(v => v.rule === "single-control-token-owner" && v.file === "src/invariant-probe.ts").length, 2);
   assert.equal(combined.violations.filter(v => v.rule === "display-content-owner" && v.file === "src/invariant-probe.ts").length, 2);
   assert.ok(combined.violations.some(v => v.rule === "snapshot-visitor-wrapper" && v.file === "src/ooda-transcript-reader.ts"));

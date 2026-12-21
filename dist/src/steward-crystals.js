@@ -7,8 +7,9 @@ import { DEFAULTS } from "./defaults.js";
 import { readPathSalience } from "./emotional-salience.js";
 import { redactSecrets, WORKSPACE_AUDIENCE } from "./expectations-store.js";
 import { ensureMemoryCrystalsSchema, getCrystal, listCrystals, reverifyCrystal, upsertCrystal } from "./memory-crystals.js";
-import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, createSystemicInvalidGuard, mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits, } from "./steward-pass.js";
 import { classifySyntheticInput, isSyntheticEvidence } from "./synthetic-input.js";
+import { sliceHeadSafe } from "./text-span.js";
 export const CRYSTALS_KIND = "memory_crystals";
 export const CRYSTALS_DEFAULTS = {
     intervalMinutes: 360,
@@ -358,6 +359,7 @@ function promoteAndRetire(db, agentId, startedAt, minHits) {
 }
 /** Run one per-agent scheduled pass. Publish each completed crystal before starting the next synthesis. */
 export async function runCrystalsPass(options) {
+    const { maxConsecutiveFailures, maxPassMs } = resolveStewardPassLimits(options);
     const { agentId, analysis, workStore, runner, now = Date.now, intervalMinutes = CRYSTALS_DEFAULTS.intervalMinutes, reclusterMinIntervalMinutes = CRYSTALS_DEFAULTS.reclusterMinIntervalMinutes, autoRecluster = CRYSTALS_DEFAULTS.autoRecluster, minClusterSize = CRYSTALS_DEFAULTS.minClusterSize, minDistinctSources = CRYSTALS_DEFAULTS.minDistinctSources, minClusterWorthiness = CRYSTALS_DEFAULTS.minClusterWorthiness, maxClusters = ANALYSIS_PAGE_LIMIT, maxClustersPerRun = CRYSTALS_DEFAULTS.maxClustersPerRun, maxMembersPerCluster = CRYSTALS_DEFAULTS.maxMembersPerCluster, readPageSize = CRYSTALS_DEFAULTS.readPageSize, stmStaleAfterMinutes = CRYSTALS_DEFAULTS.stmStaleAfterMinutes, autoPromoteLtm = CRYSTALS_DEFAULTS.autoPromoteLtm, ltmPromoteMinHits = CRYSTALS_DEFAULTS.ltmPromoteMinHits, allowedCorpora = CRYSTALS_DEFAULTS.allowedCorpora, timeoutMs = CRYSTALS_DEFAULTS.timeoutMs, prioritizeEmotionalSalience = CRYSTALS_DEFAULTS.prioritizeEmotionalSalience, leaseMs = DEFAULTS.steward.leaseMs, heartbeatMs = Math.max(1, Math.floor(leaseMs / 3)), } = options;
     for (const [name, value, minimum] of [["intervalMinutes", intervalMinutes, 1], ["reclusterMinIntervalMinutes", reclusterMinIntervalMinutes, 0],
         ["minClusterSize", minClusterSize, 1], ["minDistinctSources", minDistinctSources, 0],
@@ -529,18 +531,9 @@ export async function runCrystalsPass(options) {
                     seenDigests.add(plan.inputDigest);
                 };
                 // No further model calls after credential/provider-outage faults; unchanged crystals still re-verify for free.
-                const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
-                const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * MINUTE_MS;
                 let modelUnavailable = false;
                 const breaker = createStewardBreaker(maxConsecutiveFailures);
-                let consecutiveInvalidOutput = 0;
-                let succeededSyntheses = 0;
-                const pendingInvalidSkips = [];
-                const flushInvalidSkips = () => {
-                    for (const item of pendingInvalidSkips)
-                        cacheSkip(item.inputDigest, item.code, faultRecipeHash);
-                    pendingInvalidSkips.length = 0;
-                };
+                const invalid = createSystemicInvalidGuard(maxConsecutiveFailures, priorSystemicInvalidSignature, digest => `${digest}:${faultRecipeHash}`, digest => cacheSkip(digest, "invalid_output", faultRecipeHash));
                 let gateAttempts = 0;
                 const passCacheKey = createHash("sha256").update(`steward:crystals:${agentId}:${startedAt}`).digest("hex").slice(0, 48);
                 // The cap counts synthesis attempts only: unchanged, private or ineligible clusters never consume the budget.
@@ -579,7 +572,7 @@ export async function runCrystalsPass(options) {
                     if (options.clusterGate && minClusterWorthiness > 0) {
                         gateAttempts++;
                         const sample = evidence.length > 12 ? [...evidence.slice(0, 11), evidence.at(-1)] : evidence;
-                        const previews = sample.map(({ excerpt }) => ({ ...excerpt, text: excerpt.text.slice(0, 320) }));
+                        const previews = sample.map(({ excerpt }) => ({ ...excerpt, text: sliceHeadSafe(excerpt.text, 320) }));
                         let score;
                         try {
                             score = await abortable(options.clusterGate(previews, signal), signal);
@@ -618,42 +611,16 @@ export async function runCrystalsPass(options) {
                                 modelUnavailable = true;
                         }
                         else if (failure.kind === "invalid_output") {
-                            if (succeededSyntheses > 0) {
-                                cacheSkip(inputDigest, completion.code, faultRecipeHash);
-                            }
-                            else {
-                                consecutiveInvalidOutput++;
-                                pendingInvalidSkips.push({ inputDigest, code: completion.code });
-                                // Systemic invalid_output (malformed provider envelopes with 0 successes):
-                                // 1st trip spares clusters & stops the pass so a bad provider stretch never wipes the workspace;
-                                // 2nd identical trip confirms persistent poison and caches model-scoped skips.
-                                if (maxConsecutiveFailures > 0 && consecutiveInvalidOutput >= maxConsecutiveFailures) {
-                                    const signature = pendingInvalidSkips
-                                        .map(item => `${item.inputDigest}:${faultRecipeHash}`)
-                                        .sort()
-                                        .join("|");
-                                    if (priorSystemicInvalidSignature === signature) {
-                                        flushInvalidSkips();
-                                        nextSystemicInvalidSignature = undefined;
-                                    }
-                                    else {
-                                        pendingInvalidSkips.length = 0;
-                                        nextSystemicInvalidSignature = signature;
-                                    }
-                                    modelUnavailable = true;
-                                }
-                            }
+                            if (invalid.recordInvalid(inputDigest))
+                                modelUnavailable = true;
                         }
                         else if (failure.kind === "item_limit") {
                             cacheSkip(inputDigest, completion.code, faultRecipeHash);
                         }
                         continue;
                     }
-                    succeededSyntheses++;
                     breaker.recordSuccess();
-                    consecutiveInvalidOutput = 0;
-                    nextSystemicInvalidSignature = undefined;
-                    flushInvalidSkips();
+                    invalid.recordSuccess();
                     const { action, targetCrystalId, skipReason, citedHandles = [] } = completion.data;
                     if (action === "skip") {
                         cacheSkip(inputDigest, skipReason);
@@ -676,7 +643,8 @@ export async function runCrystalsPass(options) {
                         ?? `crystal:${agentId}:${inputDigest.slice(0, 32)}`;
                     publish({ ...plan, id, synthesis: { title, summary, evidence, cited } });
                 }
-                flushInvalidSkips();
+                invalid.flush();
+                nextSystemicInvalidSignature = invalid.signature;
             };
             if (analysis.withClusterReader)
                 await analysis.withClusterReader(processClusters);

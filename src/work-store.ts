@@ -191,7 +191,8 @@ export class WorkStore {
    * `expectedInputRevision`/`expectedRecipeHash` refuse a row whose inputs advanced since the caller read them.
    */
   claim(options: { kind: string; scope?: string; mode?: WorkMode; owner: string; leaseMs: number; now?: number;
-    maxStrikes?: number; ignoreDueAt?: boolean; expectedInputRevision?: string; expectedRecipeHash?: string }): WorkClaim | undefined {
+    maxStrikes?: number; ignoreDueAt?: boolean; expectedInputRevision?: string; expectedRecipeHash?: string }):
+    (WorkClaim & { readonly strikes: number }) | undefined {
     requireDuration(options.leaseMs, "leaseMs");
     if (!options.owner) throw new Error("WorkStore owner is required");
     const now = safeTimestamp(options.now ?? Date.now(), "now"), maxStrikes = strikeLimit(options.maxStrikes);
@@ -224,7 +225,7 @@ export class WorkStore {
       if (!Number(changed)) return undefined;
       return {
         kind: current.kind, scope: current.scope, mode: current.mode, attempt: current.attempt + 1, owner: options.owner,
-        stage: current.stage, artifactJson: current.artifactJson, inputRevision: current.inputRevision, recipeHash: current.recipeHash,
+        strikes: current.strikes, stage: current.stage, artifactJson: current.artifactJson, inputRevision: current.inputRevision, recipeHash: current.recipeHash,
       };
     });
   }

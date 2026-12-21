@@ -117,8 +117,8 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                 [k: string]: {
                     calls: number;
                     outcomes: {
-                        partial?: number | undefined;
                         ok?: number | undefined;
+                        partial?: number | undefined;
                         cancelled?: number | undefined;
                         skipped?: number | undefined;
                         empty?: number | undefined;
@@ -127,7 +127,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                         failed?: number | undefined;
                     };
                     slowestRecent: {
-                        outcome: "partial" | "ok" | "cancelled" | "skipped" | "empty" | "degraded" | "timed_out" | "failed";
+                        outcome: "ok" | "partial" | "cancelled" | "skipped" | "empty" | "degraded" | "timed_out" | "failed";
                         setupMs?: number | undefined;
                         queueWaitMs?: number | undefined;
                         metadataMs?: number | undefined;
@@ -369,7 +369,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         after?: QualityCursor;
         signal: AbortSignal;
     }): Promise<{
-        status: "partial" | "ok";
+        status: "ok" | "partial";
         done: boolean;
         next: QualityCursor | undefined;
         scanned: number;

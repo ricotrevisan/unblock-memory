@@ -125,7 +125,10 @@ test("a stale analysis is reclustered under the lease, reread, and throttled by 
 test("no configured worker is a clean, re-armed pass with no model call or strike", async t => {
   const f = fixture(t);
   f.clearAnalysis();
-  assert.equal((await f.run()).status, "ok");
+  for (const key of ["maxPassMinutes", "maxConsecutiveFailures"]) {
+    await assert.rejects(f.run({ [key]: NaN }), RangeError);
+  }
+  assert.equal((await f.run({ maxPassMinutes: 0, maxConsecutiveFailures: 0 })).status, "ok");
   assert.equal(f.item()?.dueAt, START + INTERVAL);
   assert.equal(f.item()?.lastError, null);
   assert.equal(f.item()?.strikes, 0);
@@ -360,6 +363,46 @@ test("synthetic inputs and repeated recaps cost zero calls; distinct substantive
   assert.equal(retained.length, 3);
   assert.equal(retained.at(-1), alerts.at(-1)?.text, "only the newest recap is retained");
   assert.equal(gateCalls, 2);
+});
+
+test("Crystals confirms the sorted model-scoped signature on the second trip and keeps ok status", async t => {
+  const f = fixture(t);
+  f.load([cluster("alpha"), cluster("beta")]);
+  let calls = 0;
+  const runner: CrystalsPassOptions["runner"] = { async complete() {
+    calls++;
+    return { ok: false, code: "invalid_output", error: "bad", retryable: false, usage: { requests: 1 } };
+  } };
+  const run = () => f.run({ runner, modelId: "broken", maxConsecutiveFailures: 2, ignoreDueAt: true });
+  assert.equal((await run()).status, "ok");
+  const signature = JSON.parse(f.item()!.artifactJson!).systemicInvalidSignature;
+  assert.equal(f.rows("SELECT * FROM memory_crystal_skips").length, 0);
+  assert.equal((await run()).status, "ok");
+  const skips = f.rows("SELECT input_digest, recipe_hash FROM memory_crystal_skips");
+  assert.equal(skips.length, 2);
+  assert.equal(signature, skips.map(row => `${row.input_digest}:${row.recipe_hash}`).sort().join("|"));
+  assert.match(signature, /:broken\|.*:broken$/u);
+  assert.equal(f.item()?.strikes, 0);
+  assert.equal(f.item()?.artifactJson, null);
+  assert.equal((await run()).synthesized, 0);
+  assert.equal(calls, 4);
+});
+
+test("cluster gate previews keep 320 BMP units and never split an emoji", async t => {
+  const f = fixture(t);
+  const prefix = "a".repeat(319);
+  f.load([{ id: "clip", members: [member("a", { text: prefix + "😀 tail" }), member("b", { text: prefix + "bc" }), member("c")] }]);
+  const texts: string[] = [];
+  const clusterGate: CrystalsPassOptions["clusterGate"] = async previews => {
+    texts.push(...previews.map(p => p.text));
+    return 0;
+  };
+  assert.equal((await f.run({ clusterGate })).synthesized, 0);
+  assert.ok(texts.includes(prefix));
+  assert.ok(texts.includes(prefix + "b"));
+  f.advance();
+  assert.equal((await f.run({ clusterGate })).skippedUnchanged, 1);
+  assert.equal(texts.length, 3);
 });
 
 test("skip cache saves both calls across passes and invalidates on changed evidence or recipe", async t => {

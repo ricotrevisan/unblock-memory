@@ -5,6 +5,7 @@ import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import type { UnblockMemoryConfig } from "./config.js";
 import { DEFAULTS } from "./defaults.js";
+import { redactSecrets } from "./expectations-store.js";
 import { jsonHash } from "./json-hash.js";
 import { stripInjectedUserScaffolding } from "./response-text.js";
 import { record, nonBlank } from "./guards.js";
@@ -15,8 +16,9 @@ import { isDossierVerifiedInTransaction, PeopleStore, peopleStoreOptions, record
 import { isAnalysisApproved } from "./people-learning-config.js";
 import { inTransaction, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
-import { createStewardBreaker, type StewardBreaker } from "./steward-pass.js";
+import { createStewardBreaker, resolveStewardPassLimits, type StewardBreaker } from "./steward-pass.js";
 import { isProviderWideFailure, type StewardErrorCode, type StewardRunner, type StewardUsage } from "./steward-runner.js";
+import { sliceHeadSafe } from "./text-span.js";
 import { startWorkHeartbeat, WorkFenceLostError, type WorkClaim, type WorkItem, type WorkStore } from "./work-store.js";
 
 // Steward People Learning: adjudicates immutable People Learning manifest assertions.
@@ -504,7 +506,7 @@ function readApprovedExport(
 
 /** `max <= 0` = unlimited. */
 function clip(text: string, max: number): string {
-  return max <= 0 || text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+  return max <= 0 || text.length <= max ? text : `${sliceHeadSafe(text, max - 1)}…`;
 }
 
 /** Non-negative configured limit; `undefined` (or non-finite) and `0` mean unlimited, matching the config default. */
@@ -1241,7 +1243,7 @@ function addUsage(totals: UsageTotals, usage: Partial<StewardUsage> | undefined)
 
 function safeError(error: unknown): string {
   const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-  return clip(text.replace(/\s+/gu, " "), 300);
+  return clip(redactSecrets(text).replace(/\s+/gu, " "), 300);
 }
 
 /** Usage recorded on the row so far plus this attempt's: failed, rejected and timed-out attempts still cost tokens. */
@@ -1521,6 +1523,7 @@ function claimItem(ctx: PassContext, kind: string, scope: string, inputRevision:
 /** A host-verification failure is the item's fault: strike it toward quarantine, billing the attempt's usage. */
 function rejectProposal(ctx: PassContext, scope: string, claim: WorkClaim, reason: string, priorUsage: string | null,
   usage: StewardUsage | undefined): void {
+  reason = redactSecrets(reason);
   tryFail(ctx.options.workStore, claim, reason, true, ctx.options.maxStrikes, cumulativeUsage(priorUsage, usage));
   ctx.result.rejected += 1;
   ctx.result.items.push({ scope, outcome: "rejected", detail: reason });
@@ -1803,6 +1806,7 @@ function checkpointPassManifests(ctx: PassContext, people: PeopleStore, manifest
  * and the run's `LearningReceipt` is checkpointed afterwards.
  */
 export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Promise<PeopleShadowPassResult> {
+  const { maxConsecutiveFailures, maxPassMs } = resolveStewardPassLimits(options, 0);
   const now = options.now ?? Date.now;
   const mode: PeopleLearningMode = options.mode ?? "shadow";
   const publishing = mode === "publish";
@@ -1860,8 +1864,6 @@ export async function runPeopleShadowPass(options: PeopleShadowPassOptions): Pro
   const people = publishing ? new PeopleStore(options.dbPath, peopleStoreOptions(options.inventoryContext?.config?.people)) : undefined;
   try {
     const startedAt = now();
-    const maxPassMs = Math.max(0, options.maxPassMinutes ?? 0) * 60_000;
-    const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
     const ctx: PassContext = {
       options, result, leaseMs: options.leaseMs ?? DEFAULT_LEASE_MS, mode, now, recipe, interactionRecipe,
       exportRoot: options.exportRoot ?? join(dirname(options.dbPath), "people-learning", "exports"),

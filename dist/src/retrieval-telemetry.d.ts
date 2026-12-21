@@ -17,8 +17,8 @@ export declare class RetrievalTelemetry {
             [k: string]: {
                 calls: number;
                 outcomes: {
-                    partial?: number | undefined;
                     ok?: number | undefined;
+                    partial?: number | undefined;
                     cancelled?: number | undefined;
                     skipped?: number | undefined;
                     empty?: number | undefined;

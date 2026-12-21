@@ -16,10 +16,13 @@ import { ensureSchemaUnderWriteLock, tableExists, withReadOnlyMemoryDb } from ".
 import { resolveTimezone } from "./session-projector.js";
 import { appendDailyLogFile } from "./steward-captains-log.js";
 import type { DeepThoughtOutcome } from "./deep-thought.js";
-import { claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence, mergeCompletionUsage, releaseScheduledAttempt } from "./steward-pass.js";
+import {
+  claimStewardRun, classifyStewardFailure, createStewardBreaker, createStewardFence,
+  mergeCompletionUsage, releaseScheduledAttempt, resolveStewardPassLimits,
+} from "./steward-pass.js";
 import type { StewardRunner, StewardUsage } from "./steward-runner.js";
 import type { WorkClaim, WorkStore } from "./work-store.js";
-import { humanEvidenceText, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
+import { humanEvidenceText, recallQueryEvidenceText, syntheticFamilyEnabled, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 
 // Loaded by plain-Node workers and offline tools (`memory-steward overnight`): keep this module free of `openclaw`.
 
@@ -577,14 +580,16 @@ type RecallRow = { at: number; question: string; questionHash: string; audienceK
 const candidateKey = (questionHash: string, audienceKey: string, corpora: readonly string[]) =>
   JSON.stringify([questionHash, audienceKey, corpora]);
 
-/** `chatTypes` undefined = every chat type (used to classify audiences, not to mine questions). */
+function recallFamilyColumn(db: DatabaseSync): string {
+  // The writer adds input_family without requiring legacy read-only consumers to migrate first.
+  return db.prepare("SELECT 1 FROM pragma_table_info('recall_queries') WHERE name='input_family'").get()
+    ? "input_family" : "NULL AS input_family";
+}
+
 function readRecallRows(db: DatabaseSync, agentId: string, sinceMs: number, untilMs: number,
   syntheticInput?: SyntheticInputFilterConfig): RecallRow[] {
   if (!tableExists(db, "recall_queries")) return [];
-  // The writer adds input_family without requiring legacy read-only consumers to migrate first.
-  const inputFamilyColumn = db.prepare("SELECT 1 FROM pragma_table_info('recall_queries') WHERE name='input_family'").get()
-    ? "input_family" : "NULL AS input_family";
-  const rows = db.prepare(`SELECT created_at_ms, session_key, provider, account_id, sender_id, chat_type, lex_query, vec_query, corpora_json, ${inputFamilyColumn}
+  const rows = db.prepare(`SELECT created_at_ms, session_key, provider, account_id, sender_id, chat_type, lex_query, vec_query, corpora_json, ${recallFamilyColumn(db)}
     FROM recall_queries WHERE agent_id=? AND source!='drift_rerun' AND created_at_ms>=? AND created_at_ms<=?
     ORDER BY created_at_ms, id`).all(agentId, sinceMs, untilMs);
   return rows.flatMap(row => {
@@ -821,7 +826,8 @@ async function postmortemPhase(ctx: OvernightPhaseContext, maxPostmortems: numbe
   const outcomes = maxPostmortems > 0 ? eligible.slice(0, maxPostmortems) : eligible;
   result.postmortems.candidates = outcomes.length;
   const queryText = tableExists(db, "recall_queries")
-    ? db.prepare("SELECT coalesce(vec_query, lex_query) q, chat_type FROM recall_queries WHERE event_key=? AND agent_id=?") : undefined;
+    ? db.prepare(`SELECT nullif(trim(vec_query), '') vec_query, lex_query, chat_type, ${recallFamilyColumn(db)}
+        FROM recall_queries WHERE event_key=? AND agent_id=?`) : undefined;
   for (const outcome of outcomes) {
     if (ctx.isModelUnavailable()) break;
     signal.throwIfAborted();
@@ -831,12 +837,15 @@ async function postmortemPhase(ctx: OvernightPhaseContext, maxPostmortems: numbe
     const evidence = String(outcome.evidence_turn_id);
     const row = evidence.startsWith("query:") ? queryText?.get(evidence.slice(6), agentId) : undefined;
     // Query text from a chat type outside `recallChatTypes` (e.g. DMs unless opted in) never reaches the model.
-    const recalled = row && recallChatTypes.has(String(row.chat_type ?? "").toLowerCase()) ? row : undefined;
+    const family = row?.input_family;
+    const automation = (family === "cron_wrapper" || family === "heartbeat_control") && syntheticFamilyEnabled(family, ctx.options.syntheticInput);
+    const recallQuery = row && !automation && recallChatTypes.has(String(row.chat_type ?? "").toLowerCase())
+      ? recallQueryEvidenceText(row.vec_query, row.lex_query, "human", ctx.options.syntheticInput) : undefined;
     const comp = await complete<ShortfallDiagnosis>(POSTMORTEM_SCHEMA, "overnight_postmortem", POSTMORTEM_PROMPT, {
       subjectKind: String(outcome.subject_kind), subjectId: redactSecrets(String(outcome.subject_id)),
       outcomeConfidence: Number(outcome.confidence), recipeHash: String(outcome.recipe_hash ?? "default"),
       measuredAt: new Date(Number(outcome.measured_at)).toISOString(), signals,
-      ...(nonBlank(recalled?.q) ? { recallQuery: redactSecrets(String(recalled!.q)) } : {}),
+      ...(recallQuery ? { recallQuery } : {}),
     });
     if (!comp.ok) {
       if (comp.kind === "item") recordRetryableAttempt(pmKey, PM_GEN, minConfidence);
@@ -944,6 +953,7 @@ async function preAnswerPhase(ctx: OvernightPhaseContext, limits: {
 
 /** Scheduled Overnight Thinking pass. Only a live WorkStore attempt may publish shifts, post-mortems or observations. */
 export async function runOvernightThinkingPass(options: OvernightThinkingPassOptions): Promise<OvernightThinkingPassResult> {
+  const { maxConsecutiveFailures, maxPassMs } = resolveStewardPassLimits(options);
   const { agentId, workStore, runner, now = Date.now } = options;
   const startedAt = now();
   const interval = options.intervalMinutes ?? 720, lookbackDays = options.lookbackDays ?? 30;
@@ -952,8 +962,6 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
   const maxPreAnswers = options.maxPreAnswersPerRun ?? 3, timeoutMs = options.timeoutMs ?? 0;
   const dailyLogMaxSources = options.dailyLogMaxSources ?? DEFAULT_DAILY_LOG_MAX_SOURCES;
   const minReinvestigateMinutes = options.minReinvestigateMinutes ?? 0;
-  const maxConsecutiveFailures = Math.max(0, options.maxConsecutiveFailures ?? DEFAULTS.steward.provider.maxConsecutiveFailures);
-  const maxPassMs = Math.max(0, options.maxPassMinutes ?? DEFAULTS.steward.maxPassMinutes) * 60_000;
   for (const [name, value, min] of [["dailyLogMaxSources", dailyLogMaxSources, 0], ["minReinvestigateMinutes", minReinvestigateMinutes, 0],
     ["intervalMinutes", interval, 1], ["lookbackDays", lookbackDays, 0], ["minRecurrence", minRecurrence, 1],
     ["lookaheadMinutes", lookahead, 0], ["maxVoltairePerRun", maxVoltaire, 0], ["maxPostmortemsPerRun", maxPostmortems, 0],
@@ -997,6 +1005,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
   const fence = createStewardFence(workStore, { signal: options.signal, leaseMs, heartbeatMs: options.heartbeatMs, now });
   const { signal } = fence;
   let claim: WorkClaim | undefined;
+  let priorStrikes = 0;
 
   try {
     const run = claimStewardRun(workStore, key, { owner: options.owner, leaseMs, now: startedAt, ignoreDueAt: options.ignoreDueAt });
@@ -1005,6 +1014,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       return finishWith(run.status);
     }
     const held = claim = run.claim;
+    priorStrikes = run.strikes;
     fence.startHeartbeat(held);
     ensureOvernightThinkingSchema(workStore.db);
     const db = workStore.db;
@@ -1098,6 +1108,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
     };
     const recordAttempted = (key: string, generations: Record<string, number> | undefined, conf: OvernightConfidence) => {
       if (!generations) return;
+      attemptedMap.delete(key);
       attemptedMap.set(key, { generations: { ...generations }, minConfidence: conf });
     };
     const recordRetryableAttempt = (key: string, generations: Record<string, number> | undefined, conf: OvernightConfidence) => {
@@ -1105,6 +1116,7 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
       const prev = attemptedMap.get(key);
       const sameInput = prev && prev.minConfidence === conf && derivedObservationGenerationsFresh(prev.generations, generations);
       const strikes = sameInput ? (prev.strikes ?? MAX_RETRYABLE_ATTEMPTS) + 1 : 1;
+      attemptedMap.delete(key);
       attemptedMap.set(key, { generations: { ...generations }, minConfidence: conf, strikes });
     };
     const clearAttempted = (key: string) => { attemptedMap.delete(key); };
@@ -1291,7 +1303,12 @@ export async function runOvernightThinkingPass(options: OvernightThinkingPassOpt
 
   function release(status: "aborted" | "failed", reason = "aborted"): OvernightThinkingPassResult {
     if (claim) {
-      nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs, usage, now }) ?? nextDueAt;
+      const didModelWork = usage !== undefined || result.voltaire.investigated > 0 || result.voltaire.compared > 0
+        || result.preAnswers.investigated > 0;
+      nextDueAt = releaseScheduledAttempt(workStore, claim, { status, reason, targetDueAt, retryMs,
+        maxRetryMs: Math.max(6 * 60 * 60_000, interval * 60_000), priorStrikes,
+        // Only strike failures after paid model work (not unpaid early DB/IO throws or lost fences).
+        strikeableFailure: status === "failed" && reason !== "fence_lost" && didModelWork, usage, now }) ?? nextDueAt;
       claim = undefined;
     }
     // Nothing was published: report zero writes.

@@ -295,6 +295,85 @@ test("Voltaire: a Deep Thought save during comparison fences both the replacemen
   assert.deepEqual(concurrent.listDerivedObservations({ agentId: AGENT, status: "fresh" }).map(row => row.id), [newerId]);
 });
 
+test("a throw at publication backs off paid investigations without saving an observation or shift", async t => {
+  const f = fixture(t);
+  const prior = f.observe(QUESTION, "Adidas.", 3);
+  const { runner, calls } = fakeRunner({ voltaire: () => ({ shifted: true, shiftType: "contradicted", confidence: "high",
+    priorTruth: "Adidas.", newTruth: "Nike.", summary: "Switched brands." }) });
+  const probe = investigator(() => ({ answer: "Nike.", usage: { requests: 1 } }));
+  let fail = true;
+  const run = () => runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+    preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: 4 }), getPublicationGenerations() {
+      if (fail) throw new Error("publication read failed");
+      return { notes: 4 };
+    } }));
+  for (const [strikes, dueMinutes] of [[1, 15], [2, 45]]) {
+    const result = await run();
+    assert.equal(result.status, "failed");
+    assert.equal(result.reason, "publication read failed");
+    assert.equal(result.usage?.requests, 2);
+    assert.equal(result.nextDueAt, START + dueMinutes * MINUTE);
+    assert.equal(f.workStore.get(OVERNIGHT_KIND, AGENT)?.strikes, strikes);
+    assert.deepEqual(listVoltaireShifts(f.dbPath), []);
+    assert.deepEqual(new DeepThoughtStore(f.workStore.db).listDerivedObservations({ agentId: AGENT }).map(o => o.id), [prior.id]);
+    f.setTime(result.nextDueAt! - 1);
+    assert.equal((await run()).status, "not_due");
+    assert.equal(probe.calls.length, strikes);
+    assert.equal(calls.length, strikes);
+    f.advance(1);
+  }
+  fail = false;
+  const recovered = await run();
+  assert.equal(recovered.savedObservations, 1);
+  assert.equal(recovered.voltaire.shifts, 1);
+  assert.equal(f.workStore.get(OVERNIGHT_KIND, AGENT)?.strikes, 0);
+
+  // An unpaid early throw (0 model work) must NOT accumulate strikes.
+  const fEarly = fixture(t);
+  const earlyWorkStore = Object.assign(Object.create(Object.getPrototypeOf(fEarly.workStore)), fEarly.workStore, {
+    commitWithDomain() { throw new Error("early transient commit error"); },
+  });
+  const early = await runOvernightThinkingPass(fEarly.options({
+    workStore: earlyWorkStore, runner, investigate: probe.investigate, postmortemsEnabled: false, preAnswerEnabled: false,
+  }));
+  assert.equal(early.status, "failed");
+  assert.equal(early.usage, undefined);
+  assert.equal(fEarly.workStore.get(OVERNIGHT_KIND, AGENT)?.strikes, 0, "unpaid early throw adds 0 strikes");
+});
+
+test("refreshing the oldest terminal or retryable attempt survives the 200-entry window", async t => {
+  for (const status of ["needs_decision", "timed_out"] as const) {
+    const f = fixture(t);
+    f.observe(QUESTION, "Adidas.", 3);
+    const { runner } = fakeRunner({});
+    const probe = investigator(() => ({ status, answer: "", citations: [] }));
+    let generation = 4;
+    const run = () => runOvernightThinkingPass(f.options({ runner, investigate: probe.investigate, postmortemsEnabled: false,
+      preAnswerEnabled: false, getCollectionGenerations: () => ({ notes: generation }) }));
+    const watermark = () => JSON.parse(f.workStore.get(OVERNIGHT_KIND, AGENT)!.artifactJson!).attempted;
+    await run();
+    const attempted = watermark();
+    const [key] = Object.keys(attempted);
+    assert.equal(probe.calls.length, 1);
+    for (let i = 0; i < 200; i++) attempted[`other-${i}`] = attempted[key];
+    f.workStore.db.prepare("UPDATE work_items SET artifact_json=? WHERE kind=? AND scope=?")
+      .run(JSON.stringify({ attempted }), OVERNIGHT_KIND, AGENT);
+    if (status === "needs_decision") generation++;
+    f.advance(721 * MINUTE);
+    await run();
+    assert.equal(probe.calls.length, 2);
+    const refreshed = watermark();
+    assert.equal(Object.keys(refreshed).length, 200);
+    assert.equal(Object.keys(refreshed).at(-1), key);
+    assert.equal(refreshed["other-0"], undefined);
+    assert.equal(refreshed[key].generations.notes, generation);
+    assert.equal(refreshed[key].strikes, status === "timed_out" ? 2 : undefined);
+    f.advance(721 * MINUTE);
+    await run();
+    assert.equal(probe.calls.length, 2);
+  }
+});
+
 test("Voltaire: a failed comparison never publishes the replacement observation", async t => {
   const f = fixture(t);
   const prior = f.observe(QUESTION, "Bek loves Adidas.", 3);
@@ -451,6 +530,30 @@ test("post-mortems: recall query text from a chat type outside recallChatTypes n
   }
 });
 
+test("post-mortems use lexical fallback and send only configured human evidence", async t => {
+  const f = fixture(t);
+  const db = f.workStore.db;
+  new OutcomeLedgerStore(db).close();
+  const queries = ["", "  ", "HEARTBEAT_OK", "[cron:job] automation task", "local control",
+    "Real question sk-hidden123\nOpenClaw runtime context:\nHIDDEN\nEnd OpenClaw runtime context.", "stored automation"];
+  for (const [i, query] of queries.entries()) {
+    const key = f.recallQuery(query, START - DAY);
+    db.prepare("UPDATE recall_queries SET lex_query=?, input_family=? WHERE event_key=?")
+      .run(`fallback ${i}`, i === 6 ? "cron_wrapper" : null, key);
+    db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
+      VALUES (?,?,'memory_hit',?,'hurt',0.8,?,'{}',?)`).run(`out-${i}`, AGENT, `doc-${i}`, `query:${key}`, START - DAY);
+  }
+  const { runner, calls } = fakeRunner({ postmortem: () => ({ rootCause: "other", confidence: "low", diagnosis: "d", recommendedFix: "f" }) });
+  const run = () => runOvernightThinkingPass(f.options({ runner, voltaireEnabled: false, preAnswerEnabled: false,
+    syntheticInput: { extraExactAliases: ["local control"] }, maxPostmortemsPerRun: 0 }));
+  assert.equal((await run()).postmortems.analyzed, queries.length);
+  assert.deepEqual(calls.map(c => c.payload.recallQuery),
+    ["fallback 0", "fallback 1", undefined, undefined, undefined, "Real question [redacted]", undefined]);
+  f.advance(721 * MINUTE);
+  assert.equal((await run()).postmortems.analyzed, 0);
+  assert.equal(calls.length, queries.length);
+});
+
 test("post-mortems: a missing Outcome Ledger table is skipped gracefully", async t => {
   const f = fixture(t);
   const { runner, calls } = fakeRunner({});
@@ -572,13 +675,16 @@ test("a lost fence publishes nothing", async t => {
 test("caps and options are validated, with 0 meaning unlimited", async t => {
   const f = fixture(t);
   const { runner } = fakeRunner({});
+  for (const key of ["maxPassMinutes", "maxConsecutiveFailures"]) {
+    for (const value of [NaN, Infinity, -1]) await assert.rejects(runOvernightThinkingPass(f.options({ runner, [key]: value })), RangeError);
+  }
   await assert.rejects(runOvernightThinkingPass(f.options({ runner, maxVoltairePerRun: -1 })), /maxVoltairePerRun/);
   await assert.rejects(runOvernightThinkingPass(f.options({ runner, intervalMinutes: 0 })), /intervalMinutes/);
   const disabled = await runOvernightThinkingPass(f.options({ runner, voltaireEnabled: false, postmortemsEnabled: false,
     preAnswerEnabled: false }));
   assert.equal(disabled.status, "disabled");
   const unlimited = await runOvernightThinkingPass(f.options({ runner, maxVoltairePerRun: 0, maxPostmortemsPerRun: 0,
-    maxPreAnswersPerRun: 0, lookbackDays: 0, lookaheadMinutes: 0, timeoutMs: 0 }));
+    maxPreAnswersPerRun: 0, lookbackDays: 0, lookaheadMinutes: 0, timeoutMs: 0, maxPassMinutes: 0, maxConsecutiveFailures: 0 }));
   assert.equal(unlimited.status, "empty");
 });
 

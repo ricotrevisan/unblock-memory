@@ -206,7 +206,7 @@ test("shadow pass: opaque handles, rejected hallucinations, work_items-only writ
       reason: "Newer statement reverses it", citedHandles: [handleFor(prompt, "live syncs")], confidence: "medium" };
     if (prompt.includes(fridayDigest!.statement)) return { disposition: "retired", reason: "No longer referenced",
       citedHandles: [handles[0]!, handles[0]!], confidence: "low" };
-    return { disposition: "revalidated", reason: "trust me", citedHandles: ["ev_99", "/etc/passwd"], confidence: "high" };
+    return { disposition: "revalidated", reason: "trust me", citedHandles: ["ev_99", "/etc/passwd", "sk-handleSecret"], confidence: "high" };
   });
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
@@ -245,7 +245,8 @@ test("shadow pass: opaque handles, rejected hallucinations, work_items-only writ
   const rejected = store.get(PEOPLE_SHADOW_KIND, `${f.manifest.id}:${f.mira.id}:${workingStyle!.id}`)!;
   assert.equal(rejected.status, "quarantined");
   assert.equal(rejected.artifactJson, null);
-  assert.match(rejected.lastError ?? "", /hallucinated_handles: ev_99, \/etc\/passwd/u);
+  assert.equal(rejected.lastError, "hallucinated_handles: ev_99, /etc/passwd, [redacted]");
+  assert.equal(result.items.find(item => item.scope === rejected.scope)?.detail, rejected.lastError);
 
   // Verified proposal lives ONLY in work_items.artifact_json, without file paths.
   const corrected = store.get(PEOPLE_SHADOW_KIND, `${f.manifest.id}:${f.mira.id}:${asyncUpdates!.id}`)!;
@@ -391,6 +392,27 @@ test("heartbeat keeps a slow model call's lease alive; a lost fence aborts the c
   assert.ok(lost.items.some(item => item.outcome === "failed" && item.detail === "fence_lost"));
   assert.equal(store.list(PEOPLE_SHADOW_KIND).filter(item => item.inputRevision === "newer" && item.status === "pending").length, 1,
     "the fenced-out attempt published nothing over the reset row");
+});
+
+test("People Shadow redacts thrown errors before clipping and persisting the diagnostic", async t => {
+  const f = await fixture();
+  t.after(f.cleanup);
+  const store = new WorkStore(f.dbPath);
+  t.after(() => store.close());
+  const prefix = "TypeError: [redacted] ".padEnd(298, "x");
+  const runner: CompleteRunner = { async complete() {
+    throw new TypeError("sk-sensitive " + "x".repeat(298 - "TypeError: [redacted] ".length) + "😀 tail");
+  } };
+  const options = { agentId: "main", owner: "test", dbPath: f.dbPath, workStore: store, runner, maxStrikes: 1 };
+  for (const key of ["maxPassMinutes", "maxConsecutiveFailures"]) {
+    await assert.rejects(runPeopleShadowPass({ ...options, [key]: NaN }), RangeError);
+  }
+  assert.equal(store.list(PEOPLE_SHADOW_KIND).length, 0);
+  const result = await runPeopleShadowPass({ ...options, maxPassMinutes: 0, maxConsecutiveFailures: 0 });
+  assert.equal(result.failed, 5);
+  for (const item of result.items) assert.equal(item.detail, prefix + "…");
+  for (const row of store.list(PEOPLE_SHADOW_KIND)) assert.equal(row.lastError, prefix + "…");
+  assert.equal((await runPeopleShadowPass(options)).attempted, 0);
 });
 
 test("runner failures: invalid output strikes toward quarantine, missing credentials stop the pass without strikes", async t => {
@@ -1167,7 +1189,7 @@ test("interaction learning: hallucinated handles strike to quarantine and write 
   t.after(f.cleanup);
   const baseline = dossierChanges(f.dbPath, f.mira.id).length;
   const { runner } = scriptedRunner(UNRESOLVED, prompt => ({ status: "learned", summary: "trust me",
-    proposals: [learnedClaim(prompt, { citedHandles: [handleFor(prompt, "live syncs"), "ev_99", "/etc/passwd"] })] }));
+    proposals: [learnedClaim(prompt, { citedHandles: [handleFor(prompt, "live syncs"), "ev_99", "/etc/passwd", "sk-handleSecret"] })] }));
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
   const result = await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner,
@@ -1175,7 +1197,8 @@ test("interaction learning: hallucinated handles strike to quarantine and write 
   const row = store.get(PEOPLE_INTERACTIONS_KIND, learnScope(f))!;
   assert.equal(row.status, "quarantined");
   assert.equal(row.artifactJson, null);
-  assert.match(row.lastError ?? "", /hallucinated_handles: ev_99, \/etc\/passwd/u);
+  assert.equal(row.lastError, "hallucinated_handles: ev_99, /etc/passwd, [redacted]");
+  assert.equal(result.items.find(item => item.scope === row.scope)?.detail, row.lastError);
   assert.ok(result.items.some(i => i.scope === learnScope(f) && i.outcome === "rejected"));
   assert.equal(dossierChanges(f.dbPath, f.mira.id).length, baseline, "nothing published");
   const review = f.ledger.get(f.manifest.id)!.receipt!.peopleReviews.find(p => p.personId === f.mira.id)!;
