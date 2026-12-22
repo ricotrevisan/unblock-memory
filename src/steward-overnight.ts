@@ -1,4 +1,5 @@
 import { boundEpisodes } from "./outcome-signals.js";
+import { ResponsePeople } from "./response-identity.js";
 import { ResponseTranscriptSource, type ResponseEpisode } from "./response-episodes.js";
 import type { ResponseAuditConfig } from "./response-config.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
@@ -685,6 +686,7 @@ type PendingSave = { id: string; candidate: Candidate; result: OvernightInvestig
  * pre-answering never re-investigates what Voltaire Drift already did, and every phase reports into the same `result`.
  */
 type OvernightPhaseContext = {
+  confirmedHumans?: ReadonlySet<string>;
   options: OvernightThinkingPassOptions; db: DatabaseSync; agentId: string; startedAt: number; sinceMs: number; timezone: string;
   signal: AbortSignal; now: () => number; result: OvernightThinkingPassResult;
   /** Human recall rows of the mined chat types. */
@@ -908,7 +910,15 @@ async function excerpts(ctx: OvernightPhaseContext, e: Incident["episode"]) {
   const chatTypes = config.chatTypes.filter(type => recallChatTypes.has(type));
   const path = source?.dbPath ?? options.databasePath;
   if (!chatTypes.length || !path) return;
-  const reader = new ResponseTranscriptSource(path, agentId, { signal, transcriptSource: source, reuse: true });
+  if (source?.kind !== "ooda" && !ctx.confirmedHumans) {
+    try {
+      const people = new ResponsePeople(ctx.db.location() ?? undefined);
+      try { ctx.confirmedHumans = people.confirmedHumanKeys(); }
+      finally { people.close(); }
+    } catch { return undefined; }
+  }
+  const reader = new ResponseTranscriptSource(path, agentId, { signal, transcriptSource: source, reuse: true,
+    confirmedHumans: ctx.confirmedHumans });
   try {
     const session = await reader.read(e.session, { ...config, chatTypes });
     if (!session || "unchanged" in session) return;

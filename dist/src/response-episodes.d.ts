@@ -23,6 +23,7 @@ type Text = {
 export type ResponseEpisode = {
     id: string;
     inputHash: string;
+    requiresDirectoryConfirmation?: true;
     session: ResponseSession;
     senderId: string;
     thread: string;
@@ -48,7 +49,7 @@ type ResponseCoverage = {
     filteredEvents: number;
 };
 /** Never deduce human identity from text or the user role alone. */
-export declare function responseEpisodes(session: ResponseSession, rows: readonly Row[], config: ResponseAuditConfig): {
+export declare function responseEpisodes(session: ResponseSession, rows: readonly Row[], config: ResponseAuditConfig, confirmedHumans?: ReadonlySet<string>): {
     episodes: ResponseEpisode[];
     coverage: ResponseCoverage;
 };
@@ -56,7 +57,8 @@ export declare function responseEpisodes(session: ResponseSession, rows: readonl
 export declare class ResponseTranscriptReader {
     #private;
     readonly agentId: string;
-    constructor(path: string, agentId: string);
+    private readonly confirmedHumans?;
+    constructor(path: string, agentId: string, confirmedHumans?: ReadonlySet<string> | undefined);
     candidates(config: ResponseAuditConfig, since: number, after: string): {
         page: ResponseSession[];
         next: string | undefined;
@@ -112,7 +114,9 @@ export type ResponseTranscriptRequest = {
     config: ResponseAuditConfig;
     previousRevision?: string;
 };
-export type ResponseTranscriptWorkerData = TranscriptSourceDescriptor;
+export type ResponseTranscriptWorkerData = TranscriptSourceDescriptor & {
+    confirmedHumans?: readonly string[];
+};
 export declare class OodaResponseTranscriptReader {
     #private;
     private readonly source;
@@ -133,6 +137,7 @@ export declare class ResponseTranscriptSource {
         workers?: WorkerTracker;
         reuse?: boolean;
         transcriptSource?: TranscriptSourceDescriptor;
+        confirmedHumans?: ReadonlySet<string>;
     });
     sessions(config: ResponseAuditConfig, now: number, after?: string): Promise<ResponseSessions>;
     candidates(config: ResponseAuditConfig, since: number, after: string): Promise<CandidatePage>;

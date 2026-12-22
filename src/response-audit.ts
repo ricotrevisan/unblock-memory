@@ -110,7 +110,7 @@ export async function auditResponses(options: ResponseAuditOptions) {
     people = new ResponsePeople(options.peoplePath);
     // Discovery and every transcript read run off the gateway thread; abort terminates the in-flight read.
     const reader = transcriptReader = new ResponseTranscriptSource(options.databasePath, agentId,
-      { signal, workers: options.workers, reuse: true, transcriptSource: options.transcriptSource });
+      { signal, workers: options.workers, confirmedHumans: people.confirmedHumanKeys(), reuse: true, transcriptSource: options.transcriptSource });
     const since = responseLookbackStart(config.responseAudit.lookbackDays, now);
     const maxEpisodes = config.responseAudit.maxEpisodes || Infinity;
     const maxSessions = config.responseAudit.maxSessionsPerPass || Infinity;
@@ -273,6 +273,7 @@ async function attemptAdmittedEpisode(run: EpisodeAttempt, e: ResponseEpisode): 
   const { config } = options;
   const existing = store.memoryRetryResult(cohort, e);
   store.attempted(cohort, e, Date.now());
+  let readingDirectory = false;
   try {
     const params: ResponseJudgeParams = {
       apiKey: run.apiKey, endpoint: config.decisionModel.endpoint, model: config.decisionModel.model,
@@ -299,23 +300,36 @@ async function attemptAdmittedEpisode(run: EpisodeAttempt, e: ResponseEpisode): 
     }
     signal.throwIfAborted();
     const fresh = await reader.read(session, config.responseAudit, run.revision);
-    if (!fresh || (!("unchanged" in fresh) && !fresh.episodes.some(candidate => candidate.id === e.id && candidate.inputHash === e.inputHash))) {
+    const candidate = fresh && ("unchanged" in fresh ? e : fresh.episodes.find(item => item.id === e.id && item.inputHash === e.inputHash));
+    if (!candidate) {
       // Counted on detection: a failing cleanup below still also counts as failed, without stopping the session.
       coverage.stale++;
       store.stale(cohort, e);
-      if (fresh !== undefined) {
+      if (fresh !== undefined && (!fresh || !("unchanged" in fresh))) {
         store.observe(cohort, session, fresh?.episodes ?? []);
         store.checkpointForget(cohort, session);
       }
       return "stale";
     }
+    if (candidate.requiresDirectoryConfirmation) {
+      readingDirectory = true;
+      const confirmed = run.people.isConfirmedHuman(e.session.provider ?? "slack", e.session.accountId, e.senderId);
+      readingDirectory = false;
+      if (!confirmed) {
+        coverage.stale++;
+        store.stale(cohort, e);
+        store.checkpointForget(cohort, session);
+        return "stale";
+      }
+    }
     store.save(cohort, e, result, Date.now());
     const outcome = existing && result.memory.status === "unavailable" ? "failed" : "evaluated";
     coverage[outcome]++;
     return outcome;
-  } catch {
-    if (signal.aborted) {
+  } catch (error) {
+    if (readingDirectory || signal.aborted) {
       refundCancelledAttempt(store, cohort, e);
+      if (readingDirectory) throw error;
       throw new Error("Audit cancelled");
     }
     coverage.failed++;

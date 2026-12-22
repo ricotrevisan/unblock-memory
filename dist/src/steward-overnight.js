@@ -1,4 +1,5 @@
 import { boundEpisodes } from "./outcome-signals.js";
+import { ResponsePeople } from "./response-identity.js";
 import { ResponseTranscriptSource } from "./response-episodes.js";
 import { createHash } from "node:crypto";
 import { Type } from "typebox";
@@ -682,7 +683,22 @@ async function excerpts(ctx, e) {
     const path = source?.dbPath ?? options.databasePath;
     if (!chatTypes.length || !path)
         return;
-    const reader = new ResponseTranscriptSource(path, agentId, { signal, transcriptSource: source, reuse: true });
+    if (source?.kind !== "ooda" && !ctx.confirmedHumans) {
+        try {
+            const people = new ResponsePeople(ctx.db.location() ?? undefined);
+            try {
+                ctx.confirmedHumans = people.confirmedHumanKeys();
+            }
+            finally {
+                people.close();
+            }
+        }
+        catch {
+            return undefined;
+        }
+    }
+    const reader = new ResponseTranscriptSource(path, agentId, { signal, transcriptSource: source, reuse: true,
+        confirmedHumans: ctx.confirmedHumans });
     try {
         const session = await reader.read(e.session, { ...config, chatTypes });
         if (!session || "unchanged" in session)

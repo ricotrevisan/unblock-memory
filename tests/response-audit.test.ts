@@ -446,8 +446,11 @@ test("raising episode and follow-up limits reopens previously extracted checkpoi
   const reader = new ResponseTranscriptReader(options.databasePath, "main"); t.after(() => reader.close());
   const legacyRows = db.prepare("SELECT seq, event_json AS eventJson, created_at AS createdAt FROM transcript_events ORDER BY seq").all();
   const legacyRevision = jsonHash([RESPONSE_EXTRACTOR_VERSION, session, config.responseAudit.historyMessages, ["owner"], legacyRows]);
-  assert.deepEqual(reader.read(session, { ...options.config.responseAudit, ...legacySessionCaps }, legacyRevision),
-    { unchanged: true, revision: legacyRevision });
+  const legacyLimits = { ...options.config.responseAudit, ...legacySessionCaps };
+  const reopened = reader.read(session, legacyLimits, legacyRevision);
+  assert.ok(reopened && "episodes" in reopened);
+  assert.notEqual(reopened.revision, legacyRevision);
+  assert.deepEqual(reader.read(session, legacyLimits, reopened.revision), { unchanged: true, revision: reopened.revision });
   const limited = { ...options.config.responseAudit, maxEpisodeChars: 1, maxFollowupChars: 1 };
   const skipped = reader.read(session, limited)!;
   assert.equal(skipped.coverage.oversized, 1);
@@ -1156,6 +1159,124 @@ test("fair durable cursor lets another session run before a busy session backlog
   assert.equal(state.prepare("SELECT COUNT(*) n FROM response_results WHERE session_id='z' AND status='ok'").get()!.n, 1);
 });
 
+test("directory confirmation requires matching Slack scope and never overrides bots or agents", () => {
+  const confirmed = new Set([JSON.stringify(["slack", "workspace", "U1"])]);
+  const extract = (identity = {}, transport = {}, senderId = "U1") => {
+    const send = (text: string) => user(text, { __openclaw: { senderId, senderIsOwner: false,
+      senderIdentity: { senderKind: "unknown", ...identity },
+      transport: { channel: "slack", conversationRef: session.conversationId, ...transport } } });
+    const transcript = rows([send("Question"), answer("Answer"), send("Thanks"), answer("Sure")]);
+    return responseEpisodes(session, transcript.map(row => ({ ...row, createdAt: row.seq })),
+      { ...config.responseAudit, senderIds: ["*"] }, confirmed).episodes;
+  };
+  assert.equal(extract({ accountId: "workspace" }, { accountId: "workspace" })[0]?.senderId, "U1");
+  const [confirmedEpisode] = extract({ accountId: null }, { accountId: null });
+  assert.ok(confirmedEpisode?.requiresDirectoryConfirmation);
+  assert.equal(confirmedEpisode.inputHash, extract({ senderKind: "human" })[0]!.inputHash);
+  assert.equal(extract({ senderKind: "bot" }).length, 0);
+  assert.equal(extract({ type: "agent", senderKind: "human" }).length, 0);
+  assert.equal(extract({ accountId: "other" }).length, 0);
+  assert.equal(extract({}, { accountId: "other" }).length, 0);
+  assert.equal(extract({}, { channel: "other" }).length, 0);
+  assert.equal(extract({}, {}, "U2").length, 0);
+});
+
+test("late human sync admits unknown-only sessions and invalidates tracked sessions once without regrading", async t => {
+  const { db, options } = await fixture(t); t.after(() => db.close());
+  const peoplePath = join(dirname(options.databasePath), "people.sqlite");
+  using directory = new DatabaseSync(peoplePath);
+  directory.exec(`CREATE TABLE people(id TEXT PRIMARY KEY,status TEXT);
+    CREATE TABLE person_identities(person_id TEXT,provider TEXT,account_scope TEXT,external_id TEXT,is_bot INTEGER);
+    INSERT INTO people VALUES('p','active'),('q','archived');
+    INSERT INTO person_identities VALUES('p','slack','workspace','U1',NULL),('q','slack','workspace','U2',0),
+      ('p','slack','workspace','U3',1)`);
+  insertSession(db, { sessionId: "solo", chatType: "direct" });
+  for (const [id, offset] of [["s", 4], ["solo", 0]] as const) {
+    const send = (text: string) => user(text, { __openclaw: { senderId: "U1", senderIsOwner: false,
+      senderIdentity: { senderKind: "unknown" }, transport: { channel: "slack", conversationRef: "conversation-" + id } } });
+    for (const row of rows([send("Explain this."), answer("Explanation."), send("Thanks!"), answer("Sure.")])) {
+      const seq = offset + row.seq;
+      db.prepare("INSERT INTO transcript_events VALUES(?,?,?,?)").run(id, seq, row.eventJson, row.createdAt);
+      db.prepare("INSERT INTO session_transcript_active_events VALUES(?,?,?,?)").run(id, seq - 1, seq, seq - 1);
+    }
+  }
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    requests++;
+    return Response.json(payload(JSON.parse(String(init.body))));
+  });
+  const run = () => auditResponses({ ...options, peoplePath,
+    config: { ...config, responseAudit: { ...config.responseAudit, senderIds: ["*"] } } });
+  const first = await run();
+  assert.equal(first.coverage?.sessions, 1);
+  assert.equal(first.coverage?.evaluated, 1);
+  assert.equal(requests, 3);
+  using state = new DatabaseSync(options.storePath, { readOnly: true });
+  const original = state.prepare("SELECT * FROM response_results WHERE active=1 AND status='ok'").get()!;
+  assert.ok(original);
+  directory.exec(`INSERT INTO person_identities VALUES('p','slack','elsewhere','U1',0),('p','other','workspace','U1',0)`);
+  assert.equal((await run()).coverage?.unchangedSessions, 1);
+  assert.equal(requests, 3);
+  directory.exec("UPDATE person_identities SET is_bot=0 WHERE is_bot IS NULL");
+  const synced = await run();
+  assert.equal(synced.coverage?.extractedSessions, 2);
+  assert.equal(synced.coverage?.evaluated, 2);
+  assert.equal(requests, 9);
+  assert.equal((await run()).coverage?.unchangedSessions, 2);
+  assert.equal(requests, 9);
+  assert.deepEqual(state.prepare("SELECT * FROM response_results WHERE id=?").get(original.id!), original);
+});
+
+async function directoryFixture(t: AfterContext) {
+  const { db, options } = await fixture(t);
+  t.after(() => db.close());
+  db.exec(`UPDATE transcript_events SET event_json=replace(event_json,'"human"','"unknown"')`);
+  const peoplePath = join(dirname(options.databasePath), "people.sqlite");
+  const directory = new DatabaseSync(peoplePath);
+  t.after(() => directory.close());
+  directory.exec(`CREATE TABLE people(id TEXT PRIMARY KEY,status TEXT);
+    CREATE TABLE person_identities(person_id TEXT,provider TEXT,account_scope TEXT,external_id TEXT,is_bot INTEGER,is_deactivated INTEGER);
+    INSERT INTO people VALUES('p','active');
+    INSERT INTO person_identities VALUES('p','slack','workspace','owner',0,NULL)`);
+  return { directory, run: () => auditResponses({ ...options, peoplePath }), storePath: options.storePath };
+}
+
+test("a locked directory makes the audit unavailable without retiring active grades", async t => {
+  const { directory, run, storePath } = await directoryFixture(t);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls++;
+    return Response.json(payload(JSON.parse(String(init.body))));
+  });
+  assert.equal((await run()).coverage?.evaluated, 1);
+  using state = new DatabaseSync(storePath, { readOnly: true });
+  const grades = () => state.prepare("SELECT * FROM response_results WHERE active=1 AND status='ok'").all();
+  const original = grades();
+  assert.equal(original.length, 1);
+  directory.exec("BEGIN EXCLUSIVE");
+  try { assert.equal((await run()).status, "unavailable"); }
+  finally { directory.exec("ROLLBACK"); }
+  assert.deepEqual(grades(), original);
+  assert.equal((await run()).coverage?.unchangedSessions, 1);
+  assert.equal(calls, 3);
+});
+
+for (const change of ["is_bot=1", "is_deactivated=1"]) test(`directory change during inference discards judgment (${change})`, async t => {
+  const { directory, run, storePath } = await directoryFixture(t);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    if (++calls === 1) directory.exec(`UPDATE person_identities SET ${change}`);
+    return Response.json(payload(JSON.parse(String(init.body))));
+  });
+  const first = await run();
+  assert.equal(first.coverage?.stale, 1);
+  assert.equal(first.coverage?.evaluated, 0);
+  using state = new DatabaseSync(storePath, { readOnly: true });
+  assert.equal(state.prepare("SELECT count(*) n FROM response_results WHERE result IS NOT NULL").get()?.n, 0);
+  assert.equal((await run()).coverage?.attempted, 0);
+  assert.equal(calls, 3);
+});
+
 test("human identities are scoped, link read-only, and report filters never mix people", async t => {
   const { db, options } = await fixture(t); t.after(() => db.close());
   const peoplePath = join(options.storePath, "..", "people.sqlite");
@@ -1165,6 +1286,7 @@ test("human identities are scoped, link read-only, and report filters never mix 
     INSERT INTO people VALUES('person-1','active'); INSERT INTO person_identities VALUES('person-1','slack','workspace','owner')`);
   const people = new ResponsePeople(peoplePath); t.after(() => people.close());
   const e = responseEpisodes(session, basic(), config.responseAudit).episodes[0]!;
+  assert.equal(people.confirmedHumanKeys().size, 0); // Legacy schema lacks is_bot.
   assert.equal(people.resolve(e).personId, "person-1");
   const other = { ...e, session: { ...e.session, accountId: "different-workspace" } };
   assert.equal(people.resolve(other).personId, null); assert.notEqual(people.resolve(other).key, people.resolve(e).key);

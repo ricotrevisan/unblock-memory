@@ -1399,12 +1399,16 @@ test("postmortems recheck active eligibility after inference and do not cache a 
   assert.equal(calls.length,2);
 });
 
-test("opt-in response excerpts use only the matching visible answer and correction and recheck transcript freshness", async t => {
+for (const senderKind of ["human", "unknown"]) test(`opt-in response excerpts match visible evidence and recheck freshness (${senderKind})`, async t => {
   const f = fixture(t), db = f.workStore.db;
   const databasePath = join(f.root,"agent.sqlite");
   using transcript = createAgentDatabase(databasePath);
   insertSession(transcript,{ sessionId:"s", chatType:"direct" });
-  const user = (content:string) => ({ role:"user",content,__openclaw:{ senderId:"owner",senderIdentity:{ senderKind:"human" },
+  if (senderKind === "unknown") db.exec(`CREATE TABLE people(id TEXT PRIMARY KEY,status TEXT);
+    CREATE TABLE person_identities(person_id TEXT,provider TEXT,account_scope TEXT,external_id TEXT,is_bot INTEGER);
+    INSERT INTO people VALUES('p','active');
+    INSERT INTO person_identities VALUES('p','slack','workspace','owner',0)`);
+  const user = (content:string) => ({ role:"user",content,__openclaw:{ senderId:"owner",senderIsOwner:false,senderIdentity:{ senderKind },
     transport:{channel:"slack",conversationRef:"conversation-s"} } });
   const messages = [user("Original question"),{role:"assistant",content:"SECRET_DRAFT",openclawDisplayContent:"Visible sk-secretexcerpt123456789",stopReason:"stop"},
     user("No, use Thursday"),{role:"assistant",content:"FOLLOWUP_REPLY",stopReason:"stop"}];
@@ -1413,7 +1417,8 @@ test("opt-in response excerpts use only the matching visible answer and correcti
     transcript.prepare("INSERT INTO session_transcript_active_events VALUES(?,?,?,?)").run("s",i,i+1,i);
   }
   const { responseAudit } = resolveConfig({ responseAudit:{enabled:true,senderIds:["owner"]} });
-  const reader = new ResponseTranscriptReader(databasePath,AGENT);
+  const reader = new ResponseTranscriptReader(databasePath,AGENT,
+    senderKind === "unknown" ? new Set([JSON.stringify(["slack","workspace","owner"])]) : undefined);
   const episode = reader.read("s",responseAudit)!.episodes[0]!;
   reader.close();
   grade(db,episode.id,episode.timestamp,"s","correction",true,"current",episode.inputHash);
@@ -1435,6 +1440,14 @@ test("opt-in response excerpts use only the matching visible answer and correcti
   assert.equal(calls.length,3);
   for (const call of calls) assert.equal(call.payload.answer,undefined);
   db.prepare("UPDATE response_results SET input_hash=?").run(episode.inputHash);
+  if (senderKind === "unknown") {
+    db.exec("UPDATE person_identities SET is_bot=NULL");
+    await run({includeResponseExcerpts:true,maxExcerptChars:100});
+    assert.equal(calls.length, 4);
+    assert.equal(calls.at(-1)?.payload.answer, undefined);
+    assert.equal(calls.at(-1)?.payload.feedback, undefined);
+    db.exec("UPDATE person_identities SET is_bot=0");
+  }
   await run({includeResponseExcerpts:true,maxExcerptChars:0});
   assert.equal(calls.at(-1)?.payload.answer,"Visible [redacted]");
   assert.equal(calls.at(-1)?.payload.feedback,"No, use Thursday");

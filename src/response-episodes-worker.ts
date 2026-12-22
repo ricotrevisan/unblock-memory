@@ -7,6 +7,7 @@ import { OodaTranscriptSource } from "./ooda-transcript-reader.js";
 
 const descriptor = workerData as ResponseTranscriptWorkerData;
 const { dbPath: databasePath, agentId } = descriptor;
+const confirmedHumans = descriptor.confirmedHumans && new Set(descriptor.confirmedHumans);
 let reader: ResponseTranscriptReader | undefined, identity: string | undefined;
 let ooda: OodaResponseTranscriptReader | undefined;
 serveWorkerReader(parentPort!, async (request: ResponseTranscriptRequest) => {
@@ -25,7 +26,7 @@ serveWorkerReader(parentPort!, async (request: ResponseTranscriptRequest) => {
   if (!reader || identity !== current) {
     reader?.close();
     reader = undefined;
-    reader = new ResponseTranscriptReader(databasePath, agentId);
+    reader = new ResponseTranscriptReader(databasePath, agentId, confirmedHumans);
     identity = current;
   }
   switch (request.op) {
