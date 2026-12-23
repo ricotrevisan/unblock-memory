@@ -251,21 +251,42 @@ reserveMore) {
  * favours the strongest corpus first. Candidates already picked count toward their corpus's share.
  */
 function reserveCorpusCandidates(ranked, picked, limit, perCorpus) {
-    const byCorpus = new Map();
+    const unpickedByCorpus = new Map();
+    const countByCorpus = new Map();
     for (const candidate of ranked) {
-        const entries = byCorpus.get(candidate.hit.corpus);
-        if (entries)
-            entries.push(candidate);
+        const corpus = candidate.hit.corpus;
+        let unpicked = unpickedByCorpus.get(corpus);
+        if (!unpicked) {
+            unpicked = [];
+            unpickedByCorpus.set(corpus, unpicked);
+        }
+        if (picked.has(candidate))
+            countByCorpus.set(corpus, (countByCorpus.get(corpus) ?? 0) + 1);
         else
-            byCorpus.set(candidate.hit.corpus, [candidate]);
+            unpicked.push(candidate);
     }
-    for (let round = 0; round < perCorpus; round++) {
-        for (const entries of byCorpus.values()) {
+    let maxCorpusTotal = 0;
+    for (const [corpus, entries] of unpickedByCorpus) {
+        const total = (countByCorpus.get(corpus) ?? 0) + entries.length;
+        if (total > maxCorpusTotal)
+            maxCorpusTotal = total;
+    }
+    const maxRounds = Math.min(perCorpus, maxCorpusTotal);
+    const cursors = new Map();
+    for (let round = 0; round < maxRounds && picked.size < limit; round++) {
+        for (const [corpus, entries] of unpickedByCorpus) {
             if (picked.size >= limit)
                 return;
-            const candidate = entries[round];
-            if (candidate)
-                picked.add(candidate);
+            const count = countByCorpus.get(corpus) ?? 0;
+            if (count > round)
+                continue;
+            const index = cursors.get(corpus) ?? 0;
+            const candidate = entries[index];
+            if (!candidate)
+                continue;
+            picked.add(candidate);
+            countByCorpus.set(corpus, count + 1);
+            cursors.set(corpus, index + 1);
         }
     }
 }

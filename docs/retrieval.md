@@ -506,10 +506,11 @@ The `lex` query retrieves ten BM25 matches and `vec` retrieves ten vector matche
 across the approved scope, then fuses them with passage-level RRF (`k = 60` plus
 QMD top-rank bonuses). After deduplication and cooldown filtering, up to the top
 **six** fused passages proceed to the shared usefulness judge, with one HTTP request
-per passage launched concurrently. With `memoryWhisperer.minJudgePerCorpus` set, each
-corpus that has candidates first receives that many of the six slots (its own best
-passages, taken in rounds across corpora) and the rest fill by fused score, so session
-transcripts cannot crowd curated files out of the judge. Each request contains the budgeted judge
+per passage launched concurrently. With `memoryWhisperer.minJudgePerCorpus` set, after
+any per-topic reservations, each corpus that has candidates receives up to that many
+remaining slots (its own best unpicked passages, taken in rounds across corpora, with
+topic-picked passages counting toward their corpus's share) and the rest fill by fused
+score, so session transcripts cannot crowd curated files out of the judge. Each request contains the budgeted judge
 conversation and only its own passage. Successful judgments remain eligible if another
 request times out, fails HTTP/network delivery, or returns invalid answers. Scores
 stay paired with their original passages; failed candidates are excluded, not scored

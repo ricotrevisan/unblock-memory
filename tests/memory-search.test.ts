@@ -516,6 +516,31 @@ test("minJudgePerCorpus reserves after per-topic slots and never exceeds the cap
   assert.deepEqual(judged.toSorted(), ["a session 0", "b session 0"], "topic reservations win when the cap leaves no room");
 });
 
+test("minJudgePerCorpus counts topic-selected candidates toward their corpus quota and bounds huge shares", async t => {
+  const topics = [{ lex: "a", vec: "a" }, { lex: "b", vec: "b" }];
+  const shared = topicHit("shared session", 0.5, "sessions");
+  const results: Record<string, ReturnType<typeof topicHit>[]> = {
+    a: [topicHit("session a", 0.9, "sessions"), shared, topicHit("client dossier", 0.1, "memory")],
+    b: [topicHit("session b", 0.8, "sessions"), shared],
+  };
+  const manager = { searchCandidates: async (queries: { lex: string }) => results[queries.lex]! };
+  const judged = judgeAll(t);
+  // Shared session outscores both topic-picked sessions in fused ranking, yet sessions already has 2 topic slots.
+  await searchMemory(manager, topics, { ...judgeOptions, maxJudgeCandidates: 3, minJudgePerCorpus: 1 });
+  assert.deepEqual(judged.toSorted(), ["client dossier", "session a", "session b"],
+    "topic-picked sessions satisfy sessions's share so the remaining slot goes to memory");
+
+  // Huge valid minJudgePerCorpus must stay O(candidates) even when fewer candidates exist than maxJudgeCandidates.
+  const emptyManager = { searchCandidates: async () => [] as ReturnType<typeof topicHit>[] };
+  const singleManager = { searchCandidates: async () => [topicHit("only hit", 0.5, "memory")] };
+  const t0 = performance.now();
+  await searchMemory(emptyManager, { lex: "a", vec: "a" }, { ...judgeOptions, maxJudgeCandidates: 6, minJudgePerCorpus: Number.MAX_SAFE_INTEGER });
+  judged.length = 0;
+  await searchMemory(singleManager, { lex: "a", vec: "a" }, { ...judgeOptions, maxJudgeCandidates: 6, minJudgePerCorpus: Number.MAX_SAFE_INTEGER });
+  assert.deepEqual(judged, ["only hit"]);
+  assert.ok(performance.now() - t0 < 500, "huge minJudgePerCorpus must not spin when candidates are exhausted");
+});
+
 function judgeBy(t: test.TestContext, score: (excerpt: string) => number, bodies: string[] = []) {
   t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof fetch>) => {
     bodies.push(String(init?.body));
