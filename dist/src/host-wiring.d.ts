@@ -57,6 +57,7 @@ export declare function normalizeWhispererBudgets(config: UnblockMemoryConfig, w
         minJudgeBudgetMs: number | undefined;
         maxJudgeCandidates?: number | undefined;
         maxConcurrentJudgments?: number | undefined;
+        minJudgePerCorpus?: number | undefined;
         maxFinalists?: number | undefined;
         renderReserveMs?: number | undefined;
         judgeConversationMaxBytes?: number | undefined;
