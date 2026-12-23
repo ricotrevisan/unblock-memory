@@ -60,7 +60,7 @@ async function audienceDatabase(t: AfterContext) {
   return { root, databasePath, now, session };
 }
 
-/** The pre-0.23.6 collecting read: every row resident, hashed and extracted from the array. */
+/** The pre-0.23.6 collecting algorithm with the current checkpoint salt: every row resident, hashed and extracted from the array. */
 function legacyRead(databasePath: string, session: ResponseSession, cfg: ResponseAuditConfig) {
   const db = new DatabaseSync(databasePath, { readOnly: true });
   try {
@@ -70,7 +70,7 @@ function legacyRead(databasePath: string, session: ResponseSession, cfg: Respons
       { maxEvents: limits.maxSessionEvents || Infinity, maxBytes: limits.maxSessionBytes || Infinity });
     if (snapshot.kind !== "ready") return undefined;
     const overrides = responseLimitOverrides(limits);
-    const revision = jsonHash([RESPONSE_EXTRACTOR_VERSION, session, cfg.historyMessages, [...cfg.senderIds].sort(), snapshot.rows,
+    const revision = jsonHash([RESPONSE_EXTRACTOR_VERSION, "agent-exclusion-v1", session, cfg.historyMessages, [...cfg.senderIds].sort(), snapshot.rows,
       ...(Object.keys(overrides).length ? [overrides] : [])]);
     return { ...responseEpisodes(session, snapshot.rows, cfg), revision };
   } finally { db.close(); }

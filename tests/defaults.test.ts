@@ -62,6 +62,15 @@ test("operational override files reject malformed JSON, unknown keys and invalid
   }
 });
 
+test("outcome attribution needs a positive window while excerpt clipping accepts zero", t => {
+  const { file, write } = overrideFixture(t);
+  write(JSON.stringify({ steward: { outcomeMatchWindowMs: 0 } }));
+  assert.throws(() => loadOperationalDefaults(file), /steward.outcomeMatchWindowMs/u);
+  const steward = { outcomeMatchWindowMs: 60_000, overnightMaxExcerptChars: 0, overnightIncludeResponseExcerpts: true };
+  write(JSON.stringify({ steward }));
+  assert.partialDeepStrictEqual(loadOperationalDefaults(file).steward, steward);
+});
+
 test("every numeric operational default accepts zero unless explicitly positive", t => {
   const { file, write } = overrideFixture(t);
   // Existing consumers of these exact paths need positive values: timers/leases, forward progress
@@ -87,7 +96,7 @@ test("every numeric operational default accepts zero unless explicitly positive"
     sqlite: "mainBusyTimeoutMs skillSessionBusyTimeoutMs peopleInventoryBusyTimeoutMs readerBusyTimeoutMs watchDebounceMs watchRetryMs flushReserveTokensFloor",
     analysis: "memberExcerptMaxBytes totalExcerptMaxBytes clusterPreviewMaxBytes",
     recallLedger: "pruneIntervalMs",
-    steward: "outcomePublicationChunkSize leaseMs",
+    steward: "outcomeMatchWindowMs outcomePublicationChunkSize leaseMs",
     sessionSync: "leaseMs heartbeatMs",
     transcripts: "oodaPageEvents oodaPageBytes",
   };

@@ -10,11 +10,15 @@ export function oodaSlackDirectory(host, callerAccountId) {
             const knownTeam = nonBlank(capability.teamId);
             const trustedCaller = nonBlank(callerAccountId);
             let scope = knownAccount ?? knownTeam ?? trustedCaller;
+            // Single-workspace OODA installs store Slack identities under account_scope="default" while ooda-slack
+            // advertises the real teamId/accountId. Accept "default" only for un-scoped auto-sync matching that single scope.
+            const allowDefault = !trustedCaller && accountId === "default";
             const checkAccount = (authenticated) => {
                 if (!authenticated)
                     throw new Error("Cannot verify the authenticated Slack directory account; run sync from Slack or use a directory with account metadata.");
-                if (accountId !== authenticated)
+                if (accountId !== authenticated && !(allowDefault && scope !== undefined && authenticated === scope)) {
                     throw new Error(`accountId does not match the authenticated Slack directory account (${authenticated}).`);
+                }
             };
             if (scope)
                 checkAccount(scope);
@@ -32,10 +36,16 @@ export function oodaSlackDirectory(host, callerAccountId) {
                 const pageTeam = nonBlank(pageIdentity.teamId);
                 if (knownTeam && pageTeam && knownTeam !== pageTeam)
                     throw new Error("The authenticated Slack directory team changed during sync.");
-                if (pageAccount)
+                if (pageAccount) {
+                    if (allowDefault && !scope)
+                        scope = pageAccount;
                     checkAccount(pageAccount);
-                if (!knownAccount && !trustedCaller && pageTeam)
+                }
+                if (!knownAccount && !trustedCaller && pageTeam) {
+                    if (allowDefault && !scope)
+                        scope = pageTeam;
                     checkAccount(pageTeam);
+                }
                 if (!scope) {
                     const teams = new Set(users.map(user => nonBlank(user.teamId)).filter(Boolean));
                     scope = pageAccount ?? pageTeam ?? (teams.size === 1 ? teams.values().next().value : undefined);

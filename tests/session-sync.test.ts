@@ -252,29 +252,31 @@ test("a collection changed behind the manifest reconciles and restores retracted
   assert.equal(repaired.manifest.generation, await h.fake.index.generation());
 });
 
-test("a v9 manifest reprojects on upgrade to v10, replacing the stale pre-dedup document", async (t) => {
-  assert.equal(PROJECTOR_VERSION, 10, "the Loggie dedup fix ships as projector v10");
-  const h = await harness(t, "unblock-memory-projector-v9-");
+test("a v10 manifest reprojects on upgrade to v11, replacing stale analysis and raw draft text", async (t) => {
+  assert.equal(PROJECTOR_VERSION, 11, "the analysis/display-override filter ships as projector v11");
+  const h = await harness(t, "unblock-memory-projector-v10-");
   t.after(h.close);
   const databasePath = join(h.root, "openclaw-agent.sqlite");
   const db = createAgentDatabase(databasePath);
-  insertSession(db, { sessionId: "v9", chatType: "channel", message: { type: "message", message: { role: "user", content: "Ship on Monday." } } });
+  insertSession(db, { sessionId: "v10", chatType: "channel", message: { type: "message", message: { role: "assistant", content: "secret raw draft", openclawDisplayContent: "   public final  " } } });
   db.close();
   const params = { databasePath, state: h.store, index: h.fake.index, agentId: "main", agentName: "Pearl",
     timezone: "UTC", chatTypes: ["channel"] as const, force: false };
   const first = await syncSessionProjections(params);
-  const entry = first.manifest.sessions.v9!;
+  const entry = first.manifest.sessions.v10!;
   const clean = h.fake.content(entry.documentPath)!;
-  // Model v9's indexed document (a retry copy retained twice) plus its manifest, with the source unchanged.
-  await h.fake.index.upsert({ ...h.fake.documents.get(entry.documentPath)!, content: `${clean}\n${clean}` });
-  entry.projectorVersion = 9;
+  assert.match(clean, /public final/);
+  assert.doesNotMatch(clean, /secret raw draft/);
+  // Model v10's indexed document (raw draft retained) plus its manifest, with the source unchanged.
+  await h.fake.index.upsert({ ...h.fake.documents.get(entry.documentPath)!, content: clean.replace("public final", "secret raw draft") });
+  entry.projectorVersion = 10;
   h.state.writeManifest({ ...first.manifest, generation: await h.fake.index.generation() });
   const upgraded = await syncSessionProjections(params);
-  assert.equal(upgraded.result.updated, 1, "an unchanged v9 source is still reprojected");
-  assert.equal(upgraded.manifest.sessions.v9!.projectorVersion, 10);
+  assert.equal(upgraded.result.updated, 1, "an unchanged v10 source is still reprojected");
+  assert.equal(upgraded.manifest.sessions.v10!.projectorVersion, 11);
   assert.equal(h.fake.content(entry.documentPath), clean);
   const settled = await syncSessionProjections(params);
-  assert.equal(settled.result.updated, 0, "a v10 manifest settles");
+  assert.equal(settled.result.updated, 0, "a v11 manifest settles");
 });
 
 test("upgrading a v5 projection reindexes cleaned content without editing raw events", async (t) => {
@@ -990,10 +992,20 @@ test("manifest revision is a scalar lookup: receipt-only rows read 0, each manif
     assert.equal(state.revision(), 0);
     state.writeReceipt({ status: "running", phase: "queued", startedAt: "2026-11-29T00:00:00.000Z", attempt: 1 });
     assert.equal(state.revision(), 0, "a receipt without a manifest is not a manifest revision");
+    assert.equal(db.prepare("SELECT receipt_json FROM session_sync_state WHERE agent_id=?").get("main"), undefined,
+      "receipt writes live in session_sync_receipts, never touching the multi-MB manifest row");
+    assert.equal(state.readReceipt()?.status, "running");
     const manifest = state.readManifest();
     state.writeManifest(manifest);
     state.writeManifest(manifest);
     assert.equal(state.revision(), 2);
+    // Simulate a legacy upgrade where a receipt still sits in session_sync_state.receipt_json: schema init migrates it.
+    db.exec("DROP TABLE session_sync_receipts");
+    db.prepare("UPDATE session_sync_state SET receipt_json=? WHERE agent_id=?")
+      .run(JSON.stringify({ status: "running", phase: "indexing", startedAt: "2026-11-29T00:00:00.000Z", attempt: 2 }), "main");
+    const migrated = new SessionSyncState(db, "main");
+    assert.equal(migrated.readReceipt()?.status, "running");
+    assert.equal(db.prepare("SELECT receipt_json FROM session_sync_state WHERE agent_id=?").get("main")?.receipt_json, null);
     assert.equal(new SessionSyncState(db, "other").revision(), 0);
     // The scalar revision check must stay index-only so multi-MB manifest_json overflow pages are never walked.
     const query = "EXPLAIN QUERY PLAN SELECT revision FROM session_sync_state INDEXED BY idx_session_sync_state_revision WHERE agent_id=?";

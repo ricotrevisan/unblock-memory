@@ -68,3 +68,15 @@ test("memory_search forwards retrieval.maxConcurrentJudgments to the judge pool"
     assert.equal(peak, expected, `peak judgments in flight for maxConcurrentJudgments=${limit}`);
   }
 });
+
+test("memory_search omits internal modifiedAt from external tool results", async () => {
+  const datedHits: CorpusMemorySearchResult[] = [{
+    path: "qmd://memory/dated.md", startLine: 1, endLine: 2, score: 0.9, snippet: "dated passage",
+    source: "memory", corpus: "memory", modifiedAt: "2026-11-20T18:30:00.000Z",
+  }];
+  const result = await searchTool({ getMemorySearchManager: async () => ({ manager: { searchCandidates: async () => datedHits } }) },
+    async () => undefined).execute("search", params);
+  const rows = result.details.results as Record<string, unknown>[];
+  assert.equal(rows.length, 1);
+  assert.equal("modifiedAt" in rows[0]!, false, "internal QMD modifiedAt stays out of the public tool contract");
+});

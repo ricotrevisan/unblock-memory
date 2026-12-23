@@ -1,13 +1,18 @@
 import { DEFAULTS } from "./defaults.js";
 export const MAX_SKILL_QUERY_CHARS = DEFAULTS.skillWhisperer.contextMaxChars;
 // Leaves room for the longest decision question under a 32k state-plus-question limit.
-/** Only visible user/assistant text; never system, tool, image, or thinking blocks. */
+/** Only visible user/assistant text; never system, tool, image, thinking, hidden analysis, or replaced drafts. */
 export function messageText(message) {
-    if (!message || typeof message !== "object" || !("role" in message) || !("content" in message) ||
+    if (!message || typeof message !== "object" || !("role" in message) ||
         (message.role !== "user" && message.role !== "assistant"))
         return undefined;
-    const text = typeof message.content === "string" ? message.content.trim() :
-        Array.isArray(message.content) ? message.content.flatMap((part) => {
+    if (message.role === "assistant" && "channel" in message && message.channel === "analysis")
+        return undefined;
+    const source = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
+        ? message.openclawDisplayContent
+        : "content" in message ? message.content : undefined;
+    const text = typeof source === "string" ? source.trim() :
+        Array.isArray(source) ? source.flatMap((part) => {
             return part && typeof part === "object" && "type" in part && part.type === "text" &&
                 "text" in part && typeof part.text === "string" ? [part.text] : [];
         }).join("\n").trim() : "";

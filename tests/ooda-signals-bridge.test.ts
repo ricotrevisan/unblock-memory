@@ -10,7 +10,9 @@ import { resolveOodaConfig } from "../src/ooda-config.js";
 import {
   createExpectationSignals, expectationResolvedSignal, fallbackMatchSignal, SIGNALS_CONSUMER, triggerMatches, type SignalDecisionState,
 } from "../src/ooda-signals-bridge.js";
-import { resolveExpectationsFromCaptainsLog, type ExpectationDecide } from "../src/steward-expectations.js";
+import { skillSources } from "../src/steward-runtime.js";
+import { resolveExpectationVerdicts, verifyExpectationsFromSignal, type ExpectationDecide } from "../src/steward-expectations.js";
+import { disableAllStewards } from "./helpers/steward-config.js";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
 
 const NOW = Date.now();
@@ -147,14 +149,16 @@ test("Steward resolutions emit calibrated surprise in the expectation's own audi
   const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, logger: warnings(t) })!;
   bridge.start();
   assert.equal(b.listeners.size, 0, "without d1.2 verification the bridge only emits");
-  const result = await resolveExpectationsFromCaptainsLog({ db: m.store.db, agentId: "bill", chatTypes: ["direct"], nowMs: NOW,
-    decisionModel: DECISION_MODEL,
-    newEntries: [{ id: "cl-1", topic: "Acme invoice", summary: "Rico refused to pay.", blocked: false, channels: [], audienceKey, capturedAtMs: NOW }],
+  const resolved = await resolveExpectationVerdicts({
+    db: m.store.db, agentId: "bill", candidates: [dm], nowMs: NOW, minConfidence: 0.85, timeoutMs: 15_000, batchSize: 24,
+    evidenceKey: "newSignals", state: openExpectations => ({ newSignals: [{ summary: "Rico refused to pay." }], openExpectations }),
+    label: "Signal Bus", evidence: { source: "signal_decision" },
     decide: async (_state, questions) => ({ answers: Object.fromEntries(Object.keys(questions).map(ref => [ref, { type: "choice" as const,
       choice: "broken" as const, confidence: 0.875, probabilities: { broken: 0.875, resolved: 0.0625, still_open: 0.0625 } }])) }),
-    onResolved: bridge.emitResolved });
+    onResolved: bridge.emitResolved,
+  });
   await bridge.stop();
-  assert.equal(result.resolved, 1);
+  assert.equal(resolved, 1);
   assert.equal(m.row(dm.id).surpriseScore, 0.9375);
   assert.deepEqual(b.log.map(record => [record.audience, record.payload.status, record.payload.surprise, record.gate]),
     [[{ scope: "owner" }, "broken", 0.9375, "auto"]]);
@@ -171,7 +175,8 @@ test("the OODA plugin tails host.signals only while running, no-ops without them
   assert.equal(createExpectationSignals({ signals: undefined, agentId: "bill", dbPath: "/unused", logger: warnings(t) }), undefined);
   const b = bus({ source: "ooda-slack", kind: "message.ambient", summary: "Nothing is waiting on this" },
     { source: "unblock-memory", kind: "expectation.resolved" });
-  const h = await oodaMemory(t, { decisionModel: { enabled: true, apiKey: "test-key" } }, "slack", { signals: b.signals });
+  const h = await oodaMemory(t, { steward: disableAllStewards({ expectations: { enabled: true, signalBridge: true, extract: false } }),
+    decisionModel: { enabled: true, apiKey: "test-key" } }, "slack", { signals: b.signals });
   assert.equal(b.listeners.size, 0, "registration alone never subscribes");
   await h.service.start();
   await eventually(() => b.cursor(), cursor => cursor === 2 && b.listeners.size === 1);
@@ -179,4 +184,248 @@ test("the OODA plugin tails host.signals only while running, no-ops without them
   assert.equal(b.listeners.size, 0, "stop unsubscribes");
   assert.equal(resolveOodaConfig(h.host).config.steward.expectations.mirrorSelfWork, false, "OODA: objectives own the agent's own work");
   assert.equal(resolveConfig({}).steward.expectations.mirrorSelfWork, true, "OpenClaw keeps mirroring");
+});
+
+test("OODA keeps bundled skills searchable and stops verification when Steward is disabled", async t => {
+  const b = bus({ summary: "incoming" });
+  const h = await oodaMemory(t, { steward: { enabled: false, apiKey: "steward-test", endpoint: "https://steward.invalid/v1/responses",
+    expectations: { enabled: true, signalBridge: true } },
+    decisionModel: { enabled: true, apiKey: "test-key" } }, "slack", { signals: b.signals });
+  const { env, config } = resolveOodaConfig(h.host);
+  assert.equal(config.corpora.find(c => c.kind === "skills")?.paths.length, 2);
+  assert.deepEqual(skillSources(config, env.workspaceDir)?.map(s => s.root), [join(env.workspaceDir, "skills")]);
+  await h.service.start();
+  assert.equal(b.listeners.size, 0);
+  assert.deepEqual(b.acks, []);
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    const data = ++calls === 1
+      ? { expectations: [{ kind: "commitment", summary: "Send invoice", expectedState: "Sent", sessionRefs: ["s1"] }] }
+      : { expectations: [], judgments: [{ ref: "e1", verdict: "kept", sessionRefs: ["s1"], resolutionNote: "Sent" }] };
+    return Response.json({ status: "completed", output: [{ type: "message", role: "assistant",
+      content: [{ type: "output_text", text: JSON.stringify(data) }] }] });
+  });
+  const run = () => h.rpc("steward.expectations", { run: true });
+  assert.partialDeepStrictEqual(await run(), { extracted: 1 });
+  h.commit(h.main.context.sessionKey, h.main.context.principal, "Invoice sent.", false);
+  assert.partialDeepStrictEqual(await run(), { resolved: 1 });
+  assert.deepEqual(b.emitted().map(row => row.payload.status), ["resolved"]);
+  assert.deepEqual(b.acks, []);
+  assert.equal(b.listeners.size, 0);
+  await h.service.stop();
+});
+
+test("a failed verification leaves the signal unacked and retries only the remaining open batch", async t => {
+  const m = memory(t);
+  const items = ["first", "second"].map(summary => m.expect({ summary, triggerSpec: { keywords: ["paid"] } }));
+  const b = bus({ summary: "Paid", audience: OPS });
+  const calls: string[] = [];
+  let warnings = 0;
+  const bridge = createExpectationSignals({ signals: b.signals, dbPath: m.dbPath, agentId: "bill",
+    logger: { warn() { warnings++; } },
+    verify: { decisionModel: DECISION_MODEL, batchSize: 1, minConfidence: 0.8, timeoutMs: 0, decide: async state => {
+      calls.push(JSON.stringify(state.openExpectations));
+      if (calls.length === 2) throw new Error("503");
+      return { answers: { e1: { type: "choice", choice: "resolved", confidence: 1, probabilities: { resolved: 1, broken: 0, still_open: 0 } } } };
+    } } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  await eventually(() => warnings, n => n === 1);
+  assert.deepEqual(b.acks, []);
+  assert.equal(items.filter(item => m.row(item.id).status === "kept").length, 1);
+  assert.equal(b.emitted().length, 1);
+  b.commit({ summary: "wake" });
+  await eventually(() => b.cursor(), cursor => cursor === b.log.length);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2], calls[1]);
+  assert.equal(b.emitted().length, 2);
+  assert.deepEqual(b.acks, b.log.map(record => record.seq));
+});
+
+const openVerdict = { type: "choice", choice: "still_open", confidence: 1,
+  probabilities: { resolved: 0, broken: 0, still_open: 1 } } as const;
+const verification = { decisionModel: DECISION_MODEL, batchSize: 1, minConfidence: 0.8, timeoutMs: 0 };
+
+test("signal retry skips still-open and low-confidence revisions, bounds payload and wakes without a commit", async t => {
+  const m = memory(t);
+  for (const summary of ["one", "two", "three"]) m.expect({ summary, triggerSpec: { keywords: ["paid"] } });
+  const b = bus({ audience: OPS, payload: { detail: "😀".repeat(9000) + "paid" } });
+  const calls: string[] = [], payloads: unknown[] = [];
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, logger: warnings(t),
+    verify: { ...verification, decide: async state => {
+      calls.push(JSON.stringify(state.openExpectations));
+      payloads.push(state.newSignals[0]!.payload);
+      if (calls.length === 3) throw new Error("503");
+      return { answers: { e1: calls.length === 2 ? { type: "choice", choice: "resolved", confidence: 0.6,
+        probabilities: { resolved: 0.6, broken: 0, still_open: 0.4 } } : openVerdict } };
+    } } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  await eventually(() => b.cursor(), n => n === 1);
+  assert.equal(calls.length, 4);
+  assert.equal(new Set(calls).size, 3);
+  assert.equal(calls[3], calls[2]);
+  assert.equal(b.emitted().length, 0);
+  for (const payload of payloads) {
+    assert.ok(typeof payload === "string" && payload.length < 8300);
+    assert.match(payload, /😀 \[truncated\]$/u);
+  }
+});
+
+test("persistent failures back off across commits, warn and ack at the cap, then drain newer matches", async t => {
+  const m = memory(t);
+  m.expect({ summary: "invoice", triggerSpec: { keywords: ["paid"] } });
+  const b = bus({ audience: OPS, summary: "paid poison" }, { audience: OPS, summary: "paid later" });
+  let time = NOW;
+  const calls: unknown[] = [], warnings: string[] = [];
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, now: () => time,
+    logger: { warn(message) { warnings.push(message); } }, verify: { ...verification, decide: async state => {
+      const summary = state.newSignals[0]!.summary;
+      calls.push(summary);
+      if (summary === "paid poison") throw new Error("503");
+      return { answers: { e1: openVerdict } };
+    } } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  for (const [i, delay] of [1000, 2000].entries()) {
+    await eventually(() => warnings.length, n => n === i + 1);
+    time += delay - 1;
+    b.commit({});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.length, i + 1);
+    assert.deepEqual(b.acks, []);
+    time++;
+    b.commit({});
+  }
+  await eventually(() => b.cursor(), n => n === b.log.length);
+  assert.deepEqual(calls, ["paid poison", "paid poison", "paid poison", "paid later"]);
+  assert.match(warnings[2]!, /Acknowledging failed signal/u);
+  assert.deepEqual(b.acks, b.log.map(row => row.seq));
+});
+
+async function checkMalformedSignal(t: TestContext, invalid: Partial<SignalRecord>) {
+  const m = memory(t);
+  m.expect({ summary: "invoice", triggerSpec: { keywords: ["paid"] } });
+  const b = bus({ audience: OPS, summary: "paid poison", ...invalid }, { audience: OPS, summary: "paid later" });
+  let time = NOW;
+  const attempts: unknown[] = [], judged: unknown[] = [];
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, now: () => time,
+    maxSignalVerifyAttempts: 2, logger: { warn(_message, fields) { attempts.push(fields?.attempts); } },
+    verify: { ...verification, decide: async state => {
+      judged.push(state.newSignals[0]!.summary);
+      return { answers: { e1: openVerdict } };
+    } } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  await eventually(() => attempts.length, n => n === 1);
+  time += 999;
+  b.commit({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([attempts, b.acks, judged], [[1], [], []]);
+  time++;
+  b.commit({});
+  await eventually(() => b.cursor(), n => n === b.log.length);
+  assert.deepEqual(attempts, [1, 2]);
+  assert.deepEqual(b.acks, [1, 2, 3, 4]);
+  assert.deepEqual(judged, ["paid later"]);
+}
+
+test("invalid timestamps back off and ack at the cap", t => checkMalformedSignal(t, { ts: Number.MAX_SAFE_INTEGER }));
+test("unserializable payloads back off and ack at the cap", t => checkMalformedSignal(t, { payload: { value: 1n } }));
+
+test("store open failures pause the cursor without spending signal attempts", async t => {
+  const m = memory(t);
+  m.expect({ summary: "invoice", triggerSpec: { keywords: ["paid"] } });
+  const b = bus({ audience: OPS, summary: "paid" });
+  let time = NOW, opens = 0, warnings = 0, calls = 0;
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", now: () => time,
+    get dbPath() { return ++opens <= 3 ? join(m.dbPath, "blocked") : m.dbPath; },
+    maxSignalVerifyAttempts: 1, logger: { warn() { warnings++; } },
+    verify: { ...verification, decide: async () => { calls++; return { answers: { e1: openVerdict } }; } } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  for (const [i, delay] of [1000, 2000, 4000].entries()) {
+    await eventually(() => opens, n => n === i + 1);
+    time += delay - 1;
+    b.commit({});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([opens, warnings, b.cursor(), calls], [i + 1, 1, 0, 0]);
+    time++;
+    b.commit({});
+  }
+  await eventually(() => b.cursor(), n => n === b.log.length);
+  assert.deepEqual([opens, warnings, calls], [4, 1, 1]);
+  assert.deepEqual(b.acks, b.log.map(row => row.seq));
+});
+
+test("missing verdicts and deterministic HTTP errors are acked immediately", async t => {
+  const m = memory(t);
+  m.expect({ summary: "invoice", triggerSpec: { keywords: ["paid"] } });
+  const b = bus({ audience: OPS, summary: "paid" }, { audience: OPS, summary: "paid" });
+  let calls = 0;
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, logger: warnings(t),
+    verify: { ...verification, decide: async () => {
+      if (++calls === 1) return { answers: {} };
+      throw Object.assign(new Error("too large"), { status: 413 });
+    } } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  await eventually(() => b.cursor(), n => n === 2);
+  assert.equal(calls, 2);
+  assert.deepEqual(b.acks, [1, 2]);
+});
+
+test("unavailable credentials pause with exponential backoff and warn once without spending the signal's retry limit", async t => {
+  const m = memory(t);
+  m.expect({ summary: "invoice", triggerSpec: { keywords: ["paid"] } });
+  const b = bus({ audience: OPS, summary: "paid" });
+  let time = NOW, lookups = 0, warnings = 0, requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    requests++;
+    return Response.json({ model: DECISION_MODEL.model, answers: { e1: openVerdict } });
+  });
+  const bridge = createExpectationSignals({ signals: b.signals, agentId: "bill", dbPath: m.dbPath, now: () => time,
+    maxSignalVerifyAttempts: 1, logger: { warn() { warnings++; } },
+    verify: { ...verification, hostCredential: () => ++lookups > 2 ? "available" : undefined } })!;
+  t.after(() => bridge.stop());
+  bridge.start();
+  // First miss: warns once and pauses 60s.
+  await eventually(() => lookups, n => n === 1);
+  assert.equal(warnings, 1);
+  b.commit({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(lookups, 1);
+  assert.deepEqual(b.acks, []);
+  // After 60s: second miss backs off to 120s without repeating the warning.
+  time += 60_000;
+  b.commit({});
+  await eventually(() => lookups, n => n === 2);
+  assert.equal(warnings, 1);
+  time += 60_000;
+  b.commit({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(lookups, 2);
+  // After 120s total: credential is available, verifies and acks.
+  time += 60_000;
+  b.commit({});
+  await eventually(() => b.cursor(), n => n === b.log.length);
+  assert.deepEqual([lookups, requests, warnings], [3, 1, 1]);
+});
+
+test("signal checkpoints apply to the judged revision only", async t => {
+  const m = memory(t);
+  const original = m.expect({ summary: "Invoice" });
+  let calls = 0;
+  const verify = (skipExpectationKeys?: ReadonlySet<string>) => verifyExpectationsFromSignal({
+    ...verification, db: m.store.db, agentId: "bill", candidates: [m.row(original.id)], nowMs: NOW, skipExpectationKeys,
+    label: "Signal Bus", evidenceKey: "newSignals", evidence: {}, state: openExpectations => ({ openExpectations }),
+    decide: async () => { calls++; return { answers: { e1: openVerdict } }; },
+  });
+  const keys = new Set((await verify()).judgedKeys);
+  assert.deepEqual([...keys], [`${original.id}:${original.updatedAtMs}`]);
+  assert.deepEqual((await verify(keys)).judgedKeys, []);
+  assert.equal(calls, 1);
+  const revised = m.expect({ summary: "Invoice", expectedState: "Paid", nowMs: NOW - 1000 });
+  assert.deepEqual((await verify(keys)).judgedKeys, [`${original.id}:${revised.updatedAtMs}`]);
+  assert.equal(calls, 2);
 });

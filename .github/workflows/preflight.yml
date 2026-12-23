@@ -70,6 +70,9 @@ jobs:
       - name: Set up npm
         run: npm install --global "npm@$NPM_VERSION"
 
+      - name: Verify manifest and lockfile version sync
+        run: npm run release:check
+
       - name: Verify release identity
         if: inputs.release_tag != ''
         env:
@@ -112,6 +115,9 @@ jobs:
 
       - name: Typecheck
         run: npm run typecheck
+
+      - name: Architectural invariants
+        run: npm run lint:invariants
 
       - name: Dist parity (fresh build vs tracked dist/)
         run: npm run dist:check

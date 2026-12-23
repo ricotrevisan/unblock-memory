@@ -1,9 +1,11 @@
 import { DEFAULTS } from "./defaults.js";
 import type { UnblockMemoryConfig } from "./config.js";
+import type { HostDecisionCredential } from "./decision-client.js";
 import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
 import type { SkillCatalogEntry } from "./manager.js";
+import { configuredResponseCohort } from "./response-audit.js";
 import { brightnessRecipeHash } from "./memory-brightness.js";
 import type { MemoryWhispererOptions } from "./memory-whisperer.js";
 import type { RecallLedgerSink } from "./memory-tools.js";
@@ -86,12 +88,15 @@ export function buildMemoryWhispererOptions(options: {
   telemetry: Pick<ReturnType<typeof createRecallTelemetry>, "trackCrystals" | "writer" | "brightness">;
   derivedAudienceKey?: NonNullable<MemoryWhispererOptions["derivedObservations"]>["audienceKey"];
   crystalAudience?: Pick<NonNullable<MemoryWhispererOptions["crystals"]>, "allAudiences" | "audienceKey">;
+  hostCredential?: HostDecisionCredential;
 }): MemoryWhispererOptions {
   const { config, dbPathForAgent, getCollectionGenerations, telemetry: { trackCrystals, writer, brightness },
-    derivedAudienceKey, crystalAudience } = options;
+    derivedAudienceKey, crystalAudience, hostCredential } = options;
   const whisperer = config.memoryWhisperer;
   return {
     syntheticInput: config.syntheticInput,
+    ...(config.extractionModel ? { extractionModel: config.extractionModel } : {}),
+    ...(hostCredential ? { hostCredential } : {}),
     ...(whisperer.derivedObservations ? {
       derivedObservations: {
         dbPathForAgent,
@@ -120,6 +125,7 @@ export function buildMemoryWhispererOptions(options: {
     ...(brightness ? {
       brightness: {
         ...brightness,
+        responseCohort: configuredResponseCohort(config),
         dbPathForAgent,
         baselineMinInteractions: config.insideOut.baselineMinInteractions,
       },
@@ -133,7 +139,7 @@ type SkillCatalogRuntime<P> = {
   resolveSkillPath(params: P, path: string): string | undefined;
 };
 
-/** Canonical skill paths only (what `skill_open_events` / `memory_outcomes` record), first entry per canonical file. */
+/** Canonical skill paths only (what `skill_open_events` records), first entry per canonical file. */
 export async function canonicalSkillCatalog<P>(runtime: SkillCatalogRuntime<P>, params: P): Promise<SkillCatalogEntry[]> {
   const canonical = new Map<string, SkillCatalogEntry>();
   for (const entry of await runtime.listSkills(params)) {
@@ -141,4 +147,26 @@ export async function canonicalSkillCatalog<P>(runtime: SkillCatalogRuntime<P>, 
     if (path && !canonical.has(path)) canonical.set(path, { ...entry, path });
   }
   return [...canonical.values()];
+}
+
+/** Expand the repo-wide `0 = unlimited` convention for session expansion tokens before handing corpora to the runtime. */
+export function normalizeRuntimeCorpora(corpora: UnblockMemoryConfig["corpora"]): UnblockMemoryConfig["corpora"] {
+  return corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
+    ? { ...corpus, maxExpandedTokens: Infinity } : corpus);
+}
+
+/** Expand `0 = inherit host deadline` and `0 = unlimited hints` consistently across OpenClaw and OODA hosts. */
+export function normalizeWhispererBudgets(config: UnblockMemoryConfig, whispererDeadlineMs: number) {
+  const whisperer = config.memoryWhisperer;
+  return {
+    memory: {
+      ...whisperer,
+      maxHints: whisperer.maxHints || Infinity,
+      timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
+      minJudgeBudgetMs: whisperer.timeoutMs === 0 ? 0 : whisperer.minJudgeBudgetMs,
+    },
+    safetyConfig: config.safetyWhisperer.timeoutMs === 0
+      ? { ...config, safetyWhisperer: { ...config.safetyWhisperer, timeoutMs: whispererDeadlineMs } }
+      : config,
+  };
 }

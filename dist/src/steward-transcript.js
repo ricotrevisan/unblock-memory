@@ -8,8 +8,7 @@ import { redactSecrets } from "./expectations-store.js";
 import { detachString, record } from "./guards.js";
 import { liveTranscriptMessageId } from "./inside-out-sources.js";
 import { readTableColumns } from "./memory-database.js";
-import { isSqliteBusy } from "./sqlite-busy.js";
-export { isSqliteBusy };
+import { stripInjectedUserScaffolding } from "./response-text.js";
 import { classifySyntheticInput, isSyntheticEvidence, syntheticFamilyEnabled } from "./synthetic-input.js";
 import { resolveWorkerSpec, spawnWorker } from "./worker-threads.js";
 import { oodaTranscriptEvent, visibleOodaEvent } from "./ooda-transcript-reader.js";
@@ -126,22 +125,19 @@ export function readActiveSessionWindows(options, empty, read, missing = empty, 
         COALESCE(w.channel, c.channel) AS provider,
         COALESCE(w.account_id, c.account_id) AS accountId, COALESCE(c.native_direct_user_id, c.peer_id) AS senderId,
         (${pooled.join(" OR ") || "0"}) AS pooled` : "";
-        const rewrites = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'transcript_rewrite_watermarks'").get();
         const sessions = db.prepare(`SELECT w.session_id AS sessionId, w.session_key AS sessionKey, w.chat_type AS chatType,
-        c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId${identity},
-        ${rewrites ? "COALESCE(r.generation, '')" : "''"} AS rewriteGeneration
+        c.label AS conversationLabel, c.kind AS conversationKind, c.native_channel_id AS nativeChannelId${identity}
       FROM session_windows w
       LEFT JOIN conversations c ON c.conversation_id = w.primary_conversation_id
-      ${rewrites ? "LEFT JOIN transcript_rewrite_watermarks r ON r.session_id = w.session_id" : ""}
       WHERE w.chat_type IN (${placeholders}) AND (c.kind IS NULL OR c.kind IN (${placeholders}))`)
             .iterate(...chatTypes, ...chatTypes);
         const owed = owedActivityProbe(db);
         const cursor = new Map(Object.entries(options.cursor ?? {}));
         const windows = [];
-        const generations = new Map();
-        for (const { rewriteGeneration, ...session } of sessions) {
+        for (const session of sessions) {
             const sessionId = String(session.sessionId);
-            generations.set(sessionId, String(rewriteGeneration));
+            if (options.skipSessionKey?.(String(session.sessionKey ?? "")))
+                continue;
             const cursorSeq = cursor.get(sessionId);
             const seen = typeof cursorSeq === "number" && Number.isFinite(cursorSeq) ? cursorSeq : UNSEEN_SEQUENCE;
             const activity = owed(sessionId, seen, options.from, options.to);
@@ -149,14 +145,14 @@ export function readActiveSessionWindows(options, empty, read, missing = empty, 
                 windows.push({ ...session, ...activity });
         }
         windows.sort((a, b) => a.latestAt - b.latestAt || (a.sessionId < b.sessionId ? -1 : a.sessionId > b.sessionId ? 1 : 0));
-        return read(windows, reader, generations);
+        return read(windows, reader);
     }
     finally {
         db.close();
     }
 }
 function readOodaWindows(ooda, options, read, missing) {
-    const branches = new Map(), generations = new Map();
+    const branches = new Map();
     const windows = [];
     for (const session of ooda.listSessions()) {
         // Canonical lanes are more reliable than host-specific automation session key patterns.
@@ -167,9 +163,8 @@ function readOodaWindows(ooda, options, read, missing) {
             return missing;
         const { sessionId, sessionKey } = session;
         const c = branch.conversation, chatType = c.chatType;
-        if (chatType === "internal" || options.excludeChatTypes?.includes(chatType))
+        if (chatType === "internal" || (options.excludeChatTypes ?? ["direct"]).includes(chatType))
             continue;
-        generations.set(sessionId, branch.rewriteGeneration);
         const seen = Object.hasOwn(options.cursor ?? {}, sessionId) ? options.cursor[sessionId] : UNSEEN_SEQUENCE;
         if (branch.maxSeq <= seen)
             continue;
@@ -198,63 +193,7 @@ function readOodaWindows(ooda, options, read, missing) {
                     eventJson: JSON.stringify(oodaTranscriptEvent(event, branch.conversation)) }) === false ? false : undefined;
             }, { ...limits, from: options.from, through: options.to, maxSeq: latestSeq, keepUserContext: true });
             return { kind };
-        } }, generations);
-}
-export function sameSweepFile(path, file) {
-    const live = statSync(path, { bigint: true, throwIfNoEntry: false });
-    return live?.ino === file.ino && live.dev === file.dev;
-}
-/** Pin the observer BEFORE the worker opens its snapshot. data_version is connection-local: never compare across
- * handles or hold a read transaction on the observer (which would hide WAL commits). The caller owns a successful
- * guard until publication; all unsuccessful paths close the observer here. */
-export async function verifySweepSnapshotUnchanged(input, signal) {
-    signal?.throwIfAborted();
-    const file = statSync(input.databasePath, { bigint: true, throwIfNoEntry: false });
-    if (!file)
-        return undefined;
-    let db;
-    let transferred = false;
-    try {
-        db = new DatabaseSync(input.databasePath, { readOnly: true });
-        db.exec("PRAGMA busy_timeout=0");
-        const revision = db.prepare("PRAGMA data_version");
-        const expected = revision.get()?.data_version;
-        if (typeof expected !== "number")
-            return undefined;
-        const changed = await runTranscriptWorker({ pass: "sweep-snapshot", input,
-            file: { ino: file.ino, dev: file.dev } }, signal);
-        signal?.throwIfAborted();
-        if (!changed)
-            return undefined;
-        const observer = db;
-        transferred = true;
-        let open = true;
-        return { changed, close: () => {
-                if (!open)
-                    return;
-                open = false;
-                observer.close();
-            }, stillCurrent: () => {
-                if (!open)
-                    return false;
-                try {
-                    return revision.get()?.data_version === expected && sameSweepFile(input.databasePath, file);
-                }
-                catch {
-                    return false;
-                }
-            } };
-    }
-    catch (error) {
-        signal?.throwIfAborted();
-        if (isSqliteBusy(error) || !statSync(input.databasePath, { throwIfNoEntry: false }))
-            return undefined;
-        throw error;
-    }
-    finally {
-        if (!transferred)
-            db?.close();
-    }
+        } });
 }
 /** Every spawned transcript worker until its thread has actually exited (including ones terminated after abort). */
 const liveWorkers = new Set();
@@ -332,20 +271,21 @@ export function visibleTranscriptMessage(parsed, injectedContext, syntheticInput
         return undefined;
     if (message.role === "assistant" && message.channel === "analysis")
         return undefined;
-    const content = message.role === "assistant" && Array.isArray(message.openclawDisplayContent)
+    const content = message.role === "assistant" && Object.hasOwn(message, "openclawDisplayContent")
         ? message.openclawDisplayContent : message.content;
-    const text = (typeof content === "string" ? content : Array.isArray(content)
+    const raw = (typeof content === "string" ? content : Array.isArray(content)
         ? content.flatMap(value => {
             const block = record(value);
             return block?.type === "text" && typeof block.text === "string" ? [block.text] : [];
         }).join("\n") : "").trim();
+    const text = message.role === "user" ? stripInjectedUserScaffolding(raw) : raw;
     if (!text || injectedContext.test(text))
         return undefined;
     const input = classifySyntheticInput({ text, role: message.role,
         inputProvenance: message.inputProvenance ?? message.provenance ?? event?.inputProvenance,
         display: message.display ?? event?.display,
     }, syntheticInput);
-    return { role: message.role, input };
+    return { role: message.role, input, ...(typeof event?.id === "string" && event.id ? { eventId: event.id } : {}) };
 }
 /**
  * Per-session unattended-turn tracking, fed every visible message in active order. A cron wrapper or a non-alias
@@ -392,7 +332,7 @@ export function readSessionCandidates(reader, sessionId, options) {
         const classified = options.classify(row.eventJson);
         if (!classified)
             return;
-        const { role, input } = classified;
+        const { role, input, eventId } = classified;
         if (unattendedTurn(role, input) || isSyntheticEvidence(input)) {
             if (role === "user" && options.automation.test(input.text)) {
                 automated = true;
@@ -407,14 +347,14 @@ export function readSessionCandidates(reader, sessionId, options) {
             return;
         }
         candidates.push({ role, text: detachString(input.text), seq: row.seq, createdAt: row.createdAt,
-            ...(options.messageIds ? { messageId: detachString(liveTranscriptMessageId(row)) } : {}) });
+            ...(options.messageIds ? { messageId: detachString(eventId ?? liveTranscriptMessageId(row)) } : {}) });
         if (maxChars > 0) {
             const redacted = redactSecrets(input.text);
             chars += redacted.length - resumeOffset(resume, row.seq, redacted);
             if (chars > maxChars)
                 capped = true;
         }
-    });
+    }, { stewardSeenSeq: seenSeq });
     if (read.kind !== "ready")
         return { kind: "unavailable" };
     if (automated)

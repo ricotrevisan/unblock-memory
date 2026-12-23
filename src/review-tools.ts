@@ -7,7 +7,12 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { QmdMemoryRuntime } from "./qmd-runtime.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { getContext } from "./tool-context.js";
-import { resolveDecisionCredential, type DecisionCredentialSource } from "./decision-client.js";
+import {
+  resolveDecisionCredential,
+  resolveExtractionCredential,
+  sharesDecisionCredential,
+  type DecisionCredentialSource,
+} from "./decision-client.js";
 import { safetyStatus } from "./safety-whisperer.js";
 import { abortable } from "./abortable.js";
 
@@ -68,11 +73,22 @@ export function registerReviewTools(api: Pick<OpenClawPluginApi, "registerTool" 
       async execute(_id: string, params: unknown) {
         Value.Parse(noParameters, params);
         let status: "disabled" | "available" | "missing" | "unreadable" = "disabled";
+        let extractionStatus: "disabled" | "available" | "missing" | "unreadable" = "disabled";
         if (config.decisionModel.enabled) {
           try { status = await credential() ? "available" : "missing"; }
           catch { status = "unreadable"; }
+          if (sharesDecisionCredential(config.decisionModel, config.extractionModel)) {
+            extractionStatus = status;
+          } else {
+            try {
+              extractionStatus = await resolveExtractionCredential(config.decisionModel, config.extractionModel)
+                ? "available" : "missing";
+            } catch {
+              extractionStatus = "unreadable";
+            }
+          }
         }
-        const result = { status: "ok", credential: status,
+        const result = { status: "ok", credential: status, extractionCredential: extractionStatus,
           enabled: { skill: config.skillWhisperer.enabled, memory: config.memoryWhisperer.enabled && config.decisionModel.enabled,
             complementaryHints: config.memoryWhisperer.complementaryHints, qualityAudit: config.qualityAudit.enabled, evidenceReview: config.evidenceReview.enabled,
             safety: config.safetyWhisperer.enabled, myTurn: config.myTurn.enabled && config.decisionModel.enabled },

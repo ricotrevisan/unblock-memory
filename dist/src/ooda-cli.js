@@ -144,7 +144,7 @@ async function main(argv) {
     const [family, subcommand, ...rest] = positionals;
     const method = oodaRpcMethods.find(name => name === (family === "diagnostics" ? family : `${family}.${subcommand ?? ""}`));
     if (!method || (family === "diagnostics" && subcommand) || rest.length > 1 ||
-        (rest.length && !["steward.skill-review", "steward.skill-apply"].includes(method)))
+        (rest.length && !["steward.skill-review", "steward.skill-apply", "steward.skill-revert"].includes(method)))
         throw new Error("Unknown command; see --help");
     const params = rawParams === undefined ? {} : record(JSON.parse(String(rawParams)));
     if (!params)

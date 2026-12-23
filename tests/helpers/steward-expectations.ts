@@ -5,36 +5,31 @@ import type { TestContext } from "node:test";
 import { ExpectationsStore, listExpectations, type ExpectationInput } from "../../src/expectations-store.js";
 import { resolveStewardConfig } from "../../src/steward-config.js";
 import {
-  EXPECTATIONS_KIND, runExpectationsPass, type ExpectationExtraction, type ExpectationSweep, type ExpectationsPassOptions,
+  EXPECTATIONS_KIND, runExpectationsPass, type ExpectationExtraction, type ExpectationsPassOptions,
 } from "../../src/steward-expectations.js";
 import { createStewardRunner } from "../../src/steward-runner.js";
 import { WorkStore } from "../../src/work-store.js";
 import { createAgentDatabase, insertSession } from "./session-database.js";
 import { tempDirSync } from "./temp-dir.js";
 
-/**
- * Shared fixture for tests/steward-expectations.test.ts (extraction, due sweep, sweep scoping, Captain's Log resolver)
- * and tests/steward-expectations-sweep-window.test.ts (paged sweep window, source availability, publication races).
- */
 export const MINUTE = 60_000;
 export const START = Date.parse("2026-11-27T17:00:00Z");
 export const INTERVAL = 60 * MINUTE;
 const config = resolveStewardConfig(undefined);
 
 type Session = { ref: string; chatType: string; channel?: string; messages: { role: string; at: string; text: string }[] };
-type ExtractionPrompt = { nowIso: string; audience: string; openExpectations: unknown[]; sessions: Session[] };
-export type SweepPrompt = { nowIso: string; expectations: { ref: string; kind: string; summary: string }[]; sessions: Session[] };
-export function noEvidence(prompt: SweepPrompt): ExpectationSweep {
-  return { judgments: prompt.expectations.map(({ ref }) => ({ ref, verdict: "no_evidence", surpriseScore: 0,
-    resolutionNote: "No relevant update.", sessionRefs: [] })) };
-}
-type Prompt = { kind: "extract"; prompt: ExtractionPrompt } | { kind: "sweep"; prompt: SweepPrompt };
+export type OpenExpectationRef = {
+  ref: string; kind: string; summary: string; expectedState: string; dueAt?: string; overdue?: boolean; openedAt: string;
+};
+export type ExtractionPrompt = {
+  nowIso: string; timezone?: string; audience: string; openExpectations: OpenExpectationRef[]; sessions: Session[];
+};
+type Prompt = { kind: "extract"; prompt: ExtractionPrompt };
 type Responder = {
   extract?: (prompt: ExtractionPrompt) => ExpectationExtraction | Response | Promise<ExpectationExtraction | Response>;
-  sweep?: (prompt: SweepPrompt) => ExpectationSweep | Response | Promise<ExpectationSweep | Response>;
 };
 
-type CapturedRequest = { body: { instructions?: string; prompt_cache_key?: string; input: { role: string; content: string }[] };
+type CapturedRequest = { body: { instructions?: string; input: { role: string; content: string }[] };
   headers: Record<string, string> };
 
 function provider(responder: Responder) {
@@ -49,18 +44,9 @@ function provider(responder: Responder) {
     }
     requests.push({ body: request, headers });
     systems.push(request.instructions ?? "");
-    const parsed = Object.assign({}, ...request.input.map(msg => JSON.parse(msg.content) as Record<string, unknown>));
-    let value: unknown;
-    if ("expectations" in parsed) {
-      prompts.push({ kind: "sweep", prompt: parsed as SweepPrompt });
-      value = await (responder.sweep?.(parsed as SweepPrompt) ?? { judgments: [] });
-    } else if (!("audience" in parsed)) {
-      // 1-message sweep prefix cache seed (`{ nowIso, timezone, sessions }`).
-      value = { judgments: [] };
-    } else {
-      prompts.push({ kind: "extract", prompt: parsed as ExtractionPrompt });
-      value = await (responder.extract?.(parsed as ExtractionPrompt) ?? { expectations: [] });
-    }
+    const parsed = Object.assign({}, ...request.input.map(msg => JSON.parse(msg.content) as Record<string, unknown>)) as ExtractionPrompt;
+    prompts.push({ kind: "extract", prompt: parsed });
+    const value = await (responder.extract?.(parsed) ?? { expectations: [] });
     if (value instanceof Response) return value;
     return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(value) }] }] });
   } });

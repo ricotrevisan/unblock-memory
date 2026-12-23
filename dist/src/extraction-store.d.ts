@@ -138,7 +138,9 @@ export declare class ExtractionStore {
     close(): void;
     liveSince(): number;
     claim(scheduled: boolean, intervalMs: number): string | undefined;
-    renew(owner: string): void;
+    renew(owner: string, options?: {
+        busyTimeoutMs?: number;
+    }): void;
     release(owner: string): void;
     readCheckpoint(sessionId: string): (Checkpoint & {
         error: string | null;

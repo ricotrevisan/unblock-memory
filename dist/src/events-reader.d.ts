@@ -265,13 +265,13 @@ export declare function readOodaSessionEvents(input: OodaRead): Promise<Unavaila
         truncated?: boolean | undefined;
         text?: string | undefined;
         role: Role | "toolResult";
+        toolCallId?: string | undefined;
+        toolName?: string | undefined;
         toolCalls?: {
             toolName: string;
             args?: string;
             toolCallId?: string;
         }[] | undefined;
-        toolCallId?: string | undefined;
-        toolName?: string | undefined;
     }[];
     range: {
         fromSeq: number | null;

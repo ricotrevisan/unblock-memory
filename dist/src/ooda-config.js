@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { bundledSkills } from "./skill-proposals-store.js";
 import { DEFAULT_CORPORA, HOST_PROMPT_HOOK_TIMEOUT_MS, resolveConfig, WHISPERER_NAMES } from "./config.js";
 import { nonBlank, record } from "./guards.js";
 import { MEMORY_DATABASE } from "./memory-database.js";
@@ -9,7 +9,6 @@ import { legacySources } from "./qmd-legacy-import.js";
 import { conversationAudienceKey, directAudienceKey } from "./expectations-store.js";
 const lanes = ["user", "cron", "heartbeat", "subagent", "api", "cli"];
 const chatTypes = ["channel", "group", "direct", "internal"];
-const bundledSkills = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../skills" : "../../skills", import.meta.url));
 export function resolveOodaPath(value, base) {
     return resolve(base, value === "~" ? homedir() : value.startsWith("~/") ? join(homedir(), value.slice(2)) : value);
 }
@@ -60,12 +59,27 @@ function buildSessionScope(sessionRecall, getConversation) {
     const allowedChatTypes = allowedSet?.size === chatTypes.length ? undefined : allowedSet;
     const chatAllowed = (chatType) => !allowedChatTypes || allowedChatTypes.has(chatType);
     const hasOverrides = [...overrides.values()].some(scope => scope !== undefined && scope !== defaultScope);
-    return (callerId) => {
-        const caller = callerId && hasOverrides ? getConversation(callerId) : undefined;
-        const scope = (caller && overrides.get(caller.chatType)) || defaultScope;
-        if (scope === "all" && !allowedChatTypes)
+    const scopeForType = (type) => (type && overrides.get(type)) || defaultScope;
+    const unscoped = (scope) => scope === "all" && !allowedChatTypes;
+    // Ledger rows carry chat type but no OODA conversation id. Never pool an unknown type across scoped overrides.
+    const unscopedRecall = (type) => {
+        const known = chatTypes.find(value => value === type);
+        return (known !== undefined || !hasOverrides) && unscoped(scopeForType(known));
+    };
+    const scopeFor = (callerId) => {
+        const conversations = new Map();
+        const lookupConversation = (id) => {
+            if (conversations.has(id))
+                return conversations.get(id);
+            const found = getConversation(id);
+            conversations.set(id, found);
+            return found;
+        };
+        const caller = callerId && hasOverrides ? lookupConversation(callerId) : undefined;
+        const scope = scopeForType(caller ? caller.chatType : undefined);
+        if (unscoped(scope))
             return;
-        const origin = scope === "audience" && callerId ? caller ?? getConversation(callerId) : undefined;
+        const origin = scope === "audience" && callerId ? caller ?? lookupConversation(callerId) : undefined;
         const key = origin ? oodaConversationAudience(origin) : undefined;
         const sameThread = (id) => callerId !== undefined && id === callerId;
         return {
@@ -78,11 +92,12 @@ function buildSessionScope(sessionRecall, getConversation) {
                     return true;
                 if (key === undefined || !target.conversationId)
                     return false;
-                const conversation = getConversation(target.conversationId);
+                const conversation = lookupConversation(target.conversationId);
                 return !!conversation && key === oodaConversationAudience(conversation);
             },
         };
     };
+    return { scopeFor, unscopedRecall };
 }
 function sameFile(left, right) {
     if (resolve(left) === resolve(right))
@@ -113,7 +128,7 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
     }
     const base = dirname(host.configPath || ".");
     const legacyImport = parseLegacy(legacy, base);
-    const scopeFor = buildSessionScope(sessionRecall, id => host.transcripts.getConversation(id));
+    const { scopeFor, unscopedRecall } = buildSessionScope(sessionRecall, id => host.transcripts.getConversation(id));
     const configuredIndex = nonBlank(indexFile) ?? "qmd.sqlite";
     const stateDir = resolveStorePath(nonBlank(configuredState) ?? join(host.stateDir, "unblock-memory"), base, path => [join(path, MEMORY_DATABASE), ...(!isAbsolute(configuredIndex) && !configuredIndex.startsWith("~/") ? [resolve(path, configuredIndex)] : [])]
         .some(file => !!statSync(file, { throwIfNoEntry: false })?.isFile()));
@@ -151,6 +166,7 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
         ...full, corpora,
         analysis: withPaths(full.analysis, ["executable"]),
         decisionModel: withPaths(full.decisionModel, ["apiKeyFile"]),
+        extractionModel: withPaths(full.extractionModel, ["apiKeyFile"]),
         fleetCommons: withPaths(full.fleetCommons, ["apiKeyFile", "feedPath"]),
         steward: full.steward === undefined || steward ? {
             enabled: false, ...record(withPaths(steward, ["apiKeyFile"])),
@@ -176,5 +192,5 @@ export function resolveOodaConfig(host, raw = host.pluginConfig) {
     const intervalMs = typeof syncIntervalMs === "number" && Number.isSafeInteger(syncIntervalMs) && syncIntervalMs >= 0
         ? syncIntervalMs : (sessionCorpus?.syncIntervalMinutes ?? 0) * 60_000;
     return { env, config, lanes: [...new Set(configuredLanes)], intervalMs, wakeDeadlineMs,
-        syncRetry: { initialMs: syncRetryMs, maxMs: syncRetryMaxMs }, embeddings: embeddings !== false, legacyImport, scopeFor };
+        syncRetry: { initialMs: syncRetryMs, maxMs: syncRetryMaxMs }, embeddings: embeddings !== false, legacyImport, scopeFor, unscopedRecall };
 }

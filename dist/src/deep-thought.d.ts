@@ -7,7 +7,7 @@ import { type DeepThoughtStore } from "./deep-thought-store.js";
 import { type MemoryCandidateManager } from "./memory-search.js";
 import { getContext, type MemoryToolContext } from "./tool-context.js";
 import type { StewardConfig } from "./steward-config.js";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import type { StewardErrorCode, StewardRunner, StewardUsage } from "./steward-runner.js";
 /** The curator's final answer (wrapped by the runner's `submit_result` with a status). */
 export declare const DEEP_THOUGHT_RESULT_SCHEMA: Type.TObject<{
     answer: Type.TString;
@@ -90,6 +90,13 @@ type DeepThoughtPeopleSource = {
         readonly agentLessonMaxTtlMs?: number;
         listActivePeople(limit?: number, offset?: number, includeInactive?: boolean): PersonLike[];
         listIdentities(personId: string): IdentityLike[];
+        iterateScopedPeople?(origin: {
+            provider: string;
+            accountId: string;
+        }): Iterable<{
+            person: PersonLike;
+            identities: IdentityLike[];
+        }>;
         getVerifiedDossier(personId: string): {
             dossier: DossierLike;
             reviewedAt: string;
@@ -178,6 +185,7 @@ type DeepThoughtCaller = {
 };
 type DeepThoughtCitation = DeepThoughtResult["citations"][number];
 export type DeepThoughtOutcome = {
+    errorCode?: StewardErrorCode;
     status: "complete" | "incomplete" | "needs_decision" | "running" | "busy" | "timed_out" | "cancelled" | "failed" | "invalid_request" | "unavailable";
     jobId?: string;
     answer?: string;

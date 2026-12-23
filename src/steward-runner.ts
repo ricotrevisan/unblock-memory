@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import { Type, type TSchema } from "typebox";
 import { Value } from "typebox/value";
@@ -18,14 +19,26 @@ export type StewardToolDef<TParams = JsonObject> = { name: string; description: 
   execute: (params: TParams, signal: AbortSignal) => Promise<unknown> };
 type Prompt = { purpose: string; systemPrompt: string; userPrompt: string; model?: string;
   reasoning?: StewardConfig["reasoning"]; cachedPrefix?: string; promptCacheKey?: string; signal?: AbortSignal };
-export type StewardCompleteRequest<T> = Prompt & { schema: Schema; timeoutMs?: number; maxRetries?: number };
-type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" |
-  "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
+export type StewardCompleteRequest<_T = unknown> = Prompt & { schema: Schema; timeoutMs?: number; maxRetries?: number };
+export const STEWARD_ERROR_CODES = [
+  "aborted",
+  "timeout",
+  "gateway_timeout",
+  "lifecycle_reload",
+  "missing_credentials",
+  "auth_denied",
+  "context_overflow",
+  "transient_provider",
+  "invalid_output",
+  "budget_exhausted",
+  "provider_error",
+] as const;
+export type StewardErrorCode = (typeof STEWARD_ERROR_CODES)[number];
 type Backend = "host_llm" | "responses_api";
 type Failure = { ok: false; code: StewardErrorCode; error: string; retryable: boolean; usage: StewardUsage; backend?: Backend };
 export type StewardCompleteResult<T> = Failure | { ok: true; data: T; usage: StewardUsage; model?: string;
   backend: Backend };
-export type StewardRunRequest<T> = Prompt & { tools: readonly StewardToolDef[]; submitSchema: Schema; submitDescription?: string;
+export type StewardRunRequest<_T = unknown> = Prompt & { tools: readonly StewardToolDef[]; submitSchema: Schema; submitDescription?: string;
   /** Maximum investigation turns (`0` = unlimited). */
   maxTurns: number;
   /** Maximum tool calls (`0` = unlimited). */
@@ -191,6 +204,8 @@ async function readSseEnvelope(reader: ReadableStreamDefaultReader<Uint8Array>, 
   const decoder = new TextDecoder("utf-8");
   let retainedBytes = 0;
   let buffer = "";
+  let bufferBytes = 0;
+  let heldCr = false;
   let terminal: JsonObject | undefined;
   let streamError: JsonObject | undefined;
   const doneItems: JsonObject[] = [];
@@ -220,32 +235,40 @@ async function readSseEnvelope(reader: ReadableStreamDefaultReader<Uint8Array>, 
       streamError = record(event.error) ?? event;
     }
   };
-  const drain = (flush: boolean) => {
-    const holdCr = !flush && buffer.endsWith("\r");
-    const work = holdCr ? buffer.slice(0, -1) : buffer;
-    buffer = work.replace(/\r\n/gu, "\n").replace(/\r/gu, "\n") + (holdCr ? "\r" : "");
+  const drain = (chunk: string, flush: boolean) => {
+    const combined = (heldCr ? "\r" : "") + chunk;
+    heldCr = !flush && combined.endsWith("\r");
+    const piece = heldCr ? combined.slice(0, -1) : combined;
+    const normalized = piece.replace(/\r\n/gu, "\n").replace(/\r/gu, "\n");
+    const prevLen = buffer.length;
+    if (normalized) {
+      buffer += normalized;
+      bufferBytes += Buffer.byteLength(normalized, "utf8");
+    }
+    let scanFrom = Math.max(0, prevLen - 1);
     for (;;) {
-      const split = buffer.indexOf("\n\n");
+      const split = buffer.indexOf("\n\n", scanFrom);
       if (split === -1) break;
       const frame = buffer.slice(0, split);
       buffer = buffer.slice(split + 2);
+      bufferBytes -= Buffer.byteLength(frame, "utf8") + 2;
+      scanFrom = 0;
       consumeFrame(frame);
     }
     if (flush && buffer.trim()) {
       consumeFrame(buffer);
       buffer = "";
+      bufferBytes = 0;
     }
-    if (maxBytes > 0 && Buffer.byteLength(buffer, "utf8") > maxBytes) throw invalid("Provider response exceeds byte limit");
+    if (maxBytes > 0 && bufferBytes + (heldCr ? 1 : 0) > maxBytes) throw invalid("Provider response exceeds byte limit");
   };
   try {
     for (;;) {
       const { done, value } = await abortable(reader.read(), signal);
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      drain(false);
+      drain(decoder.decode(value, { stream: true }), false);
     }
-    buffer += decoder.decode();
-    drain(true);
+    drain(decoder.decode(), true);
   } finally {
     void reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -303,6 +326,17 @@ export function providerExceptionDetail(error: unknown): string {
   return parts.length ? parts.join(", ") : "Steward request failed";
 }
 
+const PROVIDER_WIDE_CODES = new Set<StewardErrorCode>([
+  "transient_provider", "gateway_timeout", "missing_credentials", "auth_denied", "lifecycle_reload",
+]);
+
+/** True when a completion failure indicates a provider/account outage rather than a single audience or prompt fault. */
+export function isProviderWideFailure(code: StewardErrorCode, detail?: string): boolean {
+  if (PROVIDER_WIDE_CODES.has(code)) return true;
+  return code === "provider_error" && typeof detail === "string" &&
+    /(?:server_is_overloaded|rate_limit(?:_exceeded)?|too_many_requests|overloaded)/iu.test(detail);
+}
+
 function providerFault(response: Response, body?: JsonObject) {
   const err = record(body?.error) ?? body;
   // Inspect classification only; upstream bodies may contain prompts or credentials.
@@ -320,7 +354,7 @@ function providerFault(response: Response, body?: JsonObject) {
   // item-scoped callers (e.g. people-shadow) from mistaking a proxy outage for an item fault.
   if ([408, 504, 524].includes(response.status)) return new Fault("gateway_timeout", diagnostic);
   const inStreamTransient = typeof code === "string" &&
-    /^(?:server_error|rate_limit_exceeded|turn_rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|bad_gateway|upstream_error|upstream_unavailable|proxy_network_unavailable|preferred_account_unavailable|model_source_error|model_source_unreachable)$/iu.test(code);
+    /^(?:server_error|server_is_overloaded|rate_limit_exceeded|turn_rate_limit_exceeded|overloaded|service_unavailable|internal_error|too_many_requests|bad_gateway|upstream_error|upstream_unavailable|proxy_network_unavailable|preferred_account_unavailable|model_source_error|model_source_unreachable)$/iu.test(code);
   if (response.status !== 400 && ([429, 500, 502, 503, 520, 521, 522, 523].includes(response.status) ||
     inStreamTransient || /stream_incomplete|upstream.*clos(?:ed|ing)|stream.*closed/i.test(detail))) {
     return new Fault("transient_provider", diagnostic, retryAfter(response.headers.get("retry-after")));
@@ -329,7 +363,8 @@ function providerFault(response: Response, body?: JsonObject) {
   if (body?.status !== undefined && body.status !== "completed") return invalid("Provider response did not complete");
 }
 
-async function post(deps: Deps, a: Attempt, token: string, body: string, beforeSend?: () => void, promptCacheKey?: string) {
+async function post(deps: Deps, a: Attempt, token: string, body: string, beforeSend?: () => void, promptCacheKey?: string,
+  transientBudget?: { remaining: number }) {
   const { stream, maxTransientRetries, retryBaseMs, maxResponseBytes } = deps.config.provider;
   const sessionId = promptCacheKey?.trim();
   for (let retry = 0; ; retry++) {
@@ -360,7 +395,9 @@ async function post(deps: Deps, a: Attempt, token: string, body: string, beforeS
       a.check();
       const fault = error instanceof Fault ? error : (response && providerFault(response)) ??
         new Fault("transient_provider", providerExceptionDetail(error));
-      if (fault.code !== "transient_provider" || retry >= maxTransientRetries) throw fault;
+      const allowed = transientBudget ? transientBudget.remaining > 0 : retry < maxTransientRetries;
+      if (fault.code !== "transient_provider" || !allowed) throw fault;
+      if (transientBudget) transientBudget.remaining--;
       const backoff = retryBaseMs ? (1 + Math.random()) * retryBaseMs * 2 ** retry : 0;
       const wait = Math.max(fault.retryAfterMs, backoff);
       if (wait >= a.deadline - performance.now()) throw fault;
@@ -404,6 +441,8 @@ export function createStewardRunner(deps: Deps): StewardRunner {
         const prompt = redactRunnerText(req.userPrompt, token);
         const maxSchemaRetries = req.maxRetries ?? deps.config.provider.maxSchemaRetries;
         if (!Number.isSafeInteger(maxSchemaRetries) || maxSchemaRetries < 0) throw budget("maxSchemaRetries");
+        // Share the transient retry allowance across all schema passes so transient × schema retries never multiply.
+        const transientBudget = { remaining: deps.config.provider.maxTransientRetries };
         for (let pass = 0; ; pass++) {
           a.check();
           const userPrompt = pass > 0
@@ -438,7 +477,7 @@ export function createStewardRunner(deps: Deps): StewardRunner {
             const reply = await post(deps, a, token!, JSON.stringify({ ...baseRequest(req, deps.config),
               input: [...(prefix ? [{ role: "user", content: prefix }] : []), { role: "user", content: userPrompt }],
               text: { format: { type: "json_schema", name: "steward_output", schema: wireSchema, strict: true } } }),
-              undefined, req.promptCacheKey);
+              undefined, req.promptCacheKey, transientBudget);
             text = reply.output.filter(i => i.type === "message" && Array.isArray(i.content))
               .flatMap(i => i.content).map(record).filter(i => i?.type === "output_text" && typeof i.text === "string").map(i => i!.text).join("");
             model = reply.model;
@@ -497,21 +536,26 @@ async function run<T>(deps: Deps, req: StewardRunRequest<T>): Promise<StewardRun
     const tools = [...req.tools.map(({ name, description, parameters }) =>
       ({ type: "function", name, description, parameters: toStrictJsonSchema(parameters), strict: true })), submitTool];
     const token = activeToken = await credential(deps, a);
+    // Keep one opaque cache/session affinity key across all turns of a multi-turn investigation.
+    const promptCacheKey = req.promptCacheKey?.trim() || `steward-run:${randomUUID()}`;
+    const runReq = { ...req, promptCacheKey };
     const input: JsonObject[] = [
       ...(req.cachedPrefix ? [{ role: "user", content: redactRunnerText(req.cachedPrefix, token) }] : []),
       { role: "user", content: redactRunnerText(req.userPrompt, token) },
     ];
     const seen = new Set<string>();
+    const priorToolOutputs = new Map<string, string>();
+    const DUPLICATE_TOOL_NOTICE = "Already retrieved earlier in this investigation with identical arguments (see prior tool output above); do not repeat this call.";
     let model: string | undefined;
 
     /** One model turn. When `maxInputTokens > 0`, it bounds each request body; transient retries resend it uncharged. */
     const send = async (options: { forced: boolean; only?: JsonObject[] }) => {
       a.check();
-      const body = JSON.stringify({ ...baseRequest(req, deps.config), tools: options.only ?? tools, input,
+      const body = JSON.stringify({ ...baseRequest(runReq, deps.config), tools: options.only ?? tools, input,
         include: ["reasoning.encrypted_content"], ...(options.forced ? { tool_choice: { type: "function", name: SUBMIT } } : {}) });
       if (maxInput > 0 && o200kTokenCount(body) > maxInput) throw budget("maxInputTokens");
       let dispatched = false;
-      const reply = await post(deps, a, token, body, () => { if (!dispatched) { dispatched = true; turns++; } }, req.promptCacheKey);
+      const reply = await post(deps, a, token, body, () => { if (!dispatched) { dispatched = true; turns++; } }, promptCacheKey);
       model = reply.model ?? model;
       // Replay whole output first, including encrypted reasoning; then append one output per call.
       for (const item of reply.output) input.push(item);
@@ -536,6 +580,13 @@ async function run<T>(deps: Deps, req: StewardRunRequest<T>): Promise<StewardRun
       return { ok: true as const, status, data, summary, turns, toolCalls, model, usage: a.receipt() };
     };
 
+    /** Deterministic key for identical tool invocations within one investigation. */
+    const stableKey = (value: unknown): string => {
+      if (value === null || typeof value !== "object") return JSON.stringify(value);
+      if (Array.isArray(value)) return `[${value.map(stableKey).join(",")}]`;
+      return `{${Object.keys(value as Record<string, unknown>).sort().map(k => `${JSON.stringify(k)}:${stableKey((value as Record<string, unknown>)[k])}`).join(",")}}`;
+    };
+
     /** Run one non-submit tool call. A tool fault becomes an error output for the model, never a failed run. */
     const executeToolCall = async ({ name, id, args }: { name: string; id: string; args: unknown }) => {
       a.check();
@@ -547,13 +598,24 @@ async function run<T>(deps: Deps, req: StewardRunRequest<T>): Promise<StewardRun
       if (!tool) output = "Error: unknown tool.";
       else if (!isRecord(decoded) || !conforms(tool.parameters, decoded)) output = "Error: invalid tool arguments.";
       else {
-        try {
-          const result = await abortable(tool.execute(decoded, a.signal), a.signal);
-          output = toolText(result, token, maxChars);
+        const callKey = `${name}\0${stableKey(decoded)}`;
+        const cached = priorToolOutputs.get(callKey);
+        if (cached !== undefined) {
+          output = cached.length > DUPLICATE_TOOL_NOTICE.length ? DUPLICATE_TOOL_NOTICE : cached;
           ok = true;
-        } catch {
-          a.check();
-          output = "Error: tool execution failed.";
+        } else {
+          try {
+            const result = await abortable(tool.execute(decoded, a.signal), a.signal);
+            output = toolText(result, token, maxChars);
+            // Do not cache soft-failure / state-dependent tool results (e.g. `not_found` before a path is discovered).
+            const softFailure = isRecord(result) && (result.ok === false || result.error !== undefined ||
+              (typeof result.status === "string" && result.status !== "ok"));
+            if (!softFailure) priorToolOutputs.set(callKey, output);
+            ok = true;
+          } catch {
+            a.check();
+            output = "Error: tool execution failed.";
+          }
         }
       }
       return { name, id, ok, elapsedMs: performance.now() - start, output: maxChars > 0 ? output.slice(0, maxChars) : output };

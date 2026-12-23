@@ -3,7 +3,11 @@ import { isAbsolute } from "node:path";
 import { isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import {
+  DEFAULT_DECISIONS_ENDPOINT,
+  DEFAULT_DECISIONS_MODEL,
+  deriveExtractionsEndpoint,
   resolveDecisionConfig,
+  validateDecisionEndpoint,
 } from "@unblocklabs/decisions";
 import { resolveExtraction, type ExtractionConfig } from "./extraction-config.js";
 import { resolveFleetCommonsConfig, type FleetCommonsConfig } from "./fleet-commons.js";
@@ -14,6 +18,7 @@ import { resolveInsideOut, type InsideOutConfig } from "./inside-out-config.js";
 import { resolveSafetyWhisperer, type SafetyWhispererConfig } from "./safety-config.js";
 import { resolveMyTurn, type MyTurnConfig } from "./my-turn.js";
 import type { RecallLedgerConfig } from "./recall-ledger.js";
+import type { QmdMaintenanceConfig } from "./manager.js";
 import { resolveStewardConfig, type StewardConfig } from "./steward-config.js";
 import { SYNTHETIC_INPUT_FAMILIES, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { EXPECTATIONS_WHISPERER_DEFAULTS, type ExpectationsWhispererConfig } from "./expectations-whisperer.js";
@@ -73,6 +78,14 @@ export type DecisionModelPluginConfig = {
   timeoutMs: number;
 };
 
+export type ExtractionModelPluginConfig = {
+  endpoint?: string;
+  model?: string;
+  apiKey?: string;
+  apiKeyFile?: string;
+  timeoutMs?: number;
+};
+
 export const HOST_PROMPT_HOOK_TIMEOUT_MS = 15_000;
 export const WHISPERER_NAMES = ["memory", "skill", "people", "myTurn", "expectations", "safety"] as const;
 export type WhispererName = (typeof WHISPERER_NAMES)[number];
@@ -108,6 +121,7 @@ export type UnblockMemoryConfig = {
   syntheticInput?: SyntheticInputFilterConfig;
   analysis: { executable?: string };
   decisionModel: DecisionModelPluginConfig;
+  extractionModel?: ExtractionModelPluginConfig;
   qualityAudit: { enabled: boolean; corpora: readonly string[]; minNoise: number };
   evidenceReview: { enabled: boolean; corpora: readonly string[] };
   responseAudit: ResponseAuditConfig;
@@ -116,8 +130,13 @@ export type UnblockMemoryConfig = {
   people: {
     enabled: boolean;
     whisperer: { enabled: boolean; maxChars: number; siblingChatTypes: readonly ChatType[] };
-    slackDirectory?: { maxEntriesPerRun: number };
-    todos: { maxOpen: number };
+    slackDirectory?: { maxEntriesPerRun: number; autoSyncIntervalMinutes: number; autoSyncMaxEntriesPerRun: number };
+    todos: {
+      maxOpen: number;
+      autoResolve: boolean;
+      incompleteIdentityExpireMinutes: number;
+      softDeleteReviewExpireMinutes: number;
+    };
     learning: PeopleLearningConfig;
   };
   skillWhisperer: Partial<typeof SKILL_LIMITS> & {
@@ -175,7 +194,11 @@ export type UnblockMemoryConfig = {
   /** On by default: open commitments, blockers and todos from the `expectations` table (read-only, zero model cost). */
   expectationsWhisperer: ExpectationsWhispererConfig;
   whispererTriggers: WhispererTriggersConfig;
+  /** Optional aggregate character cap across all `<unblock_memory>` whisperer sections (`0` = unlimited). */
+  whispererMaxInjectedChars: number;
   recallLedger: RecallLedgerConfig;
+  /** QMD index purge maintenance (FTS optimize coalescing, VACUUM policy); never weakens what a purge erases. */
+  qmdMaintenance: QmdMaintenanceConfig;
   /** Off unless configured: `deep_thought` curator and People shadow adjudication. */
   steward: StewardConfig;
 };
@@ -183,8 +206,17 @@ export type UnblockMemoryConfig = {
 export const DEFAULT_PEOPLE_CONFIG: UnblockMemoryConfig["people"] = {
   enabled: false,
   whisperer: { enabled: false, maxChars: DEFAULTS.people.defaultWhispererMaxChars, siblingChatTypes: ["direct"] },
-  slackDirectory: { maxEntriesPerRun: DEFAULTS.people.slackMaxEntriesPerRun },
-  todos: { maxOpen: DEFAULTS.people.defaultTodosMaxOpen },
+  slackDirectory: {
+    maxEntriesPerRun: DEFAULTS.people.slackMaxEntriesPerRun,
+    autoSyncIntervalMinutes: DEFAULTS.people.slackAutoSyncIntervalMinutes,
+    autoSyncMaxEntriesPerRun: DEFAULTS.people.slackAutoSyncMaxEntriesPerRun,
+  },
+  todos: {
+    maxOpen: DEFAULTS.people.defaultTodosMaxOpen,
+    autoResolve: DEFAULTS.people.todosAutoResolve,
+    incompleteIdentityExpireMinutes: DEFAULTS.people.todosIncompleteIdentityExpireMinutes,
+    softDeleteReviewExpireMinutes: DEFAULTS.people.todosSoftDeleteReviewExpireMinutes,
+  },
   learning: DEFAULT_LEARNING,
 };
 
@@ -252,6 +284,73 @@ function resolveDecisionModel(value: unknown): DecisionModelPluginConfig {
     ...(resolved.apiKeyFile ? { apiKeyFile: resolved.apiKeyFile } : {}),
     timeoutMs: resolved.timeoutMs,
   };
+}
+
+const DEFAULT_EXTRACTIONS_ENDPOINT = deriveExtractionsEndpoint(DEFAULT_DECISIONS_ENDPOINT)!;
+
+function resolveExtractionModel(
+  value: unknown,
+  decisionModel: DecisionModelPluginConfig,
+): ExtractionModelPluginConfig | undefined {
+  const label = "extractionModel";
+  if (value === undefined) return undefined;
+  const config = checkedConfig(value, ["endpoint", "model", "apiKey", "apiKeyFile", "timeoutMs"], label);
+  const out: ExtractionModelPluginConfig = {};
+
+  if (config.endpoint !== undefined) {
+    let validated: string;
+    try {
+      validated = validateDecisionEndpoint(config.endpoint, "endpoint");
+    } catch (error) {
+      throw new Error(`unblock-memory ${label}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const trimmedPath = new URL(validated).pathname.replace(/\/+$/u, "");
+    if (trimmedPath.endsWith("/systemone")) {
+      throw new Error(`unblock-memory ${label}: endpoint cannot use legacy /systemone path`);
+    }
+    out.endpoint = trimmedPath.endsWith("/decisions") ? deriveExtractionsEndpoint(validated)! : validated;
+  }
+
+  if (config.model !== undefined) {
+    if (typeof config.model !== "string" || !config.model.trim()) {
+      throw new Error(`unblock-memory ${label}: model must be a non-empty string`);
+    }
+    out.model = config.model.trim();
+  }
+
+  for (const field of ["apiKey", "apiKeyFile"] as const) {
+    const raw = config[field];
+    if (raw !== undefined && (typeof raw !== "string" || !raw.trim())) {
+      throw new Error(`unblock-memory ${label}: ${field} must be a non-empty string`);
+    }
+  }
+  const apiKey = typeof config.apiKey === "string" ? config.apiKey.trim() : undefined;
+  const apiKeyFile = typeof config.apiKeyFile === "string" ? config.apiKeyFile.trim() : undefined;
+  if (apiKey && /\s/u.test(apiKey)) {
+    throw new Error(`unblock-memory ${label}: apiKey must not contain whitespace`);
+  }
+  if (apiKey && apiKeyFile) {
+    throw new Error(`unblock-memory ${label}: accepts apiKey or apiKeyFile, not both`);
+  }
+  if (apiKeyFile && !isAbsolute(apiKeyFile)) {
+    throw new Error(`unblock-memory ${label}: apiKeyFile must be an absolute path`);
+  }
+  if (apiKey) out.apiKey = apiKey;
+  if (apiKeyFile) out.apiKeyFile = apiKeyFile;
+
+  if (config.timeoutMs !== undefined) {
+    out.timeoutMs = integer(config.timeoutMs, decisionModel.timeoutMs, `${label}.timeoutMs`, 1, 60_000);
+  }
+
+  const effectiveEndpoint = out.endpoint ?? deriveExtractionsEndpoint(decisionModel.endpoint);
+  const effectiveModel = out.model ?? decisionModel.model;
+  if (effectiveEndpoint === DEFAULT_EXTRACTIONS_ENDPOINT && effectiveModel.startsWith(`${DEFAULT_DECISIONS_MODEL}-`)) {
+    throw new Error(
+      `unblock-memory ${label}: model must use the alias "${DEFAULT_DECISIONS_MODEL}" for ${DEFAULT_EXTRACTIONS_ENDPOINT}`,
+    );
+  }
+
+  return Object.keys(out).length ? out : undefined;
 }
 
 const DEFAULT_RECIPE_HASH = "default";
@@ -657,6 +756,27 @@ function resolveRecallLedger(value: unknown): RecallLedgerConfig {
     maxBusyRetries: integer(config.maxBusyRetries, DEFAULTS.recallLedger.maxBusyRetries, "recallLedger.maxBusyRetries", 0) };
 }
 
+function resolveQmdMaintenance(value: unknown): QmdMaintenanceConfig {
+  const defaults = DEFAULTS.qmdMaintenance;
+  const config = checkedConfig(value === undefined ? {} : value, Object.keys(defaults), "qmdMaintenance");
+  const ratio = config.vacuumMinFreelistRatio ?? defaults.vacuumMinFreelistRatio;
+  return {
+    // `0` = optimize on every strict append, as before coalescing.
+    supersededOptimizeIntervalMs: integer(config.supersededOptimizeIntervalMs, defaults.supersededOptimizeIntervalMs,
+      "qmdMaintenance.supersededOptimizeIntervalMs"),
+    // `0` = never VACUUM for freelist bloat alone (debt that owes a VACUUM still gets one).
+    vacuumMinFreelistRatio: probability(ratio, "unblock-memory qmdMaintenance.vacuumMinFreelistRatio"),
+    // `0` = no cooldown between freelist VACUUMs.
+    vacuumCooldownMs: integer(config.vacuumCooldownMs, defaults.vacuumCooldownMs, "qmdMaintenance.vacuumCooldownMs"),
+    // `0` = return every free page on each withdrawal.
+    incrementalVacuumPages: integer(config.incrementalVacuumPages, defaults.incrementalVacuumPages,
+      "qmdMaintenance.incrementalVacuumPages"),
+    // `0` = close() waits for a deferred FTS optimize to finish.
+    shutdownFlushTimeoutMs: integer(config.shutdownFlushTimeoutMs, defaults.shutdownFlushTimeoutMs,
+      "qmdMaintenance.shutdownFlushTimeoutMs", 0, MAX_TIMEOUT_MS),
+  };
+}
+
 function resolveChatTypes(value: unknown, ooda: boolean, field: string): ChatType[] {
   const allowed = ooda ? OODA_CHAT_TYPES : CHAT_TYPES;
   const isChatType = (type: unknown): type is ChatType => allowed.some(valid => valid === type);
@@ -672,9 +792,10 @@ function resolvePeople(value: unknown, ooda: boolean): UnblockMemoryConfig["peop
   const enabled = boolean(people.enabled, false, "unblock-memory people.enabled");
   const whispererRecord = checkedConfig(people.whisperer ?? {}, ["enabled", "maxChars", "siblingChatTypes"], "people.whisperer");
   const whispererEnabled = boolean(whispererRecord.enabled, false, "unblock-memory people.whisperer.enabled");
-  const todosRecord = checkedConfig(people.todos ?? {}, ["maxOpen"], "people.todos");
+  const todosRecord = checkedConfig(people.todos ?? {},
+    ["maxOpen", "autoResolve", "incompleteIdentityExpireMinutes", "softDeleteReviewExpireMinutes"], "people.todos");
   const directory = checkedConfig(people.slackDirectory === undefined ? {} : people.slackDirectory,
-    ["maxEntriesPerRun"], "people.slackDirectory");
+    ["maxEntriesPerRun", "autoSyncIntervalMinutes", "autoSyncMaxEntriesPerRun"], "people.slackDirectory");
 
   return {
     enabled,
@@ -688,9 +809,26 @@ function resolvePeople(value: unknown, ooda: boolean): UnblockMemoryConfig["peop
     },
     todos: {
       maxOpen: integer(todosRecord.maxOpen, DEFAULT_PEOPLE_CONFIG.todos.maxOpen, "people.todos.maxOpen"),
+      autoResolve: boolean(todosRecord.autoResolve, DEFAULT_PEOPLE_CONFIG.todos.autoResolve, "unblock-memory people.todos.autoResolve"),
+      incompleteIdentityExpireMinutes: integer(
+        todosRecord.incompleteIdentityExpireMinutes,
+        DEFAULT_PEOPLE_CONFIG.todos.incompleteIdentityExpireMinutes,
+        "people.todos.incompleteIdentityExpireMinutes",
+      ),
+      softDeleteReviewExpireMinutes: integer(
+        todosRecord.softDeleteReviewExpireMinutes,
+        DEFAULT_PEOPLE_CONFIG.todos.softDeleteReviewExpireMinutes,
+        "people.todos.softDeleteReviewExpireMinutes",
+      ),
     },
-    slackDirectory: { maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun,
-      "people.slackDirectory.maxEntriesPerRun") },
+    slackDirectory: {
+      maxEntriesPerRun: integer(directory.maxEntriesPerRun, DEFAULTS.people.slackMaxEntriesPerRun,
+        "people.slackDirectory.maxEntriesPerRun"),
+      autoSyncIntervalMinutes: integer(directory.autoSyncIntervalMinutes, DEFAULTS.people.slackAutoSyncIntervalMinutes,
+        "people.slackDirectory.autoSyncIntervalMinutes"),
+      autoSyncMaxEntriesPerRun: integer(directory.autoSyncMaxEntriesPerRun, DEFAULTS.people.slackAutoSyncMaxEntriesPerRun,
+        "people.slackDirectory.autoSyncMaxEntriesPerRun"),
+    },
   };
 }
 
@@ -712,7 +850,7 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
   if (value === undefined || value === null) value = {};
   const config = checkedConfig(
     value,
-    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "syntheticInput"],
+    ["corpora", "eventsTools", "retrieval", "keepEmbeddingModelWarm", "disablePlanCompletionCheck", "analysis", "people", "peoplePrimer", "skillWhisperer", "memoryWhisperer", "safetyWhisperer", "expectationsWhisperer", "myTurn", "decisionModel", "extractionModel", "qualityAudit", "evidenceReview", "responseAudit", "insideOut", "extraction", "fleetCommons", "recallLedger", "steward", "whispererTriggers", "whispererMaxInjectedChars", "syntheticInput", "qmdMaintenance"],
     "config",
   );
   const corpora = resolveCorpora(config.corpora, host === "ooda");
@@ -753,6 +891,8 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
   if (fleetCommons.enabled && corpora.some(corpus => corpus.name === "fleet")) {
     throw new Error("unblock-memory fleetCommons reserves the derived corpus name fleet");
   }
+  const decisionModel = resolveDecisionModel(config.decisionModel);
+  const extractionModel = resolveExtractionModel(config.extractionModel, decisionModel);
   return { corpora, eventsTools: resolveEventsTools(config.eventsTools, corpora, host === "ooda"), retrieval,
     keepEmbeddingModelWarm, disablePlanCompletionCheck, analysis: analysisConfig, people, peoplePrimer, skillWhisperer,
     syntheticInput: resolveSyntheticInput(config.syntheticInput),
@@ -767,7 +907,10 @@ export function resolveConfig(value: unknown, host: "openclaw" | "ooda" = "openc
     safetyWhisperer: resolveSafetyWhisperer(config.safetyWhisperer),
     expectationsWhisperer: resolveExpectationsWhisperer(config.expectationsWhisperer),
     whispererTriggers: resolveWhispererTriggers(config.whispererTriggers),
+    whispererMaxInjectedChars: integer(config.whispererMaxInjectedChars, 0, "whispererMaxInjectedChars", 0),
     recallLedger: resolveRecallLedger(config.recallLedger),
+    qmdMaintenance: resolveQmdMaintenance(config.qmdMaintenance),
     steward: resolveStewardConfig(config.steward),
-    decisionModel: resolveDecisionModel(config.decisionModel) };
+    decisionModel,
+    ...(extractionModel ? { extractionModel } : {}) };
 }

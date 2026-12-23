@@ -336,7 +336,7 @@ test("a session sync verifies and clears persisted purge debt", async (t) => {
 const tombstones = (store: QMDStore) =>
   Number((store.internal.db.prepare("SELECT COUNT(*) n FROM documents WHERE active = 0").get() as { n: number }).n);
 
-test("an inactive tombstone escalates any purge to removed and blocks certification until it is gone", async (t) => {
+test("an inactive tombstone escalates any purge to a withdrawal and blocks certification until it is gone", async (t) => {
   const { store } = await deletedFixture(t, "tombstoneescalationmarker");
   try {
     assert.ok(tombstones(store) > 0, "the deleted file left an inactive tombstone");
@@ -358,29 +358,32 @@ test("an inactive tombstone escalates any purge to removed and blocks certificat
       Pick<QMDStore, "internal">;
     recordPurgeDebt(memory.internal.db, "superseded");
     await assert.rejects(purgeWithDebt(stuck, "superseded"), /inactive_documents_remain/u);
-    assert.equal(readPurgeDebt(memory.internal.db)?.mode, "removed", "debt kept and escalated while the tombstone exists");
+    // No removal debt explains this tombstone (unknown provenance): it owes the full VACUUM.
+    assert.equal(readPurgeDebt(memory.internal.db)?.mode, "vacuum", "debt kept and escalated while the tombstone exists");
   } finally {
     await memory.close();
   }
 });
 
-test("pre-existing removed debt whose retry deletes 0 rows still compacts FTS and VACUUMs", async () => {
-  const store = await createStore({ dbPath: ":memory:", config: { collections: {} } });
-  try {
-    const calls: string[] = [];
-    const db = store.internal.db;
-    const internal = Object.assign(Object.create(store.internal), {
-      db: Object.assign(Object.create(db), {
-        exec: (sql: string) => { if (/optimize/u.test(sql)) calls.push("optimize"); return db.exec(sql); },
-      }),
-      vacuumDatabase: () => { calls.push("vacuum"); },
-    });
-    recordPurgeDebt(db, "removed");
-    assert.equal(await purgeWithDebt({ internal }, "superseded"), 0);
-    assert.deepEqual(calls, ["optimize", "vacuum"]);
-    assert.equal(readPurgeDebt(db), undefined);
-  } finally {
-    await store.close();
+test("pre-existing debt whose retry deletes 0 rows still compacts FTS; only vacuum debt VACUUMs", async () => {
+  for (const [mode, expected] of [["removed", ["optimize"]], ["vacuum", ["optimize", "vacuum"]]] as const) {
+    const store = await createStore({ dbPath: ":memory:", config: { collections: {} } });
+    try {
+      const calls: string[] = [];
+      const db = store.internal.db;
+      const internal = Object.assign(Object.create(store.internal), {
+        db: Object.assign(Object.create(db), {
+          exec: (sql: string) => { if (/optimize/u.test(sql)) calls.push("optimize"); return db.exec(sql); },
+        }),
+        vacuumDatabase: () => { calls.push("vacuum"); },
+      });
+      recordPurgeDebt(db, mode);
+      assert.equal(await purgeWithDebt({ internal }, "superseded"), 0);
+      assert.deepEqual(calls, expected, mode);
+      assert.equal(readPurgeDebt(db), undefined);
+    } finally {
+      await store.close();
+    }
   }
 });
 
@@ -457,6 +460,8 @@ test("per-mutation debt: Writer A's no-op releases only its own token, never Wri
   await writeFile(note, "zqxwriterbstale first body\n");
   const store = await createStore({ dbPath: join(root, "index.sqlite"), config: { collections: { memory: { path: sourceDir, pattern: "**/*.md" } } } });
   const { db } = store.internal;
+  // Production connections run `secure_delete` (without it every mutation owes `vacuum`, see the secure_delete tests).
+  db.exec("PRAGMA secure_delete = ON");
   try {
     await store.update();
     await writeFile(note, "writer b rewritten body\n");
@@ -477,14 +482,16 @@ test("per-mutation debt: Writer A's no-op releases only its own token, never Wri
   }
 });
 
-test("in-place edits skip VACUUM; a deletion whose settlement failed is purged once by the still-live PID", async t => {
+test("in-place edits and secure deletions skip VACUUM; a deletion whose settlement failed is purged once by the still-live PID", async t => {
   const root = await tempDir(t, "unblock-memory-file-purge-mode-");
   const note = join(root, "note.md");
   await writeFile(note, "zqxeditold original plaintext\n");
   const store = await createStore({ dbPath: ":memory:", config: { collections: { memory: { path: root, pattern: "*.md" } } } });
   try {
     const { db } = store.internal;
+    db.exec("PRAGMA secure_delete = ON");
     const vacuum = t.mock.method(store.internal, "vacuumDatabase");
+    const tombstonePurges = t.mock.method(store.internal, "deleteInactiveDocuments");
     await store.update();
     await writeFile(note, "zqxdeleted replacement plaintext\n");
     await updateOwingPurge(db, () => store.update());
@@ -501,7 +508,8 @@ test("in-place edits skip VACUUM; a deletion whose settlement failed is purged o
     db.exec("DROP TRIGGER fail_settlement");
     await purgeWithDebt(store, "superseded");
     await purgeWithDebt(store, "superseded");
-    assert.equal(vacuum.mock.callCount(), 1);
+    assert.equal(tombstonePurges.mock.callCount(), 1, "the recovered deletion is purged exactly once");
+    assert.equal(vacuum.mock.callCount(), 0, "a secure deletion needs no VACUUM");
     assert.equal(residue("zqxdeleted"), undefined);
     assert.equal(readPurgeDebt(db), undefined);
   } finally { await store.close(); }
@@ -766,7 +774,7 @@ function leaveFreePages(db: QMDStore["internal"]["db"]): number {
 const freePages = (db: QMDStore["internal"]["db"]) =>
   Number((db.prepare("PRAGMA freelist_count").get() as { freelist_count: number }).freelist_count);
 
-test("an upsert-only projected sync settles to the superseded purge (no VACUUM); a withdrawal still VACUUMs", async (t) => {
+test("an upsert-only projected sync settles to the superseded purge; a secure withdrawal skips VACUUM; secure_delete OFF VACUUMs", async (t) => {
   const marker = "zqxsupersededupsert";
   const { qmd, db, sync, residue, record } = await extractedFixture(t, marker);
   const store = { internal: qmd.internal, syncProjectedCollection: sync };
@@ -784,12 +792,14 @@ test("an upsert-only projected sync settles to the superseded purge (no VACUUM);
     assert.equal(residue(), 0, "the superseded body's FTS tokens are still erased");
     assert.ok(freePages(db) > 0, "the upsert did not VACUUM the database");
     assert.equal(await markerIn(qmd.internal.dbPath, marker), false, "the superseded body is gone from the file and its WAL");
-    // A real withdrawal keeps the full `removed` erasure.
+    // A real withdrawal keeps the full `removed` erasure, which under `secure_delete` needs no VACUUM.
     leaveFreePages(db);
     const withdrawn = await syncExtractedIndex(store, []);
     assert.equal(withdrawn.retracted, 1);
     assert.equal(readPurgeDebt(db), undefined);
-    assert.equal(freePages(db), 0, "the withdrawal VACUUMed the database");
+    assert.ok(freePages(db) > 0, "the secure withdrawal did not VACUUM the database");
+    assert.equal(residue(), 0);
+    assert.equal(await markerIn(qmd.internal.dbPath, "reschedul"), false, "the withdrawn body is gone from the file and its WAL");
     // Without `secure_delete`, freed FTS pages could keep the old plaintext in the freelist: a rewrite keeps the VACUUM.
     db.exec("PRAGMA secure_delete = OFF");
     await syncExtractedIndex(store, [record]);
@@ -802,10 +812,10 @@ test("an upsert-only projected sync settles to the superseded purge (no VACUUM);
   }
 });
 
-test("a session reconcile that changes nothing owes no purge; one that only rewrites owes no VACUUM", async (t) => {
+test("a session reconcile that changes nothing owes no purge; rewrites and secure withdrawals owe no VACUUM", async (t) => {
   const { backing, manager } = await sessionFixture(t);
   const { db } = backing.internal;
-  // The factory store skips `enableSecureDelete`; a native one has it, which lets a rewrite skip the VACUUM.
+  // The manager enables `secure_delete` on every store it mutates (factory ones too); this only makes it explicit.
   db.exec("PRAGMA secure_delete = ON");
   try {
     await manager.start();
@@ -834,7 +844,9 @@ test("a session reconcile that changes nothing owes no purge; one that only rewr
     const removed = await manager.syncSessions(true);
     assert.equal(removed.removed, 1);
     assert.equal(readPurgeDebt(db), undefined);
-    assert.equal(freePages(db), 0, "the withdrawal VACUUMed the database");
+    assert.ok(freePages(db) > 0, "the secure withdrawal did not VACUUM the database");
+    assert.equal(await markerIn(backing.dbPath, "Rewritten projection"), false,
+      "the withdrawn transcript is gone from the file and its WAL");
   } finally {
     await manager.close();
   }

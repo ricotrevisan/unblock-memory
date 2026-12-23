@@ -14,7 +14,7 @@ export declare function responseOutcome(result: ResponseJudgment & {
         measure: "choice_confidence" | "yes_probability";
         source: string;
     }[];
-    reasonStatus: "uncertain" | "classified";
+    reasonStatus: "classified" | "uncertain";
 } | {
     status: "acknowledged_success";
     basis: string[];

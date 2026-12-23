@@ -115,6 +115,8 @@ test("closes an unassigned QMD store when early schema setup fails and blocks re
   const closed: QMDStore["internal"]["db"][] = [];
   let failClose = false;
   t.mock.method(prototype, "close", function (this: QMDStore["internal"]["db"]) {
+    // Only store connections count: the pre-open FTS fingerprint read uses (and closes) a read-only handle.
+    if ((this as unknown as { readonly: boolean }).readonly) return close.call(this);
     closed.push(this);
     if (failClose) throw new Error("cleanup failed too");
     close.call(this);
@@ -2085,7 +2087,9 @@ test("file-backed cluster reads use a drained worker and match inline policy, cu
     storeFactory: async () => createManagerStore({ internal: f.store.internal }) });
   t.after(() => manager.close()); t.after(() => inline.close());
   await manager.probeEmbeddingAvailability(); await inline.probeEmbeddingAvailability();
-  const note = await f.insert("staging decision"), duplicate = await f.insert("another document");
+  const prefix = "📎\n".repeat(899);
+  const note = await f.insert(prefix + "staging decision"), duplicate = await f.insert(prefix + "another document");
+  f.db.prepare("UPDATE content_vectors SET pos=?, chunk_len=16 WHERE hash IN (?,?)").run(prefix.length, note.hash, duplicate.hash);
   const secret = await f.insert("private conversation", sessions.collection);
   const documentPath = "slack/channel/private.md";
   f.db.prepare("UPDATE documents SET path=? WHERE hash=?").run(documentPath, secret.hash);
@@ -2109,6 +2113,7 @@ test("file-backed cluster reads use a drained worker and match inline policy, cu
   assert.deepEqual(tasks.map(task => [task.type, task.path]).sort(), [
     ["ambiguous_event_time", note.path], ["exact_duplicate", duplicate.path],
   ]);
+  for (const task of tasks) assert.partialDeepStrictEqual(JSON.parse(task.detail!), { from: 900, to: 900 });
   manager.updateMaintenanceTask({ id: tasks.find(task => task.type === "ambiguous_event_time")!.id, status: "resolved",
     annotation: { scope: "chunk", eventTime: "2026-07-15T00:00:00.000Z", basis: "agent_verified", evidence: "deployment log" } });
   assert.equal((await manager.fetchCluster(params)).members?.[0]?.eventTime, "2026-07-15T00:00:00.000Z");
@@ -2124,6 +2129,55 @@ test("file-backed cluster reads use a drained worker and match inline policy, cu
   await spawnedWhileReading;
   await manager.close(); await interrupted;
   assert.equal(live.size, 0, "close waits for actual worker exit");
+});
+
+test("withClusterReader reuses one worker for its scope while overlapping outside fetchCluster calls succeed concurrently", async t => {
+  const f = await reviewFixture(t); t.after(f.close);
+  f.db.prepare("INSERT OR REPLACE INTO store_config(key,value) VALUES('embedding_chunk_strategy','semantic')").run();
+  const manager = new QmdMemoryManager({
+    dbPath: f.store.dbPath,
+    curationPath: f.curationPath,
+    workspaceDir: f.source.root,
+    sources: [f.source],
+  });
+  t.after(() => manager.close());
+  await manager.probeEmbeddingAvailability();
+  const note = await f.insert("cluster concurrency check");
+  const clusterId = f.cluster([note.hash]);
+  const params = { clusterId, sort: "date_asc" as const };
+  let spawned = 0;
+  const onWorker = () => { spawned++; };
+  process.on("worker", onWorker);
+  t.after(() => { process.off("worker", onWorker); });
+
+  // Inside one withClusterReader lease, sequential and overlapping calls share a single leased worker (serialized via FIFO queue).
+  await manager.withClusterReader(async () => {
+    const first = await manager.fetchCluster(params);
+    assert.deepEqual(first.members?.map(m => m.hash), [note.hash]);
+    const [a, b] = await Promise.all([manager.fetchCluster(params), manager.fetchCluster(params)]);
+    assert.deepEqual(a.members?.map(m => m.hash), [note.hash]);
+    assert.deepEqual(b.members?.map(m => m.hash), [note.hash]);
+  });
+  assert.equal(spawned, 1, "all calls within one withClusterReader scope must reuse one worker");
+
+  // Overlapping outside fetchCluster (outside the AsyncLocalStorage lease) must NOT collide with the active lease.
+  const defer = () => { let resolve!: () => void; const promise = new Promise<void>(r => { resolve = r; }); return { promise, resolve }; };
+  const leaseEntered = defer();
+  const releaseLease = defer();
+  const leasedRun = manager.withClusterReader(async () => {
+    const first = await manager.fetchCluster(params);
+    leaseEntered.resolve();
+    const duringOverlap = await manager.fetchCluster(params);
+    await releaseLease.promise;
+    return { first, duringOverlap };
+  });
+  await leaseEntered.promise;
+  const outsideDetail = await manager.fetchCluster(params);
+  releaseLease.resolve();
+  const { first, duringOverlap } = await leasedRun;
+  assert.deepEqual(outsideDetail.members?.map(m => m.hash), [note.hash]);
+  assert.deepEqual(first.members?.map(m => m.hash), [note.hash]);
+  assert.deepEqual(duringOverlap.members?.map(m => m.hash), [note.hash]);
 });
 
 test("queues duplicate proposals only for the fetched page and excludes sessions", async t => {
@@ -2184,7 +2238,7 @@ test("queues duplicate proposals only for the fetched page and excludes sessions
     const tasks = await manager.listMaintenanceTasks({ limit: 10 });
     assert.deepEqual(tasks.map((task) => task.path).sort(), ["also-duplicate.md", "duplicate.md"]);
     assert.ok(tasks.every((task) => task.type === "exact_duplicate"));
-    assert.match(tasks.find((task) => task.path === "duplicate.md")?.detail ?? "", /^12 exact duplicate occurrences/);
+    assert.equal(JSON.parse(tasks.find(task => task.path === "duplicate.md")!.detail!).occurrences, 12);
   } finally {
     await manager.close();
   }

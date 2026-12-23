@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/unblock-memory",
-  "version": "0.31.13",
+  "version": "0.32.2",
   "description": "Workspace-native memory for OpenClaw, powered by QMD",
   "type": "module",
   "license": "MIT",
@@ -63,15 +63,18 @@
     "plugin:inspect:runtime": "plugin-inspector check --config plugin-inspector.config.json --no-openclaw --runtime --real-sdk --allow-execute",
     "test:shard": "node scripts/ci-test-shard.mjs",
     "dist:check": "node scripts/check-dist-parity.mjs",
+    "lint:invariants": "node scripts/check-invariants.mjs",
+    "release": "node scripts/release.mjs",
     "release:check": "node scripts/check-release-version.mjs",
-    "preflight": "npm run knip && npm run build && npm run typecheck && UNBLOCK_MEMORY_PREBUILT_WORKERS=1 npm test && npm run plugin:inspect && npm run plugin:inspect:runtime && npm pack --dry-run"
+    "preflight": "npm run release:check && npm run knip && npm run build && npm run typecheck && npm run lint:invariants && npm run dist:check && UNBLOCK_MEMORY_PREBUILT_WORKERS=1 npm test && npm run plugin:inspect && npm run plugin:inspect:runtime && npm pack --dry-run"
   },
   "dependencies": {
     "@unblocklabs/decisions": "^0.1.3",
-    "@unblocklabs/qmd": "3.4.0",
+    "@unblocklabs/qmd": "3.4.3",
     "chokidar": "5.0.0",
     "js-tiktoken": "1.0.21",
     "picomatch": "^4.0.5",
+    "stdout-update": "4.0.1",
     "typebox": "1.3.6",
     "yaml": "2.9.0"
   },

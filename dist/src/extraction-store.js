@@ -2,7 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, requireRegularFile, tableExists } from "./memory-database.js";
+import { HOT_PATH_BUSY_TIMEOUT_MS, immediateTransaction, openMemoryDatabase, readTableColumns, readTransaction, requireRegularFile, tableExists, withBusyTimeout } from "./memory-database.js";
 import { jsonHash } from "./json-hash.js";
 const FUNNEL_RETENTION_DAYS = 90;
 const FUNNEL_RETENTION_MS = FUNNEL_RETENTION_DAYS * 24 * 60 * 60 * 1000;
@@ -160,14 +160,26 @@ function selectRecords(db, sessionId, paths, page) {
     const keys = recordKeys(paths);
     if (keys && !keys.length)
         return [];
-    return db.prepare(`SELECT m.*,s.metadata FROM extracted_memories m JOIN extraction_sessions s USING(session_id)
+    const rows = db.prepare(`SELECT m.*,s.metadata FROM extracted_memories m JOIN extraction_sessions s USING(session_id)
     WHERE status='active' ${sessionId === undefined ? "" : "AND session_id=?"}
     ${keys ? `AND (m.id,m.revision) IN (VALUES ${keys.map(() => "(?,?)").join(",")})` : ""}
     ${page?.after ? "AND (m.observed_at,m.id)>(?,?)" : ""}
     ORDER BY m.observed_at,m.id${page ? " LIMIT ?" : ""}`)
-        .all(...(sessionId === undefined ? [] : [sessionId]), ...(keys?.flat() ?? []), ...(page?.after ? [page.after.observedAt, page.after.id] : []), ...(page ? [page.limit] : []))
-        .map(r => ({ id: String(r.id), revision: Number(r.revision), text: String(r.text), sessionId: String(r.session_id),
-        observedAt: Number(r.observed_at), evidence: JSON.parse(String(r.evidence)), metadata: JSON.parse(String(r.metadata)), judgment: JSON.parse(String(r.judgment)) }));
+        .all(...(sessionId === undefined ? [] : [sessionId]), ...(keys?.flat() ?? []), ...(page?.after ? [page.after.observedAt, page.after.id] : []), ...(page ? [page.limit] : []));
+    const metadataBySession = new Map();
+    const parseMetadata = (sid, raw) => {
+        let parsed = metadataBySession.get(sid);
+        if (parsed === undefined) {
+            parsed = JSON.parse(String(raw));
+            metadataBySession.set(sid, parsed);
+        }
+        return parsed;
+    };
+    return rows.map(r => {
+        const sid = String(r.session_id);
+        return { id: String(r.id), revision: Number(r.revision), text: String(r.text), sessionId: sid,
+            observedAt: Number(r.observed_at), evidence: JSON.parse(String(r.evidence)), metadata: parseMetadata(sid, r.metadata), judgment: JSON.parse(String(r.judgment)) };
+    });
 }
 /**
  * Search hot path: one read-only connection, no DDL and no writable open. A store the worker never initialized
@@ -180,11 +192,24 @@ export function readExtractedKeys(path, options = {}) {
     const keys = recordKeys(options.paths);
     if (keys && !keys.length)
         return [];
-    return withReadOnly(path, options.busyTimeoutMs, [], db => !hasAnchorSchema(db) ? [] : db.prepare(`SELECT m.id,m.revision,s.metadata
-    FROM extracted_memories m JOIN extraction_sessions s USING(session_id) WHERE status='active'
-    ${keys ? "AND (m.id,m.revision) IN (SELECT value->>0, CAST(value->>1 AS INTEGER) FROM json_each(?))" : ""}
-    ORDER BY observed_at,id`).all(...(keys ? [JSON.stringify(keys)] : []))
-        .map(r => ({ id: String(r.id), revision: Number(r.revision), metadata: JSON.parse(String(r.metadata)) })));
+    return withReadOnly(path, options.busyTimeoutMs, [], db => {
+        if (!hasAnchorSchema(db))
+            return [];
+        const rows = db.prepare(`SELECT m.id,m.revision,m.session_id,s.metadata
+      FROM extracted_memories m JOIN extraction_sessions s USING(session_id) WHERE status='active'
+      ${keys ? "AND (m.id,m.revision) IN (SELECT value->>0, CAST(value->>1 AS INTEGER) FROM json_each(?))" : ""}
+      ORDER BY observed_at,id`).all(...(keys ? [JSON.stringify(keys)] : []));
+        const metadataBySession = new Map();
+        return rows.map(r => {
+            const sid = String(r.session_id);
+            let metadata = metadataBySession.get(sid);
+            if (metadata === undefined) {
+                metadata = JSON.parse(String(r.metadata));
+                metadataBySession.set(sid, metadata);
+            }
+            return { id: String(r.id), revision: Number(r.revision), metadata };
+        });
+    });
 }
 /** Constant-size identity of the active publication input, changed atomically with the facts. */
 export function readExtractedRevision(source) {
@@ -265,7 +290,7 @@ export class ExtractionStore {
         this.db = openMemoryDatabase(path);
         try {
             const version = this.db.prepare("SELECT version FROM memory_schema WHERE component='extraction'").get()?.version;
-            if (version !== undefined && version !== 1)
+            if (version !== undefined && version !== 1 && version !== 2)
                 throw new Error("Unsupported extraction schema");
             this.db.exec(`
       CREATE TABLE IF NOT EXISTS extraction_worker (
@@ -315,13 +340,19 @@ export class ExtractionStore {
         AND EXISTS (SELECT 1 FROM extracted_memories WHERE session_id=NEW.session_id AND status='active') BEGIN
         UPDATE extraction_fact_set SET revision=lower(hex(randomblob(16))) WHERE id=1;
       END;
-      INSERT OR IGNORE INTO memory_schema VALUES('extraction',1);
+      INSERT OR IGNORE INTO memory_schema VALUES('extraction',2);
     `);
-            if (!this.db.prepare("SELECT 1 FROM pragma_table_info('extraction_sessions') WHERE name='complete_revision'").get()) {
-                this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN complete_revision TEXT");
-            }
-            if (!this.db.prepare("SELECT 1 FROM pragma_table_info('extraction_sessions') WHERE name='policy_fingerprint'").get()) {
-                this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN policy_fingerprint TEXT");
+            const cols = readTableColumns(this.db, "extraction_sessions");
+            if (!cols.has("complete_revision") || !cols.has("policy_fingerprint")) {
+                immediateTransaction(this.db, () => {
+                    const current = readTableColumns(this.db, "extraction_sessions");
+                    if (!current.has("complete_revision")) {
+                        this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN complete_revision TEXT");
+                    }
+                    if (!current.has("policy_fingerprint")) {
+                        this.db.exec("ALTER TABLE extraction_sessions ADD COLUMN policy_fingerprint TEXT");
+                    }
+                });
             }
             if (!readTableColumns(this.db, "extraction_sessions").has("source_fences"))
                 immediateTransaction(this.db, () => {
@@ -334,6 +365,16 @@ export class ExtractionStore {
             WHERE EXISTS (SELECT 1 FROM extracted_memories WHERE session_id=extraction_sessions.session_id AND status='active');
           UPDATE extracted_memories SET status='withdrawn' WHERE status='active'`);
                 });
+            if (version === 1) {
+                immediateTransaction(this.db, () => {
+                    const current = this.db.prepare("SELECT version FROM memory_schema WHERE component='extraction'").get()?.version;
+                    if (current !== 1)
+                        return;
+                    // Projector v11 suppresses analysis-channel and raw pre-override drafts; clear legacy carry-over context only.
+                    this.db.exec("UPDATE extraction_sessions SET context='[]' WHERE context<>'[]'");
+                    this.db.prepare("UPDATE memory_schema SET version=2 WHERE component='extraction'").run();
+                });
+            }
             this.db.prepare("INSERT OR IGNORE INTO extraction_worker(id,live_since) VALUES(1,?)").run(Date.now());
         }
         catch (error) {
@@ -349,10 +390,12 @@ export class ExtractionStore {
       WHERE id=1 AND lease_until<? AND (?=0 OR next_run<=?)`).run(owner, now + DEFAULTS.extraction.leaseMs, now + intervalMs, now, Number(scheduled), now);
         return result.changes ? owner : undefined;
     }
-    renew(owner) {
+    renew(owner, options = {}) {
         const now = Date.now();
-        if (!this.db.prepare("UPDATE extraction_worker SET lease_until=? WHERE id=1 AND owner=? AND lease_until>=?")
-            .run(now + DEFAULTS.extraction.leaseMs, owner, now).changes)
+        const run = () => this.db.prepare("UPDATE extraction_worker SET lease_until=? WHERE id=1 AND owner=? AND lease_until>=?")
+            .run(now + DEFAULTS.extraction.leaseMs, owner, now).changes;
+        const changes = options.busyTimeoutMs === undefined ? run() : withBusyTimeout(this.db, options.busyTimeoutMs, run);
+        if (!changes)
             throw new ExtractionLeaseLostError();
     }
     release(owner) { this.db.prepare("UPDATE extraction_worker SET owner=NULL,lease_until=0 WHERE id=1 AND owner=?").run(owner); }

@@ -35,18 +35,19 @@ export function extractedHit(record, score) {
  * Single adapter for QMD's projected-collection API: no Markdown and no private SQL writes. The complete
  * published set replaces the collection atomically; retracted plaintext and vectors are cleaned up, then
  * the collection is embedded (incremental, and repairs interruptions between publication and embedding). Every sync owes
- * `removed` purge debt before it mutates; a withdrawal keeps it (FTS optimize + VACUUM), an upsert-only publish settles
- * to the `superseded` purge (FTS optimize, no VACUUM), and either is securely purged before this resolves.
+ * `removed` purge debt before it mutates; a withdrawal keeps it (FTS optimize under `secure_delete`, plus a full VACUUM
+ * only when the connection lacks `secure_delete`), an upsert-only publish settles to the `superseded` purge (FTS
+ * optimize, no VACUUM), and either is securely purged before this resolves.
  */
-export async function syncExtractedIndex(store, records, signal, embed = true) {
+export async function syncExtractedIndex(store, records, signal, embed = true, maintenance) {
     const documents = records.map(record => {
         const date = new Date(record.observedAt).toISOString();
         return { path: extractedPath(record), content: record.text, createdAt: date, modifiedAt: date };
     });
-    return syncProjectedOwingPurge(store, EXTRACTED_COLLECTION, documents, { embed, chunkStrategy: "semantic", cleanup: true, signal });
+    return syncProjectedOwingPurge(store, EXTRACTED_COLLECTION, documents, { embed, chunkStrategy: "semantic", cleanup: true, signal }, maintenance);
 }
 /** Project and purge first; the caller writes the returned receipt only after embedding succeeds. */
-export async function prepareExtractedPublication(store, revision, records, signal, embed = true) {
+export async function prepareExtractedPublication(store, revision, records, signal, embed = true, maintenance) {
     const db = store.internal.db;
     db.exec(`CREATE TABLE IF NOT EXISTS ${PUBLICATION_TABLE} (
     id INTEGER PRIMARY KEY CHECK(id=1), revision TEXT NOT NULL, generation INTEGER NOT NULL
@@ -65,7 +66,7 @@ export async function prepareExtractedPublication(store, revision, records, sign
     // Purge may clear the last reason to retry this same revision before embedding fails.
     if (receipt)
         db.exec(`DELETE FROM ${PUBLICATION_TABLE} WHERE id=1`);
-    const result = await syncExtractedIndex(store, records(), signal, false);
+    const result = await syncExtractedIndex(store, records(), signal, false, maintenance);
     return () => {
         if (revision !== undefined) {
             db.prepare(`INSERT OR REPLACE INTO ${PUBLICATION_TABLE} VALUES(1, ?, ?)`).run(revision, result.generation);

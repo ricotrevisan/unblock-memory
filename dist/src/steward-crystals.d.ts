@@ -52,6 +52,8 @@ export type CrystalsAnalysis = {
     }): Promise<Omit<MemoryClusterDetail, "members"> & {
         members?: CrystalAnalysisMember[];
     }>;
+    /** Optional pass-scoped lease keeping one warm cluster-read-worker open across many `fetchCluster` calls. */
+    withClusterReader?<T>(fn: () => Promise<T>): Promise<T>;
     /** Omit when analysis.executable is not configured. */
     recluster?(signal?: AbortSignal): Promise<MemoryAnalysisSummary>;
 };
@@ -82,6 +84,12 @@ export type CrystalsPassOptions = {
     ltmPromoteMinHits?: number;
     allowedCorpora?: readonly string[];
     timeoutMs?: number;
+    /** Optional model fingerprint scoped into fault skips so switching models retries previously fault-skipped clusters. */
+    modelId?: string;
+    /** Stop model calls after this many consecutive provider-wide failures (`0` = unlimited). */
+    maxConsecutiveFailures?: number;
+    /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
+    maxPassMinutes?: number;
     /**
      * Let high-salience (Flashbulb) evidence take a bounded share of member slots and nudge the synthesis order. Off: the
      * representative sample only, and no salience is read.

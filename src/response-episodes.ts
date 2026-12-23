@@ -5,6 +5,7 @@ import { setImmediate } from "node:timers/promises";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import { responseEpisodeLimits, responseLimitOverrides, responseLookbackStart, type ResponseAuditConfig } from "./response-config.js";
 import { messageText } from "./whisperer-context.js";
+import { isExactControlToken } from "./synthetic-input.js";
 import { responseUserText } from "./response-text.js";
 import { jsonHash } from "./json-hash.js";
 import { detachString, record } from "./guards.js";
@@ -15,7 +16,7 @@ import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
 // Loaded by `response-episodes-worker` under plain Node: keep this module's import graph free of `openclaw`.
 
-export const RESPONSE_EXTRACTOR_VERSION = 8;
+export const RESPONSE_EXTRACTOR_VERSION = 9;
 const DISCOVERY_PAGE_SIZE = 101;
 type Row = { seq: number; eventJson: string; createdAt: number };
 export type ResponseSession = { sessionId: string; accountId: string; chatType: string; conversationId: string; provider?: string };
@@ -23,6 +24,7 @@ type Text = { seq: number; role: "user" | "assistant"; text: string };
 export type ResponseEpisode = {
   id: string;
   inputHash: string;
+  requiresDirectoryConfirmation?: true;
   session: ResponseSession;
   senderId: string;
   thread: string;
@@ -43,9 +45,19 @@ function isApprovedSender(senderIds: readonly string[], senderId: string): boole
   return senderId.trim().length > 0 && (senderIds.includes("*") || senderIds.includes(senderId));
 }
 
-function isHumanSender(meta: Record<string, unknown> | undefined): boolean {
+function explicitHuman(meta: Record<string, unknown> | undefined) {
+  return record(meta?.senderIdentity)?.senderKind === "human" || meta?.senderIsOwner === true;
+}
+
+function isHumanSender(meta: Record<string, unknown> | undefined, session: ResponseSession, confirmedHumans?: ReadonlySet<string>): boolean {
   const identity = record(meta?.senderIdentity);
-  return identity?.senderKind !== "bot" && (identity?.senderKind === "human" || meta?.senderIsOwner === true);
+  if (identity?.senderKind === "bot" || identity?.type === "agent") return false;
+  if (explicitHuman(meta)) return true;
+  const transport = record(meta?.transport), provider = session.provider ?? "slack", account = session.accountId;
+  return !!confirmedHumans && !!account && typeof meta?.senderId === "string" && transport?.channel === provider &&
+    (transport.accountId == null || transport.accountId === account) &&
+    (identity?.accountId == null || identity.accountId === account) &&
+    confirmedHumans.has(JSON.stringify([provider, account, meta.senderId]));
 }
 
 type ResponseEvent =
@@ -54,7 +66,7 @@ type ResponseEvent =
   | { kind: "boundary" }
   /** A counted filtered event; `partialFollowup` first closes the follow-up with preceding clean evidence. */
   | { kind: "filtered"; partialFollowup: boolean }
-  | { kind: "user"; senderId: string; thread: string; text: string; contextLimited: boolean }
+  | { kind: "user"; directory: boolean; senderId: string; thread: string; text: string; contextLimited: boolean }
   | { kind: "assistant"; memorySearchCalls: number; reply?: { text: string; model: string; final: boolean } };
 
 const IGNORE: ResponseEvent = { kind: "ignore" };
@@ -66,7 +78,8 @@ function decodeResponseRow(row: Row) {
   try { return record(JSON.parse(row.eventJson)); } catch { return null; }
 }
 
-function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: ResponseSession, config: ResponseAuditConfig): ResponseEvent {
+function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: ResponseSession, config: ResponseAuditConfig,
+  confirmedHumans?: ReadonlySet<string>): ResponseEvent {
   if (e === null) return FILTERED;
   if (e?.type !== "message") {
     // Compaction/context rewrites cannot silently join unrelated transcript segments.
@@ -78,7 +91,7 @@ function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: Respons
   if (m.role === "user") {
     const transport = record(meta?.transport);
     const senderId = meta?.senderId;
-    if (m.provenance !== undefined || !isHumanSender(meta) ||
+    if (m.provenance !== undefined || !isHumanSender(meta, session, confirmedHumans) ||
         typeof senderId !== "string" || !isApprovedSender(config.senderIds, senderId) ||
         transport?.channel !== (session.provider ?? "slack") || transport?.conversationRef !== session.conversationId) {
       return FILTERED;
@@ -87,7 +100,7 @@ function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: Respons
     const visible = raw ? responseUserText(raw, senderId) : undefined;
     if (!visible) return FILTERED;
     const thread = typeof transport.threadId === "string" ? transport.threadId : "";
-    return { kind: "user", senderId, thread, text: detachString(visible.text), contextLimited: visible.contextLimited };
+    return { kind: "user", directory: !explicitHuman(meta), senderId, thread, text: detachString(visible.text), contextLimited: visible.contextLimited };
   }
   if (m.role !== "assistant") return FILTERED;
   if (m.provenance !== undefined || meta?.turnTainted === true) return FILTERED;
@@ -102,7 +115,7 @@ function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: Respons
     return block?.type === "toolCall" && (block.name === "memory_search" || block.name === "memory_get");
   }).length : 0;
   const text = messageText(m)?.text;
-  if (!text || text === "NO_REPLY" || text === "HEARTBEAT_OK" || m.channel === "analysis") return { kind: "assistant", memorySearchCalls };
+  if (!text || isExactControlToken(text) || m.channel === "analysis") return { kind: "assistant", memorySearchCalls };
   return { kind: "assistant", memorySearchCalls, reply: {
     text: detachString(text),
     model: typeof m.model === "string" ? m.model : "unknown",
@@ -111,18 +124,19 @@ function classifyEvent(e: ReturnType<typeof decodeResponseRow>, session: Respons
 }
 
 /** Never deduce human identity from text or the user role alone. */
-export function responseEpisodes(session: ResponseSession, rows: readonly Row[], config: ResponseAuditConfig) {
-  const extractor = responseEpisodeExtractor(session, config);
+export function responseEpisodes(session: ResponseSession, rows: readonly Row[], config: ResponseAuditConfig, confirmedHumans?: ReadonlySet<string>) {
+  const extractor = responseEpisodeExtractor(session, config, confirmedHumans);
   for (const row of rows) extractor.add(row);
   return extractor.finish();
 }
 
 /** {@link responseEpisodes} one row at a time, so a transcript streams through without ever being resident. */
-function responseEpisodeExtractor(session: ResponseSession, config: ResponseAuditConfig) {
+function responseEpisodeExtractor(session: ResponseSession, config: ResponseAuditConfig, confirmedHumans?: ReadonlySet<string>) {
   const { maxEpisodeChars, maxFollowupChars, maxFollowupMessages, maxFeedbackMessages } = responseEpisodeLimits(config);
   const coverage: ResponseCoverage = { completedResponses: 0, eligible: 0, noFeedback: 0,
     pendingFeedback: 0, oversized: 0, filteredEvents: 0 };
   const episodes: ResponseEpisode[] = [];
+  const directoryEvidence = new WeakSet<Text>();
   let history: Text[] = [], historyDropped = false;
   let followupTarget: ResponseEpisode | undefined;
   const closeFollowup = (safe: boolean, partial = false) => {
@@ -168,6 +182,7 @@ function responseEpisodeExtractor(session: ResponseSession, config: ResponseAudi
     closeFollowup(true);
     if (event.contextLimited) historyDropped = true;
     const text: Text = { seq: row.seq, role: "user", text: event.text };
+    if (event.directory) directoryEvidence.add(text);
     if (current) {
       if (!current.final) boundary();
       else current.feedback.push(text);
@@ -196,7 +211,7 @@ function responseEpisodeExtractor(session: ResponseSession, config: ResponseAudi
     current.final ||= reply.final;
   };
   const add = (row: Row, decoded = decodeResponseRow(row)) => {
-    const event = classifyEvent(decoded, session, config);
+    const event = classifyEvent(decoded, session, config, confirmedHumans);
     switch (event.kind) {
       case "ignore": break;
       case "boundary": boundary(); break;
@@ -216,6 +231,10 @@ function responseEpisodeExtractor(session: ResponseSession, config: ResponseAudi
       for (const episode of episodes) {
         const { inputHash: _hash, session: s, ...content } = episode;
         episode.inputHash = jsonHash([RESPONSE_EXTRACTOR_VERSION, s.sessionId, s.accountId, s.chatType, s.conversationId, content]);
+        // Admission provenance travels through the worker but is never part of the graded input.
+        if ([episode.before, episode.request, episode.feedback].some(block => block.some(text => directoryEvidence.has(text)))) {
+          episode.requiresDirectoryConfirmation = true;
+        }
       }
       return { episodes, coverage };
     },
@@ -223,9 +242,10 @@ function responseEpisodeExtractor(session: ResponseSession, config: ResponseAudi
 }
 
 /** Whether one row is an approved human sender's message inside the lookback (discovery's admission probe). */
-function approvedSenderEvent(event: ReturnType<typeof decodeResponseRow>, config: ResponseAuditConfig): boolean {
+function approvedSenderEvent(event: ReturnType<typeof decodeResponseRow>, session: ResponseSession, config: ResponseAuditConfig,
+  confirmedHumans?: ReadonlySet<string>): boolean {
   const message = record(event?.message), meta = record(message?.__openclaw), sender = meta?.senderId;
-  return event?.type === "message" && message?.role === "user" && isHumanSender(meta) &&
+  return event?.type === "message" && message?.role === "user" && isHumanSender(meta, session, confirmedHumans) &&
     typeof sender === "string" && isApprovedSender(config.senderIds, sender);
 }
 
@@ -251,7 +271,8 @@ export class ResponseTranscriptReader {
   readonly #owner;
   readonly #coldActivity;
   #last?: { key: string; version: unknown; revision: string };
-  constructor(path: string, readonly agentId: string) {
+  readonly #humanRevisions = new Map<string, string>();
+  constructor(path: string, readonly agentId: string, private readonly confirmedHumans?: ReadonlySet<string>) {
     this.#db = new DatabaseSync(path, { readOnly: true });
     try {
       this.#db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.readerBusyTimeoutMs}`);
@@ -264,6 +285,19 @@ export class ResponseTranscriptReader {
       this.#coldActivity = `coalesce(${latest},${windows.has("created_at") ? "w.created_at" : "NULL"},
         ${archives.has("archived_at") ? "(SELECT archived_at FROM session_transcript_cold_archives WHERE session_id=w.session_id)" : "NULL"},?)`;
     } catch (error) { this.#db.close(); throw error; }
+  }
+  // The directory snapshot is fixed for this reader. Hash each account once, preserving legacy revisions for empty scopes.
+  // Account-local syncs must rediscover newly confirmed is_bot = 0 senders in previously skipped sessions.
+  #humanRevision(accountId: string) {
+    if (!this.confirmedHumans?.size || !accountId) return "";
+    let revision = this.#humanRevisions.get(accountId);
+    if (revision === undefined) {
+      const prefix = JSON.stringify(["slack", accountId]).slice(0, -1) + ",";
+      const keys = [...this.confirmedHumans].filter(key => key.startsWith(prefix)).sort();
+      revision = keys.length ? jsonHash(keys) : "";
+      this.#humanRevisions.set(accountId, revision);
+    }
+    return revision;
   }
   #checkOwner() {
     // Check inside the snapshot, including when a cached revision would otherwise skip the read.
@@ -304,7 +338,7 @@ export class ResponseTranscriptReader {
           // Streams the whole budgeted transcript (an over-budget tail still disqualifies), parsing only until approved.
           let approved = false;
           const snapshot = this.#transcripts.forEachActiveEvent(session.sessionId, row => {
-            approved ||= row.createdAt >= since && approvedSenderEvent(decodeResponseRow(row), config);
+            approved ||= row.createdAt >= since && approvedSenderEvent(decodeResponseRow(row), session, config, this.confirmedHumans);
           }, limits);
           // Saved unavailable sessions are reconciled separately by the caller.
           if (snapshot.kind === "oversized") oversizedSessionIds.add(session.sessionId);
@@ -334,14 +368,8 @@ export class ResponseTranscriptReader {
     unavailable?: "oversized" | "unreadable" | "cold" | "stale";
   } {
     const sessionId = typeof input === "string" ? input : input.sessionId;
-    const key = JSON.stringify([sessionId, config]);
     return readTransaction(this.#db, () => {
       this.#checkOwner();
-      const version = this.#db.prepare("PRAGMA data_version").get()?.data_version;
-      if (typeof input === "string" && admitSince === undefined && previousRevision !== undefined &&
-          this.#last?.key === key && this.#last.version === version && this.#last.revision === previousRevision) {
-        return { value: { unchanged: true, revision: previousRevision } };
-      }
       const window = this.#db.prepare(`SELECT w.chat_type chatType,COALESCE(w.channel,c.channel) provider,
         COALESCE(w.account_id,c.account_id,'') accountId,w.primary_conversation_id conversationId
         FROM session_windows w JOIN conversations c ON c.conversation_id=w.primary_conversation_id WHERE w.session_id=?`).get(sessionId);
@@ -352,13 +380,20 @@ export class ResponseTranscriptReader {
       }
       const session: ResponseSession = { sessionId, accountId: String(window.accountId),
         conversationId: String(window.conversationId), chatType: String(window.chatType) };
+      const humanRevision = this.#humanRevision(session.accountId);
+      const key = JSON.stringify([sessionId, config, humanRevision]);
+      const version = this.#db.prepare("PRAGMA data_version").get()?.data_version;
+      if (typeof input === "string" && admitSince === undefined && previousRevision !== undefined &&
+          this.#last?.key === key && this.#last.version === version && this.#last.revision === previousRevision) {
+        return { value: { unchanged: true, revision: previousRevision } };
+      }
       const limits = responseEpisodeLimits(config);
       const budget = { maxEvents: limits.maxSessionEvents || Infinity, maxBytes: limits.maxSessionBytes || Infinity };
       // Exact active content catches in-place edits and branch changes even when writer
       // watermarks are absent. Raw text is never retained in the checkpoint database.
       const overrides = responseLimitOverrides(limits);
-      const revisionHash = () => streamingRowsHash([RESPONSE_EXTRACTOR_VERSION, session, config.historyMessages,
-        [...config.senderIds].sort()], Object.keys(overrides).length ? [overrides] : []);
+      const revisionHash = () => streamingRowsHash([RESPONSE_EXTRACTOR_VERSION, "agent-exclusion-v1", session, config.historyMessages,
+        [...config.senderIds].sort(), ...(humanRevision ? [humanRevision] : [])], Object.keys(overrides).length ? [overrides] : []);
       let revision: string | undefined;
       if (admitSince === undefined && previousRevision !== undefined) {
         // Phase 1 for a checkpointed tracked session: hash raw rows only. Unchanged (the common case) never decodes.
@@ -372,11 +407,11 @@ export class ResponseTranscriptReader {
       // One streaming decode pass, in the same read snapshot: rows are hashed (unless phase 1 already did) and
       // extracted as they decode, never collected.
       const hash = revision === undefined ? revisionHash() : undefined;
-      const extractor = responseEpisodeExtractor(session, config);
+      const extractor = responseEpisodeExtractor(session, config, this.confirmedHumans);
       let approved = admitSince === undefined;
       const snapshot = this.#transcripts.forEachActiveEvent(session.sessionId, row => {
         const decoded = decodeResponseRow(row);
-        approved ||= row.createdAt >= admitSince! && approvedSenderEvent(decoded, config);
+        approved ||= row.createdAt >= admitSince! && approvedSenderEvent(decoded, session, config, this.confirmedHumans);
         hash?.add(row);
         extractor.add(row, decoded);
       }, budget);
@@ -400,7 +435,7 @@ export type ResponseTranscriptRequest =
   | { op: "candidates"; config: ResponseAuditConfig; since: number; after: string }
   | { op: "admit"; input: ResponseSession | string; config: ResponseAuditConfig; since?: number; previousRevision?: string }
   | { op: "read"; input: ResponseSession | string; config: ResponseAuditConfig; previousRevision?: string };
-export type ResponseTranscriptWorkerData = TranscriptSourceDescriptor;
+export type ResponseTranscriptWorkerData = TranscriptSourceDescriptor & { confirmedHumans?: readonly string[] };
 type Reader = ReturnType<typeof openWorkerReader<ResponseTranscriptRequest, ResponseSessions | ResponseRead | CandidatePage | ResponseAdmission>>;
 
 export class OodaResponseTranscriptReader {
@@ -457,7 +492,7 @@ export class OodaResponseTranscriptReader {
     const status = await this.source.scanBranch(branch, event => {
       if (!visibleOodaEvent(event) && event.kind !== "compaction") return;
       const decoded = oodaTranscriptEvent(event, branch.conversation);
-      approved ||= event.occurredAt >= since! && approvedSenderEvent(decoded, config);
+      approved ||= event.occurredAt >= since! && approvedSenderEvent(decoded, session, config);
       extractor.add({ seq: event.seq, createdAt: event.occurredAt, eventJson: "" }, decoded);
     }, { maxEvents: limits.maxSessionEvents, maxBytes: limits.maxSessionBytes });
     if (status !== "ready") return { value: undefined, unavailable: status };
@@ -475,22 +510,21 @@ const defaultResponseTranscriptWorkers = createWorkerTracker();
  * extraction and freshness checks. Standalone calls own just one request.
  */
 export class ResponseTranscriptSource {
-  readonly #databasePath: string;
-  readonly #agentId: string;
   readonly #signal?: AbortSignal;
   readonly #workers: WorkerTracker;
   readonly #reuse: boolean;
-  readonly #source?: TranscriptSourceDescriptor;
+  readonly #source: ResponseTranscriptWorkerData;
   #reader?: Reader;
   #queue: Promise<unknown> = Promise.resolve();
   constructor(databasePath: string, agentId: string, options: { signal?: AbortSignal; workers?: WorkerTracker; reuse?: boolean;
-    transcriptSource?: TranscriptSourceDescriptor } = {}) {
-    this.#databasePath = databasePath;
-    this.#agentId = agentId;
+    transcriptSource?: TranscriptSourceDescriptor; confirmedHumans?: ReadonlySet<string> } = {}) {
     this.#signal = options.signal;
     this.#workers = options.workers ?? defaultResponseTranscriptWorkers;
     this.#reuse = options.reuse ?? false;
-    this.#source = options.transcriptSource;
+    const source = options.transcriptSource ?? { kind: "openclaw", dbPath: databasePath, agentId };
+    // OODA already projects every user as explicitly human or bot.
+    this.#source = source.kind === "openclaw" && options.confirmedHumans?.size
+      ? { ...source, confirmedHumans: [...options.confirmedHumans] } : source;
   }
   sessions(config: ResponseAuditConfig, now: number, after = ""): Promise<ResponseSessions> {
     return this.#run({ op: "sessions", config, now, after }) as Promise<ResponseSessions>;
@@ -516,9 +550,8 @@ export class ResponseTranscriptSource {
   async #request(request: ResponseTranscriptRequest) {
     this.#signal?.throwIfAborted();
     this.#workers.admit();
-    const workerData: ResponseTranscriptWorkerData = this.#source ?? { kind: "openclaw", dbPath: this.#databasePath, agentId: this.#agentId };
     const reader: Reader = this.#reader ?? openWorkerReader(resolveWorkerSpec(new URL("./response-episodes-worker.ts", import.meta.url)),
-      { workerData, signal: this.#signal, tracker: this.#workers, closeOnFence: this.#reuse });
+      { workerData: this.#source, signal: this.#signal, tracker: this.#workers, closeOnFence: this.#reuse });
     if (this.#reuse) this.#reader = reader;
     try { return await reader.request(request); }
     finally { if (!this.#reuse) void reader.close(); }

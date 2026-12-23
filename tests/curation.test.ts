@@ -24,6 +24,7 @@ test("upgrades the legacy inbox without losing decisions and persists quality ju
     const preserved = store.listTasks({ status: "irrelevant" })[0];
     assert.equal(preserved.id, "old");
     assert.equal(preserved.resolutionNote, "intentional history");
+    assert.equal(preserved.failedAttempts, 0);
     const item = { type: "quality_review" as const, corpus: "memory", collection: "source",
       path: "note.md", reason: "possible_ingestion_noise", contentFingerprint: "first" };
     const task = store.addTask(item);
@@ -168,6 +169,39 @@ test("date annotations cannot be attached to duplicate proposals", async (t) => 
   } finally {
     store.close();
   }
+});
+
+test("counts pending failures per input across reopens, rotates retries and defers only at a positive cap", async t => {
+  const path = join(await tempDir(t, "curation-failures-"), "curation.sqlite");
+  let store = new CurationStore(path);
+  t.after(() => store.close());
+  for (const name of ["a", "b"]) {
+    store.addTask({ type: "exact_duplicate", corpus: "memory", collection: "source", path: name, reason: "duplicate" });
+  }
+  const [first, fresh] = store.listTasks();
+  assert.equal(first.failedAttempts, 0);
+  const failure = { id: first.id, inputRevision: "v1", maxAttempts: 3, note: "invalid_output" };
+  assert.deepEqual(store.recordTaskFailure(failure), { failedAttempts: 1, deferred: false });
+  assert.equal(store.listTasks({ limit: 1 })[0].id, fresh.id);
+  store.close();
+  store = new CurationStore(path);
+  assert.deepEqual(store.recordTaskFailure(failure), { failedAttempts: 2, deferred: false });
+  const changed = { ...failure, inputRevision: "v2", maxAttempts: 2 };
+  assert.deepEqual(store.recordTaskFailure(changed), { failedAttempts: 1, deferred: false });
+  assert.deepEqual(store.recordTaskFailure(changed), { failedAttempts: 2, deferred: true });
+  assert.equal(store.recordTaskFailure(failure), undefined);
+  const [deferred] = store.listTasks({ status: "deferred" });
+  assert.equal(deferred.failedAttempts, 2);
+  assert.equal(deferred.resolutionNote, "auto-deferred after 2 deterministic model failures: invalid_output");
+
+  const unlimited = { ...failure, id: fresh.id, maxAttempts: 0 };
+  for (let failedAttempts = 1; failedAttempts <= 5; failedAttempts++) {
+    assert.deepEqual(store.recordTaskFailure(unlimited), { failedAttempts, deferred: false });
+  }
+  assert.equal(store.listTasks()[0].failedAttempts, 5);
+  store.updateTask({ id: fresh.id, status: "irrelevant", note: "reviewed" });
+  assert.equal(store.recordTaskFailure(unlimited), undefined);
+  assert.equal(store.listTasks({ status: "irrelevant" })[0].resolutionNote, "reviewed");
 });
 
 test("pages maintenance tasks with offset and lists every task with limit 0", async (t) => {

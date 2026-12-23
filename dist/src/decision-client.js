@@ -1,4 +1,4 @@
-import { abortedByTimeout, createDecisionClient, DEFAULT_DECISIONS_ENDPOINT, DecisionError, decisionModelScope as sdkDecisionModelScope, matchesDecisionModel, resolveDecisionApiKey, resolveDecisionConfig, validateDecisionEndpoint, } from "@unblocklabs/decisions";
+import { abortedByTimeout, createDecisionClient, DEFAULT_DECISIONS_ENDPOINT, DecisionError, decisionModelScope as sdkDecisionModelScope, deriveExtractionsEndpoint, matchesDecisionModel, resolveDecisionApiKey, resolveDecisionConfig, validateDecisionEndpoint, } from "@unblocklabs/decisions";
 import { Type } from "typebox";
 import { DEFAULTS } from "./defaults.js";
 import { record } from "./guards.js";
@@ -15,9 +15,17 @@ export function decisionModelScope(model = DEFAULT_DECISION_MODEL, endpoint = DE
 export const CODEX_ORIGIN = new URL(DEFAULT_DECISIONS_ENDPOINT).origin;
 /** A conservative estimate of serialized size, not a model-specific tokenizer. Non-ASCII is budgeted separately. */
 export function estimateDecisionTokens(value) {
+    const json = JSON.stringify(value);
     let n = 0;
-    for (const c of JSON.stringify(value))
-        n += c.codePointAt(0) < 128 ? 1 / 3 : 2;
+    for (let i = 0; i < json.length; i++) {
+        const code = json.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < json.length) {
+            const low = json.charCodeAt(i + 1);
+            if (low >= 0xdc00 && low <= 0xdfff)
+                i++;
+        }
+        n += code < 128 ? 1 / 3 : 2;
+    }
     return Math.ceil(n);
 }
 /** A decision-model deadline: the request's own timeout, or the caller's timed-out signal. */
@@ -82,6 +90,64 @@ export async function resolveDecisionCredential(config, hostCredential) {
     }
     return hosted;
 }
+function normalizeExtractionEndpoint(endpoint) {
+    const trimmedPath = new URL(endpoint).pathname.replace(/\/+$/u, "");
+    return trimmedPath.endsWith("/decisions") ? deriveExtractionsEndpoint(endpoint) : endpoint;
+}
+/**
+ * Effective extraction endpoint, model, and whisperer-stage timeout derived from `decisionModel` + optional
+ * `extractionModel` overrides. Always computed at the callsite so hand-spread configs stay consistent.
+ */
+export function effectiveExtraction(decisionModel, extractionModel) {
+    const endpoint = extractionModel?.endpoint !== undefined
+        ? normalizeExtractionEndpoint(extractionModel.endpoint)
+        : deriveExtractionsEndpoint(decisionModel.endpoint);
+    return {
+        ...(endpoint !== undefined ? { endpoint } : {}),
+        model: extractionModel?.model ?? decisionModel.model,
+        timeoutMs: extractionModel?.timeoutMs ?? decisionModel.timeoutMs,
+    };
+}
+/** True when extraction reuses `decisionModel`'s exact credential (no explicit key override and same origin). */
+export function sharesDecisionCredential(decisionModel, extractionModel) {
+    if (!extractionModel)
+        return true;
+    if (extractionModel.apiKey !== undefined || extractionModel.apiKeyFile !== undefined)
+        return false;
+    if (extractionModel.endpoint === undefined)
+        return true;
+    try {
+        return new URL(extractionModel.endpoint).origin === new URL(decisionModel.endpoint).origin;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Resolve extraction-model credentials with strict origin isolation:
+ * 1. Explicit `extractionModel.apiKey` / `apiKeyFile` (fail-closed; never falls back to decision or host).
+ * 2. Exact same origin as `decisionModel.endpoint` → reuses `resolveDecisionCredential(decisionModel, hostCredential)`.
+ * 3. Distinct origin → resolves for the extraction origin alone (ambient `CODEX_LB_API_KEY` on Codex, else host key).
+ */
+export async function resolveExtractionCredential(decisionModel, extractionModel, hostCredential) {
+    if (!decisionModel.enabled)
+        return undefined;
+    if (sharesDecisionCredential(decisionModel, extractionModel)) {
+        return resolveDecisionCredential(decisionModel, hostCredential);
+    }
+    const effEndpoint = extractionModel?.endpoint ?? deriveExtractionsEndpoint(decisionModel.endpoint);
+    if (extractionModel?.apiKey !== undefined || extractionModel?.apiKeyFile !== undefined) {
+        return resolveDecisionCredential({
+            enabled: true,
+            endpoint: effEndpoint ?? decisionModel.endpoint,
+            ...(extractionModel.apiKey !== undefined ? { apiKey: extractionModel.apiKey } : {}),
+            ...(extractionModel.apiKeyFile !== undefined ? { apiKeyFile: extractionModel.apiKeyFile } : {}),
+        });
+    }
+    if (!effEndpoint)
+        return undefined;
+    return resolveDecisionCredential({ enabled: true, endpoint: effEndpoint }, hostCredential);
+}
 /** One build's consumers share credential I/O, but their abort signals and later builds stay independent. */
 export function promptDecisionCredential(config, hostCredential) {
     let pending;
@@ -101,9 +167,10 @@ export function decisionStageDeadline(signal, budgetMs, renderReserveMs = DEFAUL
     timer.unref();
     return { ...budget, signal: AbortSignal.any([signal, stage.signal]), clear: () => clearTimeout(timer) };
 }
-function requestClient(params, timeoutMs) {
+function requestClient(params, timeoutMs, extractionsEndpoint) {
     return createDecisionClient({
         endpoint: params.endpoint ?? DEFAULTS.decisionModel.endpoint,
+        ...(extractionsEndpoint !== undefined ? { extractionsEndpoint } : {}),
         model: params.model ?? DEFAULT_DECISION_MODEL,
         apiKey: params.apiKey,
         ambientEnvKeys: [],
@@ -114,7 +181,19 @@ function requestClient(params, timeoutMs) {
 /** Typed extraction call backed directly by @unblocklabs/decisions. */
 export async function extractWithModel(params, state, fields, options) {
     const timeoutMs = params.timeoutMs ?? DEFAULTS.decisionModel.unboundedTimeoutMs;
-    return requestClient(params, timeoutMs).extract(state, fields, {
+    if (params.endpoint === null || params.endpoint === "") {
+        throw new DecisionError("Extraction endpoint is not configured", "invalid_config");
+    }
+    const rawEndpoint = params.endpoint ?? DEFAULTS.decisionModel.endpoint;
+    const validated = validateDecisionEndpoint(rawEndpoint, "extractionsEndpoint");
+    const trimmedPath = new URL(validated).pathname.replace(/\/+$/u, "");
+    if (trimmedPath.endsWith("/systemone")) {
+        throw new DecisionError("Extraction endpoint cannot use legacy /systemone path", "invalid_config");
+    }
+    const extractionsEndpoint = trimmedPath.endsWith("/decisions")
+        ? deriveExtractionsEndpoint(validated)
+        : validated;
+    return requestClient({ ...params, endpoint: extractionsEndpoint }, timeoutMs, extractionsEndpoint).extract(state, fields, {
         timeoutMs,
         signal: params.signal,
         validateModel: options?.validateModel ?? true,

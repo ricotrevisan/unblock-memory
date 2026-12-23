@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import { resolveConfig, type UnblockMemoryConfig } from "../src/config.js";
+import { resolveConfig } from "../src/config.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { WhispererDiagnostics } from "../src/diagnostics.js";
-import { runOutcomeLedgerPass, summarizeOutcomeMetrics } from "../src/outcome-ledger.js";
+import { summarizeOutcomeSignals } from "../src/outcome-signals.js";
 import { QmdMemoryRuntime } from "../src/runtime.js";
 import { openRecallLedger, RecallLedgerWriter } from "../src/recall-ledger.js";
 import { openMemoryDatabase } from "../src/memory-database.js";
@@ -19,7 +19,6 @@ import { WorkStore } from "../src/work-store.js";
 import { MAX_SKILL_QUERY_CHARS } from "../src/whisperer-context.js";
 
 type Runtime = Parameters<typeof registerSkillWhisperer>[1];
-type DecisionModel = UnblockMemoryConfig["decisionModel"];
 type Context = { trigger: string; agentId: string; sessionId: string; sessionKey?: string; runId: string };
 type Prompt = (event: { prompt: string; messages: unknown[] }, context: Context) => Promise<{ appendContext: string } | undefined>;
 type Read = (event: { toolName: string; params: Record<string, unknown>; error?: string; result?: unknown },
@@ -250,12 +249,8 @@ test("outcomes keep the recipe of each recall and skill exposure across experime
 
   const workStore = new WorkStore(dbPath);
   try {
-    const pass = await runOutcomeLedgerPass({
-      agentId: "main", owner: "test", workStore, recipeHash: "scoring-recipe",
-      matchWindowMs: 100, now: () => createdAtMs + 1_000,
-    });
-    assert.equal(pass.status, "ok", JSON.stringify(pass));
-    const { byRecipe } = summarizeOutcomeMetrics(workStore.db, { agentId: "main" });
+    const { byRecipe } = summarizeOutcomeSignals(workStore.db, { agentId: "main", nowMs: createdAtMs + 3_600_000 });
+    assert.equal(workStore.db.prepare("SELECT count(*) n FROM skill_routing_events WHERE json_array_length(fresh_json)=1").get()?.n,2);
     assert.deepEqual(Object.keys(byRecipe).sort().map(recipe => {
       const { totalOutcomes, whisperUsedRate, skillOpenRate } = byRecipe[recipe];
       return [recipe, totalOutcomes, whisperUsedRate, skillOpenRate];
@@ -894,4 +889,91 @@ test("timeoutMs 0 is bounded by the host abort signal, else by the host's prompt
     setTimeout(() => controller.abort(), 20);
     assert.equal(await pending, undefined, "the host abort signal ends the run");
   } finally { signalled.stop(); }
+});
+
+test("skips pure synthetic control prompts and deduplicates the trailing current user request in history", async t => {
+  const seenStates: Array<{ currentRequest: string; history: Array<{ role: string; content: string }> }> = [];
+  t.mock.method(globalThis, "fetch", async (...[_url, init]: Parameters<typeof globalThis.fetch>) => {
+    const state = decisionState(init) as { currentRequest: string; history: Array<{ role: string; content: string }> };
+    seenStates.push(state);
+    return scores(decisionState(init));
+  });
+  const h = harness(catalogRuntime([hit("deploy")]), active, {}, enabled, { cron: [], subagent: ["skill"], heartbeat: [] });
+  try {
+    assert.equal(await h.prompt(prompt("HEARTBEAT_OK"), ctx("hb-1")), undefined);
+    assert.equal(await h.prompt(prompt("NO_REPLY"), ctx("nr-1")), undefined);
+    assert.equal(seenStates.length, 0, "synthetic control turns do not call /v1/decisions");
+
+    await h.prompt({
+      prompt: "Deploy the service",
+      messages: [
+        { role: "user", content: "Earlier question" },
+        { role: "assistant", content: "Earlier reply" },
+        { role: "user", content: "Deploy the service" },
+      ],
+    }, ctx("dedup-1"));
+    assert.equal(seenStates.length, 1);
+    assert.equal(seenStates[0]!.currentRequest, "Deploy the service");
+    assert.deepEqual(seenStates[0]!.history.map(m => m.content), ["Earlier reply"],
+      "duplicate trailing user prompt from host messages is not sent twice");
+
+    // Opted-in subagent runtime envelopes must NOT be silently dropped by the synthetic filter.
+    await h.prompt(
+      prompt("[Subagent Context] You are running as a subagent (depth 1/2).\nDeploy the service"),
+      { ...ctx("sub-1", "sub-session"), sessionKey: "agent:main:subagent:sub-1" },
+    );
+    assert.equal(seenStates.length, 2, "opted-in subagent envelope still routes skills");
+  } finally { h.stop(); }
+});
+
+test("real registerSkillWhisperer dropped by aggregate whispererMaxInjectedChars persists zero pins and delivers when unrestricted", async t => {
+  const directory = await mkdtempDisposable(join(tmpdir(), "unblock-skill-cap-drop-"));
+  const dbPath = join(directory.path, "unblock-memory.sqlite");
+  const entries = [hit("deploy")];
+  const makePrompt = (maxInjectedChars: number) => {
+    const hooks = new Map<string, (...args: never[]) => unknown>();
+    const api = {
+      config: {},
+      logger: { warn() {} },
+      on(name: string, handler: (...args: never[]) => unknown) { hooks.set(name, handler); },
+    } as unknown as OpenClawPluginApi;
+    const skill = registerSkillWhisperer(api, { ...catalogRuntime(entries, async () => entries), memoryDatabasePath: () => dbPath },
+      enabled, local, new WhispererDiagnostics(), { writer: ledger, dbPathForAgent: () => dbPath });
+    registerWhispererPrompt(
+      api,
+      { safety: () => ({ appendContext: "<safety>Always verify deploys</safety>" }), skill },
+      resolveConfig({}).whispererTriggers,
+      undefined,
+      undefined,
+      undefined,
+      maxInjectedChars,
+    );
+    return {
+      runPrompt: hooks.get("before_prompt_build") as Prompt,
+      stop: hooks.get("gateway_stop") as () => void,
+    };
+  };
+  const ledger = new RecallLedgerWriter();
+  const store = new SkillSessionStore(dbPath);
+  const cappedHarness = makePrompt(80);
+  const openHarness = makePrompt(0);
+  t.after(async () => { cappedHarness.stop(); openHarness.stop(); await ledger.close(); store.close(); await directory.remove(); });
+
+  // Positive control: aggregate cap drops the real skill section while keeping safety.
+  const capped = await cappedHarness.runPrompt(prompt("Deploy this release"), ctx("cap-1", "cap-session"));
+  assert.match(capped?.appendContext ?? "", /<safety>/u);
+  assert.doesNotMatch(capped?.appendContext ?? "", /<skills>/u);
+  assert.deepEqual(store.list("cap-session"), [], "dropped real skill contribution must not persist session pins");
+
+  // Once budget permits, the same skill delivers and persists cleanly on the next turn.
+  const admitted = await openHarness.runPrompt(prompt("Deploy this release"), ctx("cap-2", "cap-session"));
+  assert.match(admitted?.appendContext ?? "", /<skills>[\s\S]+<skill name="deploy"/u);
+  assert.deepEqual(store.list("cap-session").map(row => row.name), ["deploy"]);
+  await openHarness.runPrompt(prompt("Deploy again"), ctx("cap-3", "cap-session"));
+  await ledger.flush();
+  using db = openMemoryDatabase(dbPath);
+  const rows = db.prepare("SELECT emitted_json,fresh_json FROM skill_routing_events ORDER BY id").all();
+  assert.deepEqual(rows.map(r => [JSON.parse(String(r.emitted_json)),JSON.parse(String(r.fresh_json))]),
+    [[[],[]],[[entries[0]!.path],[entries[0]!.path]],[[entries[0]!.path],[]]]);
+
 });

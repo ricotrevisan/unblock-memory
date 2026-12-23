@@ -11,7 +11,7 @@ import { isSqliteBusy } from "./sqlite-busy.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
 import { isHttpsOrLoopbackUrl, isRecord, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
-import { syncProjectedOwingPurge } from "./qmd-purge-debt.js";
+import { syncProjectedOwingPurge, type QmdMaintenanceOptions } from "./qmd-purge-debt.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 import { createDisposableLongSignal } from "./long-timer.js";
 import { loadQmdEmbedding } from "./extraction-index.js";
@@ -413,20 +413,50 @@ function citedFleetEntry(source: string): { id: string; revision: number } | und
 }
 
 /**
+ * Reusable single-snapshot Fleet Commons citation verifier: hoists table/policy/statement setup and memoizes
+ * entry hygiene/expiry checks per `(id, revision)` across a call.
+ */
+export function createFleetCitationChecker(db: DatabaseSync, nowMs: number, allowExpired?: boolean): (sources: readonly string[]) => boolean {
+  let initialized = false;
+  let hasEntries = false;
+  let effectiveAllowExpired = false;
+  let allowed: ((entry: FleetCommonsEntry) => boolean) | undefined;
+  let lookup: ReturnType<DatabaseSync["prepare"]> | undefined;
+  const verdicts = new Map<string, boolean>();
+  const ensureInit = () => {
+    if (initialized) return;
+    initialized = true;
+    hasEntries = tableExists(db, "fleet_commons_entries");
+    if (!hasEntries) return;
+    effectiveAllowExpired = allowExpired ?? (tableExists(db, "fleet_commons_meta") && readMeta(db, "allow_expired") === "1");
+    allowed = servableEntry(db);
+    lookup = db.prepare("SELECT * FROM fleet_commons_entries WHERE id=? AND revision=?");
+  };
+  return (sources: readonly string[]) => {
+    const cited = sources.flatMap(source => citedFleetEntry(source) ?? []);
+    if (!cited.length) return true;
+    ensureInit();
+    if (!hasEntries) return false;
+    return cited.every(({ id, revision }) => {
+      const key = `${id}\0${revision}`;
+      const cached = verdicts.get(key);
+      if (cached !== undefined) return cached;
+      const row = lookup!.get(id, revision);
+      const ok = row !== undefined
+        && (effectiveAllowExpired || row.expires_at_ms === null || Number(row.expires_at_ms) > nowMs)
+        && allowed!(decodeEntry(row));
+      verdicts.set(key, ok);
+      return ok;
+    });
+  };
+}
+
+/**
  * Whether every Fleet Commons entry cited in `sources` is still cached at that revision and unexpired at `nowMs` (unless
  * the last sync ran with `allowExpired`). Expiry never moves a collection generation, so cached syntheses check this too.
  */
 export function fleetCitationsActive(db: DatabaseSync, sources: readonly string[], nowMs: number, allowExpired?: boolean): boolean {
-  const cited = sources.flatMap(source => citedFleetEntry(source) ?? []);
-  if (!cited.length) return true;
-  if (!tableExists(db, "fleet_commons_entries")) return false;
-  allowExpired ??= tableExists(db, "fleet_commons_meta") && readMeta(db, "allow_expired") === "1";
-  const allowed = servableEntry(db);
-  const lookup = db.prepare("SELECT * FROM fleet_commons_entries WHERE id=? AND revision=?");
-  return cited.every(({ id, revision }) => {
-    const row = lookup.get(id, revision);
-    return row !== undefined && (allowExpired || row.expires_at_ms === null || Number(row.expires_at_ms) > nowMs) && allowed(decodeEntry(row));
-  });
+  return createFleetCitationChecker(db, nowMs, allowExpired)(sources);
 }
 
 /** Recheck selected syntheses at delivery, using the running plugin's policy rather than the previous sync's. */
@@ -437,8 +467,10 @@ export function filterActiveFleetCitations<T>(path: string, items: readonly T[],
   if (!candidates.some(candidate => candidate.sources.some(citedFleetEntry))) return [...items];
   const now = Date.now();
   try {
-    return withReadDb(path, nonFleet(), db => candidates.filter(candidate =>
-      fleetCitationsActive(db, candidate.sources, now, allowExpired)).map(({ item }) => item));
+    return withReadDb(path, nonFleet(), db => {
+      const check = createFleetCitationChecker(db, now, allowExpired);
+      return candidates.filter(candidate => check(candidate.sources)).map(({ item }) => item);
+    });
   } catch {
     // A cache that cannot be verified must not suppress unrelated syntheses.
     return nonFleet();
@@ -455,6 +487,8 @@ export type FleetCommonsSyncOptions = Pick<FleetCommonsHygieneOptions, "forbidde
   embed?: boolean;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  /** The index owner's QMD purge maintenance policy (immediate compaction when unset). */
+  maintenance?: QmdMaintenanceOptions;
 } & ({ store: FleetCommonsProjectionStore } | {
   /**
    * Runs only the SQLite replace and QMD projection (e.g. inside a manager's write queue). The feed fetch and its
@@ -767,7 +801,7 @@ async function projectSync(options: FleetCommonsSyncOptions, db: DatabaseSync, p
     // acknowledges the withdrawal below.
     await syncProjectedOwingPurge(store, FLEET_COMMONS_COLLECTION, documents, {
       embed: inlineEmbed, chunkStrategy: "semantic", cleanup: true, ...(options.signal ? { signal: options.signal } : {}),
-    });
+    }, options.maintenance);
     options.signal?.throwIfAborted();
   }
   return commit;

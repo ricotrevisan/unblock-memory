@@ -4,7 +4,7 @@ import type { QMDStore } from "@unblocklabs/qmd";
 import { type AnalysisRunner, type MemoryAnalysisSummary, type MemoryClusterDetail, type MemoryClusterList, type MemoryClusterSort, type MemoryReclusterOptions } from "./analysis.js";
 import type { CorpusMemorySearchResult, CorpusSearchOptions, MemoryEmbeddingProbeResult, MemoryProviderStatus, MemoryReadCursor, MemoryReadResult, MemoryRequestContext, MemorySearchManagerContract, MemorySyncParams } from "./contracts.js";
 import type { ChatType } from "./config.js";
-import { type MaintenanceStatus, type MaintenanceTask, type TemporalBasis } from "./curation.js";
+import { CurationStore, type MaintenanceStatus, type MaintenanceTask, type TemporalBasis } from "./curation.js";
 import { type SessionSyncResult, type SessionSyncWorkerTracker } from "./session-sync.js";
 import { type IndexedSession, type SessionManifest } from "./session-sync-state.js";
 import { type SessionMetadata } from "./session-projector.js";
@@ -15,9 +15,18 @@ import { reviewIndexedClaim } from "./evidence-review.js";
 import { reviewClusterIngestion } from "./cluster-review.js";
 import type { QueryPair } from "./query-contract.js";
 import { type SessionHashHit } from "./memory-search.js";
+import { type QmdMaintenancePolicy } from "./qmd-purge-worker.js";
 import { type LegacyImport } from "./qmd-legacy-import.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 export { expandSessionSearchHit } from "./memory-passage.js";
+/**
+ * QMD purge maintenance policy (`qmdMaintenance.*`, bundled from `defaults.json`): coalesced FTS optimize for strict
+ * appends, freelist-driven VACUUM cooldown, incremental-vacuum batch and the bounded shutdown flush.
+ */
+export type QmdMaintenanceConfig = QmdMaintenancePolicy & {
+    /** How long `close()` waits for a deferred FTS optimize before leaving it to the next start (`0` = until done). */
+    shutdownFlushTimeoutMs: number;
+};
 type MemoryReadParams = {
     relPath: string;
     docid?: boolean;
@@ -71,7 +80,19 @@ export type SkillSearchCandidate = SkillCatalogEntry & {
 /** Ignore dependency and dot-directories below a watch root (the root itself may live under a dot-directory). */
 export declare function ignoredWatchPath(roots: readonly string[], path: string, isDirectory: boolean | undefined): boolean;
 export declare function readSkillCatalogEntry(path: string): SkillCatalogEntry;
-export declare function enableSecureDelete(store: QMDStore): void;
+/**
+ * Every QMD connection unblock-memory mutates zeroes the pages it frees, so deleted or superseded plaintext never
+ * survives in the freelist and a withdrawal needs no full VACUUM. A caller that explicitly turns it off afterwards is
+ * still detected (`secureDeleteEnabled`) and owes `vacuum` debt for its mutations.
+ */
+export declare function enableSecureDelete(store: Pick<QMDStore, "internal">): void;
+/**
+ * A brand-new (empty) file-backed index switches to `auto_vacuum = INCREMENTAL`, so `removed` purges can return freed
+ * pages to the OS with `incremental_vacuum` instead of a full VACUUM. QMD creates its schema on open, so the switch
+ * needs a VACUUM, which on an empty index only rewrites the schema pages. Best effort: a busy index stays as it is (a
+ * later full VACUUM converts it). Returns whether the index now runs incremental auto-vacuum.
+ */
+export declare function enableIncrementalAutoVacuum(store: Pick<QMDStore, "internal">): boolean;
 export { cleanupRemovedDocuments } from "./qmd-purge-worker.js";
 export { purgeWithDebt, readPurgeDebt, recordPurgeDebt, updateOwingPurge } from "./qmd-purge-debt.js";
 export declare function buildReadResult({ content, path, from: start, lines, cursor }: {
@@ -96,8 +117,8 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                 [k: string]: {
                     calls: number;
                     outcomes: {
-                        partial?: number | undefined;
                         ok?: number | undefined;
+                        partial?: number | undefined;
                         cancelled?: number | undefined;
                         skipped?: number | undefined;
                         empty?: number | undefined;
@@ -106,7 +127,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
                         failed?: number | undefined;
                     };
                     slowestRecent: {
-                        outcome: "partial" | "ok" | "cancelled" | "skipped" | "empty" | "degraded" | "timed_out" | "failed";
+                        outcome: "ok" | "partial" | "cancelled" | "skipped" | "empty" | "degraded" | "timed_out" | "failed";
                         setupMs?: number | undefined;
                         queueWaitMs?: number | undefined;
                         metadataMs?: number | undefined;
@@ -193,6 +214,8 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         watchRetries?: number;
         /** Exact-duplicate groups turned into review tasks per cluster page (default 10; `0` = unlimited). */
         maxDuplicateGroups?: number;
+        /** QMD purge maintenance policy (`qmdMaintenance`); unset fields take {@link DEFAULT_QMD_MAINTENANCE}. */
+        maintenance?: Partial<QmdMaintenanceConfig>;
     });
     start(): Promise<void>;
     /**
@@ -322,6 +345,12 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         offset?: number;
         sort?: MemoryClusterSort;
     }): Promise<MemoryClusterDetail>;
+    /**
+     * Hold one caller-scoped warm `cluster-read-worker` across a multi-cluster pass (e.g. Steward Crystals) instead of
+     * spawning and tearing down a fresh worker thread on every `fetchCluster` page. Scoped via `AsyncLocalStorage` and
+     * FIFO-serialized so concurrent callers (such as agent cluster tools) never collide on the leased worker.
+     */
+    withClusterReader<T>(fn: () => Promise<T>): Promise<T>;
     listMaintenanceTasks(params?: {
         status?: MaintenanceStatus;
         limit?: number;
@@ -340,7 +369,7 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
         after?: QualityCursor;
         signal: AbortSignal;
     }): Promise<{
-        status: "partial" | "ok";
+        status: "ok" | "partial";
         done: boolean;
         next: QualityCursor | undefined;
         scanned: number;
@@ -364,8 +393,13 @@ export declare class QmdMemoryManager implements MemorySearchManagerContract {
     } | {
         status: "unavailable";
     }>;
+    recordMaintenanceTaskFailure(params: Parameters<CurationStore["recordTaskFailure"]>[0]): {
+        failedAttempts: number;
+        deferred: boolean;
+    } | undefined;
     updateMaintenanceTask(params: {
         id: string;
+        onlyIfPending?: boolean;
         status: Exclude<MaintenanceStatus, "pending">;
         note?: string;
         annotation?: {

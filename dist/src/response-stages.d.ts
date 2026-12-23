@@ -47,7 +47,7 @@ export declare function assessResponseStages(store: ResponseAuditStore, cohort: 
     quality: {
         taskType: {
             type: "choice";
-            choice: "question" | "action" | "other" | "artifact" | "discussion";
+            choice: "question" | "action" | "artifact" | "discussion" | "other";
             confidence: number;
             probabilities: {
                 [x: string]: number;
@@ -149,6 +149,15 @@ export declare function assessResponseStages(store: ResponseAuditStore, cohort: 
             noul: number;
         };
     } & Partial<{
+        sentiment: {
+            type: "choice";
+            choice: "satisfied" | "dissatisfied" | "mixed" | "neutral" | "unrelated" | "unclear";
+            confidence: number;
+            probabilities: {
+                [x: string]: number;
+                [x: number]: number;
+            };
+        };
         annoyance: {
             type: "noul";
             noul: number;
@@ -156,15 +165,6 @@ export declare function assessResponseStages(store: ResponseAuditStore, cohort: 
         frustration: {
             type: "noul";
             noul: number;
-        };
-        sentiment: {
-            type: "choice";
-            choice: "mixed" | "satisfied" | "dissatisfied" | "neutral" | "unrelated" | "unclear";
-            confidence: number;
-            probabilities: {
-                [x: string]: number;
-                [x: number]: number;
-            };
         };
         dissatisfactionIntensity: {
             type: "score";

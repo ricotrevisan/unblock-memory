@@ -17,6 +17,7 @@ const evidencePath = `${directory}/holdout-evidence.json`;
 if (mode === "prepare") {
   const known = await load(`${baseline}/evidence.json`);
   const excludedSessions = new Set(known.map(e => e.session.sessionId));
+  const { MEMORY_DATABASE } = await imp("memory-database");
   const { ResponseTranscriptReader } = await imp("response-episodes");
   const path = `${stateRoot}/agents/main/agent/openclaw-agent.sqlite`;
   const db = new DatabaseSync(path, { readOnly: true });
@@ -30,7 +31,11 @@ if (mode === "prepare") {
       AND json_extract(e.event_json,'$.message.__openclaw.senderId')=?)
     ORDER BY w.session_id LIMIT 500`).all(since, senderId);
   db.close();
-  const reader = new ResponseTranscriptReader(path, "main"), candidates = [];
+  const { ResponsePeople } = await imp("response-identity");
+  const people = new ResponsePeople(`${stateRoot}/agents/main/unblock-memory/${MEMORY_DATABASE}`);
+  const confirmedHumans = people.confirmedHumanKeys();
+  people.close();
+  const reader = new ResponseTranscriptReader(path, "main", confirmedHumans), candidates = [];
   let inspected = 0;
   try {
     for (const row of ids) {

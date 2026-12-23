@@ -11,7 +11,9 @@ import { fileURLToPath } from "node:url";
 import { ListToolsResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
+import { disableAllStewards } from "./helpers/steward-config.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
+import { writeRecallBatch } from "../src/recall-ledger.js";
 import { WorkStore } from "../src/work-store.js";
 import { QmdMemoryRuntime } from "../src/qmd-runtime.js";
 import { QmdMemoryManager } from "../src/manager.js";
@@ -23,9 +25,8 @@ import { PeopleStore } from "../src/people-database.js";
 import { upsertSkillProposal } from "../src/skill-proposals-store.js";
 import { shiftDate } from "../src/people-learning-time.js";
 import type { CaptainsLogExcerptRead } from "../src/steward-captains-log.js";
-import { runStewardExcerptRead } from "../src/steward-transcript.js";
-import type { OutcomeTranscriptRequest, OutcomeTranscriptResult } from "../src/outcome-transcript-worker.js";
-import { openWorkerReader, resolveWorkerSpec } from "../src/worker-threads.js";
+import { runStewardExcerptRead, readActiveSessionWindows } from "../src/steward-transcript.js";
+import { OodaTranscriptSource } from "../src/ooda-transcript-reader.js";
 
 const exec = promisify(execFile);
 const cliPath = fileURLToPath(new URL("../dist/src/ooda-cli.js", import.meta.url));
@@ -224,11 +225,48 @@ test("all 21 real tools expose MCP schemas; Deep Thought searches OODA evidence,
   } finally { clearInterval(keepAlive); }
 });
 
-test("OODA workers extract and publish facts, reconstruct episodes, grade feelings, and correlate durable delivery", async t => {
+test("OODA recall rhythms reuse the same unscoped audience as Whisperer and respect scoped overrides", async t => {
+  const h = await oodaMemory(t, { steward: { ...steward, overnight: {
+    voltaireEnabled: false, postmortemsEnabled: false, recallChatTypes: ["direct", "channel"],
+  } }, sessionRecall: { scope: "all", scopeByChatType: { channel: "thread" } } });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: URL | string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (!String(url).includes("steward.phase3.test")) return decisionReply(body);
+    calls++;
+    const output = body.input.find((item: { type: string }) => item.type === "function_call_output");
+    if (!output) return tool("search_memory", { bm25Query: "cobalt", vectorQuery: "cobalt", corpora: ["sessions"] });
+    const { results } = JSON.parse(String(output.output));
+    return tool("submit_result", { status: "complete", answer: "The lantern is cobalt.", confidence: "high",
+      citations: [{ source: results[0].path, quote: "Remember the cobalt lantern." }] });
+  });
+  await h.service.start();
+  await h.sync();
+  const path = join(h.state, MEMORY_DATABASE);
+  const now = Date.now();
+  for (const chatType of ["channel", "direct"]) for (const days of [7, 14]) {
+    writeRecallBatch(path, [{ kind: "query", record: { agentId: "bill", eventKey: chatType + days, source: "whisperer",
+      createdAtMs: now - days * 86_400_000 + 3_600_000, sessionKey: h.main.context.sessionKey, chatType,
+      provider: "slack", accountId: "work", senderId: "U_MIRA", vecQuery: "What color is the lantern?",
+      queryFallback: false, corpora: ["sessions"], rankingMode: "decision", outcome: "emitted", hits: [] } }]);
+  }
+  const run = () => h.rpc("steward.overnight", { run: true });
+  const first = await run();
+  assert.partialDeepStrictEqual(first, { savedObservations: 2 }, JSON.stringify(first));
+  using db = new DatabaseSync(path, { readOnly: true });
+  const audiences = db.prepare("SELECT audience_key FROM derived_observations ORDER BY audience_key").all();
+  assert.match(String(audiences[0]?.audience_key), /^caller:/);
+  assert.equal(audiences[1]?.audience_key, "ooda:bill");
+  assert.equal(calls, 4);
+  assert.partialDeepStrictEqual(await run(), { savedObservations: 0 });
+  assert.equal(calls, 4);
+});
+
+test("OODA workers extract and publish facts, reconstruct episodes, grade feelings, and report raw signals", async t => {
   const h = await oodaMemory(t, { decisionModel: decisions, recallLedger: { enabled: true },
     steward: { ...steward, outcomeLedger: { matchWindowMs: 500 } },
     extraction: { enabled: true, publish: true, intervalMinutes: 0 },
-    responseAudit: { enabled: false, intervalMinutes: 0, deadlineMs: 0 }, insideOut: { enabled: false } }, "matrix");
+    responseAudit: { enabled: true, intervalMinutes: 0, deadlineMs: 0 }, insideOut: { enabled: false } }, "matrix");
   const { sessionId, runId, principal } = h.main.context;
   const fact = "The cobalt lantern is stored in the west cabinet.";
   const seen: Record<string, unknown>[] = [];
@@ -299,15 +337,17 @@ test("OODA workers extract and publish facts, reconstruct episodes, grade feelin
   const shelf = join(h.state, MEMORY_DATABASE);
   await delay(500);
   const outcome = record(await h.rpc("steward.outcomes", { run: true }));
-  assert.equal(outcome?.status, "ok", JSON.stringify(outcome));
+  assert.deepEqual(outcome,{ status: "retired", kind: "outcome_ledger" });
+  for (const method of ["steward.run", "steward.requeue"] as const) {
+    assert.deepEqual(await h.rpc(method,{ kind:"outcome_ledger", ...(method === "steward.requeue" ? { scope:"bill" } : {}) }),outcome);
+  }
+  const reportSignals = record(await h.rpc("steward.outcomes"));
+  assert.ok(reportSignals?.signals);
   {
     using db = new DatabaseSync(shelf, { readOnly: true });
     assert.ok(Number(db.prepare("SELECT count(*) n FROM recall_queries WHERE run_id=?").get(runId)?.n) > 0);
     assert.ok(Number(db.prepare("SELECT count(*) n FROM recall_reads WHERE run_id=?").get(runId)?.n) > 0);
-    const signals = db.prepare("SELECT signals_json FROM memory_outcomes WHERE session_id=?").all(sessionId);
-    const evidence = signals.map(row => record(JSON.parse(String(row.signals_json))));
-    assert.ok(evidence.some(row => row?.outboundDelivered === true && row.outboundIntentId === "phase3-delivery" &&
-      row.replyEventId === reply.eventId && typeof row.responseEpisodeId === "string"), JSON.stringify(evidence));
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='memory_outcomes'").get(),undefined);
     const human = record(JSON.parse(String(db.prepare("SELECT result FROM response_results WHERE status='ok'").get()?.result)).human);
     assert.equal(human?.provider, "matrix");
     assert.equal(JSON.parse(String(human?.key))[0], "matrix");
@@ -533,15 +573,21 @@ test("CLI resolves OODA_CONFIG and cwd sockets, rejects wrong targets, and repor
     else signal.addEventListener("abort", abort, { once: true });
   }));
   const since = JSON.stringify({ since: 0 });
-  const timed = assert.rejects(run("--timeout-ms", "1500", "extract", "run", "--params", since), /timed out|TimeoutError|operation was aborted/i);
-  await entered.promise;
+  const timed = assert.rejects(run("--timeout-ms", "4000", "extract", "run", "--params", since), /timed out|TimeoutError|operation was aborted/i);
+  await Promise.race([
+    entered.promise,
+    timed.then(() => { throw new Error("CLI timed out before extract.run reached mocked fetch"); }),
+  ]);
   await timed;
   await cancelled.promise;
 
   entered = latch(); cancelled = latch();
   const interrupted = run("extract", "run", "--params", since, "--timeout-ms", "0");
   const rejected = assert.rejects(interrupted, /Interrupted/);
-  await entered.promise;
+  await Promise.race([
+    entered.promise,
+    rejected.then(() => { throw new Error("CLI exited before extract.run reached mocked fetch"); }),
+  ]);
   interrupted.child.kill("SIGINT");
   await rejected;
   await cancelled.promise;
@@ -758,6 +804,20 @@ test("syncRetryMs and syncRetryMaxMs configure the failed commit-sync backoff", 
   }
 });
 
+test("OODA plugin config resolves and validates qmdMaintenance like the OpenClaw surface", async t => {
+  const h = await oodaMemory(t);
+  const resolve = (qmdMaintenance: unknown) =>
+    resolveOodaConfig({ ...h.host, pluginConfig: { ...h.host.pluginConfig, qmdMaintenance } }).config.qmdMaintenance;
+  assert.equal(resolveOodaConfig(h.host).config.qmdMaintenance.supersededOptimizeIntervalMs, 600_000);
+  assert.deepEqual(resolve({ supersededOptimizeIntervalMs: 0, vacuumMinFreelistRatio: 0.5, vacuumCooldownMs: 0, incrementalVacuumPages: 0 }), {
+    supersededOptimizeIntervalMs: 0, vacuumMinFreelistRatio: 0.5, vacuumCooldownMs: 0, incrementalVacuumPages: 0,
+    shutdownFlushTimeoutMs: 5000,
+  });
+  for (const invalid of [{ vacuumMinFreelistRatio: 2 }, { vacuumCooldownMs: -1 }, { incrementalVacuumPages: 0.5 }, { unknown: 1 }]) {
+    assert.throws(() => resolve(invalid), /qmdMaintenance/u, JSON.stringify(invalid));
+  }
+});
+
 test("a throwing OODA disposer does not skip later cleanup or strand the replacement", async t => {
   const h = await oodaMemory(t);
   const subscribe = h.host.transcripts.onCommitted.bind(h.host.transcripts);
@@ -906,55 +966,11 @@ test("windowed workers retain backdated evidence without hydrating the out-of-wi
   }
   const { env } = resolveOodaConfig(h.host);
   assert.equal(env.transcriptSource.kind, "ooda");
-  const worker = openWorkerReader<OutcomeTranscriptRequest, OutcomeTranscriptResult>(
-    resolveWorkerSpec(new URL("../src/outcome-transcript-worker.ts", import.meta.url)), { workerData: env.transcriptSource });
-  try {
-    const evidence = await worker.request({ sessionId, from, through });
-    assert.ok("branch" in evidence && evidence.branch);
-    assert.deepEqual(evidence.branch.replies.get(runId), [{ at: reply.occurredAt, id: reply.eventId }]);
-  } finally { await worker.close(); }
   const log = await runStewardExcerptRead<CaptainsLogExcerptRead>("captains-log", {
     databasePath: h.dbPath, agentId: "bill", transcriptSource: env.transcriptSource, excludeChatTypes: [], from, to: through,
     cursor: {}, maxSessions: 0, maxCharsPerSession: 0,
   }, undefined, () => assert.fail("OODA excerpts must run in a worker"));
   assert.deepEqual(log.excerpts[0]?.messages.map(message => message.text), ["Remember the cobalt lantern.", "Backfilled answer about the cobalt lantern."]);
-});
-
-test("Slack receipts only confirm reply delivery when Core exposes a delivery action", async t => {
-  const h = await oodaMemory(t, { recallLedger: { enabled: true }, steward: { ...steward, outcomeLedger: { matchWindowMs: 1000 } } });
-  const principal = h.main.context.principal;
-  const cases = [
-    { id: "legacy", action: undefined, text: "A real Slack reply", delivered: undefined },
-    { id: "post", action: "post", text: "A real Slack reply", delivered: true },
-    { id: "delete", action: "delete", text: "A real Slack reply", delivered: false },
-    { id: "no-reply", action: undefined, text: "`NO_REPLY`", delivered: undefined },
-  ] as const;
-  const sessions = cases.map(({ id }) => h.commit(`slack:direct:${id}`, principal, "Remember the cobalt lantern.").context);
-  await h.service.start();
-  await h.sync();
-  writeFileSync(`${h.dbPath}.intent-actions`, JSON.stringify({ post: "post", delete: "delete" }));
-  const replies = [];
-  for (const [i, { id, text }] of cases.entries()) {
-    const context = sessions[i]!;
-    const { runId, sessionId } = context;
-    await h.call("memory_search", { query: "cobalt lantern", corpora: ["sessions"] }, context);
-    replies.push(h.writer.appendEvent(sessionId, { kind: "assistant", role: "assistant", runId, payload: { text } }));
-    h.writer.recordOutboundIntent({ operationId: id, sessionId, runId, medium: "slack", status: "committed",
-      target: { channelId: principal.channelId!, threadId: principal.threadId }, platformReceipt: { externalId: id } });
-  }
-  await delay(1020);
-  const result = record(await h.rpc("steward.outcomes", { run: true }));
-  assert.ok(Number(result?.measured) >= cases.length, JSON.stringify(result));
-  using db = new DatabaseSync(join(h.state, MEMORY_DATABASE), { readOnly: true });
-  for (const [i, { id, delivered }] of cases.entries()) {
-    const signals = db.prepare("SELECT signals_json FROM memory_outcomes WHERE session_id=?").all(sessions[i]!.sessionId)
-      .map(row => JSON.parse(String(row.signals_json)));
-    assert.ok(signals.length, id);
-    for (const signal of signals) {
-      assert.equal(signal.outboundDelivered, delivered, id);
-      assert.equal(signal.replyEventId, id === "no-reply" ? undefined : replies[i]!.eventId, id);
-    }
-  }
 });
 
 test("Fleet manual-only disables startup pulls and still supports an abortable unlimited request", async t => {
@@ -1041,13 +1057,67 @@ test("RPC abort and config reload drain an extraction lease; opted-in Steward sc
     using db = new DatabaseSync(dbPath, { readOnly: true });
     assert.equal(db.prepare("SELECT owner FROM extraction_worker WHERE id=1").get()?.owner, null);
   }
-  await h.service.onConfigReload?.({ ...h.host.pluginConfig, steward: { enabled: true, outcomeLedger: { enabled: true },
-    peopleShadow: { enabled: false }, captainsLog: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false },
-    overnight: { enabled: false }, skills: { enabled: false } } });
-  await eventually(() => h.rpc("steward.status"), status => JSON.stringify(status).includes("outcome_ledger"));
+  await h.service.onConfigReload?.({ ...h.host.pluginConfig, steward: disableAllStewards({ expectations: { enabled: true, sweep: false } }) });
+  await eventually(() => h.rpc("steward.status"), status => JSON.stringify(status).includes("expectations"));
   assert.equal(infer, 1, "enabling one deterministic lane does not launch other pipelines");
   await h.service.stop();
   assert.equal(h.listeners.size, 0);
   using db = new DatabaseSync(dbPath, { readOnly: true });
   assert.equal(db.prepare("SELECT count(*) n FROM work_items WHERE status='running'").get()?.n, 0);
+});
+
+test("OodaTranscriptSource.windowActivity returns null on unreadable preview DB so Steward holds capture window", async t => {
+  const h = await oodaMemory(t);
+  const receipt = h.commit("slack:channel:C123", h.main.context.principal, "Please ship the quarterly report.");
+  using source = await OodaTranscriptSource.open({
+    kind: "ooda",
+    agentId: "bill",
+    moduleUrl: h.host.transcripts.readerModuleUrl,
+    dbPath: h.host.transcripts.dbPath,
+  });
+  const branch = source.branchMetadata(receipt.event.sessionId);
+  assert.ok(branch);
+  const now = Date.now() + 60_000;
+  // Normal WAL preview returns activity, and an out-of-range window returns undefined (distinct from null).
+  const active = source.windowActivity(branch, 0, 0, now);
+  assert.ok(active && active.latestSeq >= 1);
+  assert.strictEqual(source.windowActivity(branch, 0, now + 10_000, now + 20_000), undefined);
+
+  // Simulate an unreadable rollback hot journal: preview must fail closed with null so readActiveSessionWindows returns missing.
+  const journalPath = `${h.host.transcripts.dbPath}-journal`;
+  writeFileSync(journalPath, "hot-journal");
+  try {
+    assert.strictEqual(source.windowActivity(branch, 0, 0, now), null);
+    const result = readActiveSessionWindows(
+      { databasePath: h.host.transcripts.dbPath, agentId: "bill", excludeChatTypes: [], from: 0, to: now },
+      "empty",
+      () => "read",
+      "missing",
+      source,
+    );
+    assert.equal(result, "missing");
+  } finally {
+    if (existsSync(journalPath)) unlinkSync(journalPath);
+  }
+});
+
+test("OodaTranscriptSource rethrows caller visit errors instead of returning unreadable", async t => {
+  const h = await oodaMemory(t);
+  const receipt = h.commit("slack:channel:C999", h.main.context.principal, "Callback failure propagation check.");
+  using source = await OodaTranscriptSource.open({
+    kind: "ooda",
+    agentId: "bill",
+    moduleUrl: h.host.transcripts.readerModuleUrl,
+    dbPath: h.host.transcripts.dbPath,
+  });
+  const branch = source.branchMetadata(receipt.event.sessionId);
+  assert.ok(branch);
+  const boom = new Error("caller visitor exploded");
+  assert.throws(() => source.scanBranch(branch, () => { throw boom; }), err => err === boom);
+  assert.throws(() => source.scanWindow(branch, () => { throw boom; }, { from: 0, through: Date.now() + 60_000 }), err => err === boom);
+  await assert.rejects(() => source.scanVisible(branch, () => { throw boom; }), err => err === boom);
+  // Positive control: the SQLite snapshot rolled back cleanly and subsequent reads still succeed.
+  const seen: string[] = [];
+  assert.equal(source.scanBranch(branch, event => { seen.push(event.eventId); }), "ready");
+  assert.ok(seen.includes(receipt.event.eventId));
 });

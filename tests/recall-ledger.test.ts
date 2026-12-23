@@ -217,12 +217,13 @@ test("the writer upgrades unstamped v1 exposure tables and preserves historical 
   const events = (eventKey: string, recipeHash?: string) => [
     { kind: "query", record: sampleQuery({ eventKey, createdAtMs: now, recipeHash }) },
     { kind: "skill_routing", record: { eventKey, createdAtMs: now, agentId: "bill", mode: "direct",
-      candidateCount: 1, emitted: ["/skills/a/SKILL.md"], scores: [], outcome: "emitted", recipeHash } },
+      candidateCount: 1, emitted: ["/skills/a/SKILL.md"], fresh: ["/skills/a/SKILL.md"], scores: [], outcome: "emitted", recipeHash } },
   ] as const;
   const tables = ["recall_queries", "skill_routing_events"];
   writeRecallBatch(dbPath, events("legacy"));
   const legacy = new DatabaseSync(dbPath);
   try {
+    legacy.exec("ALTER TABLE skill_routing_events DROP COLUMN fresh_json");
     const hasRecipe = legacy.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name='recipe_hash'");
     for (const table of tables) {
       if (hasRecipe.get(table)) legacy.exec(`ALTER TABLE ${table} DROP COLUMN recipe_hash`);
@@ -237,6 +238,8 @@ test("the writer upgrades unstamped v1 exposure tables and preserves historical 
 
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
+    const freshness = db.prepare("SELECT fresh_json FROM skill_routing_events ORDER BY id").all();
+    assert.deepEqual(freshness.map(row => row.fresh_json), [null, ...Array(3).fill('["/skills/a/SKILL.md"]')]);
     for (const table of tables) {
       const rows = db.prepare(`SELECT event_key, recipe_hash FROM ${table} ORDER BY id`).all();
       assert.deepEqual(rows.map(row => [row.event_key, row.recipe_hash]),
@@ -548,8 +551,13 @@ test("purgeRecallPerson never creates tables in an uninitialized DB", async () =
   try {
     const emptyDb = join(root, "empty.sqlite");
     const dbInit = openMemoryDatabase(emptyDb);
+    const beforeSchema = dbInit.prepare("SELECT type, name FROM sqlite_schema ORDER BY type, name").all();
     dbInit.close();
     assert.deepEqual(purgeRecallPerson(emptyDb, { provider: "slack", senderId: "U123" }), { queries: 0, skillEvents: 0, turns: 0, fallbackSearches: 0 });
+    const dbAfter = openMemoryDatabase(emptyDb);
+    const afterSchema = dbAfter.prepare("SELECT type, name FROM sqlite_schema ORDER BY type, name").all();
+    dbAfter.close();
+    assert.deepEqual(afterSchema, beforeSchema, "purgeRecallPerson must never create tables or indexes on an uninitialized DB");
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -17,7 +17,10 @@ import { DEFAULTS } from "../src/defaults.js";
 import { EXTRACTED_COLLECTION, extractedPath } from "../src/extraction-index.js";
 import { ExtractionStore } from "../src/extraction-store.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
-import { OutcomeLedgerStore, runOutcomeLedgerPass } from "../src/outcome-ledger.js";
+import { grade, memoryHit } from "./helpers/outcome-signals.js";
+import { openRecallLedger } from "../src/recall-ledger.js";
+import { configuredResponseCohort } from "../src/response-audit.js";
+import { resolveConfig } from "../src/config.js";
 import { purgeRecallPerson } from "../src/recall-ledger.js";
 import { registerUnblockMemory, resolveFlushPlan } from "../src/plugin.js";
 import { QmdMemoryManager } from "../src/manager.js";
@@ -26,6 +29,7 @@ import { resolveSource } from "../src/sources.js";
 import { runExpectationsPass } from "../src/steward-expectations.js";
 import { WorkStore } from "../src/work-store.js";
 import { createEventsDatabase, insertEventSession } from "./helpers/session-database.js";
+import { ALL_STEWARDS_OFF, disableAllStewards } from "./helpers/steward-config.js";
 import { tempDir } from "./helpers/temp-dir.js";
 
 test("plugin registration defers tokenizer construction and failed warmup never starts QMD or crashes the gateway", async t => {
@@ -768,22 +772,22 @@ test("steward: memory-steward CLI always registers; deep_thought and the shadow 
   const metadata = register({ steward: { enabled: true, peopleShadow: { enabled: true } } }, "cli-metadata");
   assert.ok(metadata.cli.includes("memory-steward"), "CLI descriptors are available to cli-metadata loads");
   assert.equal(metadata.hooks.length, 0, "cli-metadata never starts background work");
-  const shadowHooks = register({ steward: { enabled: true, peopleShadow: { enabled: true } } }).hooks;
-  const quietHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
-    skills: { enabled: false } } }).hooks;
-  const crystalsOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, overnight: { enabled: false }, skills: { enabled: false } } }).hooks;
-  const overnightOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, skills: { enabled: false } } }).hooks;
-  const skillsOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false } } }).hooks;
-  const ledgerOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    expectations: { enabled: false } } }).hooks;
-  const expectationsOnlyHooks = register({ steward: { enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false } } }).hooks;
-  assert.equal(ledgerOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
-    "the default-on Outcome Ledger alone still starts the background Steward loop");
+  const shadowHooks = register({ steward: disableAllStewards({ peopleShadow: { enabled: true } }) }).hooks;
+  const quietHooks = register({ steward: disableAllStewards() }).hooks;
+  // Omit `maintenance` so this verifies both default-on behavior and solo scheduler admission.
+  const { maintenance: _defaultMaintenance, ...otherPassesOff } = ALL_STEWARDS_OFF;
+  const maintenanceOnlyHooks = register({ steward: otherPassesOff }).hooks;
+  assert.equal(maintenanceOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
+    "the default-on Maintenance pass alone still starts the background Steward loop");
+  const crystalsOnlyHooks = register({ steward: disableAllStewards({ crystals: { enabled: true } }) }).hooks;
+  const overnightOnlyHooks = register({ steward: disableAllStewards({ overnight: { enabled: true } }) }).hooks;
+  const skillsOnlyHooks = register({ steward: disableAllStewards({ skills: { enabled: true } }) }).hooks;
+  const ledgerOnlyHooks = register({ steward: disableAllStewards({ outcomeLedger: { enabled: true } }) }).hooks;
+  const expectationsOnlyHooks = register({ steward: disableAllStewards({ expectations: { enabled: true } }) }).hooks;
+  const captainsLogOnlyHooks = register({ steward: disableAllStewards({ captainsLog: { enabled: true } }) }).hooks;
+  assert.equal(captainsLogOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
+    "the default-on Captain's Log pass alone still starts the background Steward loop");
+  assert.deepEqual(ledgerOnlyHooks, quietHooks, "the retired ledger never starts a loop");
   assert.equal(expectationsOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
     "the default-on Expectations pass alone still starts the background Steward loop (no runner needed)");
   assert.equal(crystalsOnlyHooks.filter(name => name === "gateway_start").length, shadowHooks.filter(name => name === "gateway_start").length,
@@ -938,11 +942,11 @@ const channelTurn = (runId: string, senderId = "U-bob") => ({
   messageProvider: "slack", channel: "slack", accountId: "workspace", chatId: "c0launch", channelId: "c0launch", senderId,
 });
 
-test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectations pass and whispered on a matching turn", async t => {
+test("integration: a scoped blocker expectation is whispered on a matching turn and never leaks to a DM", async t => {
   const plugin = await integrationPlugin(t, { decisionModel: { enabled: false } });
-  // The WorkStore opens (and marks) the plugin memory database, exactly as the Steward tick does.
   const store = new WorkStore(plugin.dbPath);
   try {
+    // Legacy Captain's Log [BLOCKED] rows are no longer mirrored into expectations (expectations owns open loops).
     store.db.exec(`CREATE TABLE captains_log_entries (
       id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, day TEXT NOT NULL, captured_at_ms INTEGER NOT NULL, section_hash TEXT NOT NULL,
       ordinal INTEGER NOT NULL, topic TEXT NOT NULL, summary TEXT NOT NULL, blocked INTEGER NOT NULL CHECK(blocked IN (0, 1)),
@@ -954,10 +958,17 @@ test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectatio
 
     const turn = { prompt: "Any update on the Acme sync?", messages: [] };
     assert.equal(await plugin.prompt(turn, channelTurn("before-pass")), undefined, "nothing is whispered before ingestion");
-    // No runner: deterministic ingestion only, zero model cost.
     const pass = await runExpectationsPass({ agentId: "bill", workStore: store, owner: "integration" });
     assert.equal(pass.status, "deterministic_only", JSON.stringify(pass));
-    assert.equal(pass.deterministic?.captainsLog.upserted, 1);
+    assert.equal(await plugin.prompt(turn, channelTurn("after-empty")), undefined, "Captain's Log blockers are not mirrored");
+
+    // Insert a canonical blocker expectation in the channel audience.
+    const now = Date.now();
+    store.db.prepare(`INSERT INTO expectations (id, agent_id, dedup_key, kind, source_kind, source_ref, audience_key, chat_type,
+        channel, summary, expected_state, trigger_spec_json, evidence_json, status, created_at_ms, updated_at_ms, last_evidence_at_ms)
+      VALUES ('exp-1', 'bill', 'session_steward:shopify', 'blocker', 'session_steward', 's-launch', 'channel:slack:workspace:c0launch',
+        'channel', '#c0launch', 'Shopify API quota', 'Acme catalog sync is blocked on the Shopify API quota', ?, '{}', 'open', ?, ?, ?)`)
+      .run(JSON.stringify({ channels: ["#c0launch", "c0launch"] }), now - 60_000, now - 60_000, now - 60_000);
   } finally { store.close(); }
 
   const turn = { prompt: "Any update on the Acme sync?", messages: [] };
@@ -969,14 +980,14 @@ test("integration: a Captain's Log [BLOCKED] entry is ingested by the Expectatio
   assert.equal(hint!.summary, "Shopify API quota");
   assert.equal(hint!.expectedState, "Acme catalog sync is blocked on the Shopify API quota");
   assert.deepEqual(hint!.matchedBy, ["channel_match", "active_blocker"]);
-  // A scoped Captain's Log blocker must never become a workspace-wide whisper.
+  // A scoped blocker must never become a workspace-wide whisper.
   const dm = await plugin.prompt(turn, { trigger: "user", agentId: "bill", sessionKey: "agent:bill:slack:direct:u-bob",
     sessionId: "s-dm", runId: "dm-1", messageProvider: "slack", accountId: "workspace", senderId: "U-bob" });
   assert.equal(dm, undefined);
 
   const listed = await plugin.cli("expectations", "--agent", "bill");
   assert.equal((listed.summary as { byStatus: { open: number } }).byStatus.open, 1);
-  assert.deepEqual((listed.expectations as { sourceKind: string }[]).map(item => item.sourceKind), ["captains_log"]);
+  assert.deepEqual((listed.expectations as { sourceKind: string }[]).map(item => item.sourceKind), ["session_steward"]);
 });
 
 test("integration: a saved deep_thought synthesis is whispered by the Memory Whisperer until its QMD generation advances", async t => {
@@ -1166,11 +1177,9 @@ test("integration: recipeHash stamped on memory_search and skill exposures flows
     assert.deepEqual(db.prepare("SELECT recipe_hash FROM skill_routing_events").all().map(row => row.recipe_hash), ["skill-b"]);
   } finally { db.close(); }
 
-  const store = new WorkStore(plugin.dbPath);
-  try {
-    const pass = await runOutcomeLedgerPass({ agentId: "bill", owner: "integration", workStore: store, now: () => Date.now() + 3_600_000 });
-    assert.equal(pass.status, "ok", JSON.stringify(pass));
-  } finally { store.close(); }
+  // The fresh skill has now had its full opening window.
+  using mature = new DatabaseSync(plugin.dbPath);
+  mature.exec("UPDATE skill_routing_events SET created_at_ms=created_at_ms-3600000");
   const outcomes = await plugin.cli("outcomes", "--agent", "bill");
   assert.deepEqual(Object.keys(outcomes.byRecipe as object).sort(), ["mem-b", "skill-b"]);
   assert.equal((await plugin.cli("outcomes", "--agent", "bill", "--recipe", "skill-b")).totalOutcomes, 1);
@@ -1193,11 +1202,13 @@ const memoryEntries = (result: { appendContext: string } | undefined) => {
 };
 
 test("integration: brightness outcome_v1 re-orders live Memory Whisperer finalists and stamps brightness:outcome_v1 on recall_queries", async t => {
+  const responseAudit = { enabled: true, senderIds: ["sender"] };
   judgeByExcerpt(t, excerpt => excerpt.startsWith("Alpha") ? 0.92 : 0.9);
   const plugin = await integrationPlugin(t, {
     corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }],
     decisionModel: { apiKey: "fake-secret", timeoutMs: 1000 },
     recallLedger: { enabled: true },
+    responseAudit,
     // One-line A/B arm flip: no recipeHash set, so the recipe labels its own exposures.
     memoryWhisperer: { enabled: true, corpora: ["memory"], mode: "legacy", api: { endpoint: "" }, brightness: { recipe: "outcome_v1" } },
     expectationsWhisperer: { enabled: false },
@@ -1215,17 +1226,14 @@ test("integration: brightness outcome_v1 re-orders live Memory Whisperer finalis
       },
     } }),
   });
-  // Outcome Ledger evidence: Beta helped recent turns, Alpha hurt one.
-  const store = new WorkStore(plugin.dbPath);
-  try {
-    const ledger = new OutcomeLedgerStore(store.db);
-    const insert = ledger.db.prepare(`INSERT INTO memory_outcomes
-      (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-      VALUES (?,'bill','memory_hit',?,?,1,'turn','{}',?)`);
-    insert.run("o-1", beta, "helped", Date.now() - 3_600_000);
-    insert.run("o-2", beta, "helped", Date.now() - 7_200_000);
-    insert.run("o-3", alpha, "hurt", Date.now() - 3_600_000);
-  } finally { store.close(); }
+  {
+    using history = openRecallLedger(plugin.dbPath);
+    memoryHit(history,"old1",beta,Date.now()-3_600_000,true,"bill");
+    memoryHit(history,"old2",beta,Date.now()-7_200_000,true,"bill");
+    const at = Date.now()-3_600_000;
+    memoryHit(history,"old3",alpha,at,false,"bill");
+    grade(history,"old3",at,"old3","correction",false,configuredResponseCohort(resolveConfig({ responseAudit })));
+  }
 
   const result = await plugin.prompt({ prompt: "When does the release train leave?", messages: [] }, channelTurn("bright-1"));
   assert.deepEqual(memoryEntries(result).map(entry => entry.source), [beta, alpha],
@@ -1234,10 +1242,10 @@ test("integration: brightness outcome_v1 re-orders live Memory Whisperer finalis
 
   const db = new DatabaseSync(plugin.dbPath, { readOnly: true });
   try {
-    assert.deepEqual(db.prepare("SELECT source, recipe_hash, outcome FROM recall_queries").all().map(row => ({ ...row })),
+    assert.deepEqual(db.prepare("SELECT source, recipe_hash, outcome FROM recall_queries WHERE recipe_hash!='default'").all().map(row => ({ ...row })),
       [{ source: "whisperer", recipe_hash: "brightness:outcome_v1", outcome: "emitted" }]);
     const hits = db.prepare(`SELECT source_path, pre_brightness_rank, final_rank, brightness_score, brightness_boost,
-      emotion_salience, emotion_bonus FROM recall_hits WHERE disposition='emitted' ORDER BY final_rank`).all();
+      emotion_salience, emotion_bonus FROM recall_hits WHERE disposition='emitted' AND final_rank IS NOT NULL ORDER BY final_rank`).all();
     assert.deepEqual(hits.map(row => [row.source_path, row.pre_brightness_rank, row.final_rank]), [[beta, 2, 1], [alpha, 1, 2]]);
     assert.ok(Number(hits[0]!.brightness_score) > 0);
     assert.ok(Number(hits[1]!.brightness_score) < 0);

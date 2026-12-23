@@ -8,6 +8,7 @@ import { type InsideOutConfig } from "./inside-out-config.js";
 import { type SafetyWhispererConfig } from "./safety-config.js";
 import { type MyTurnConfig } from "./my-turn.js";
 import type { RecallLedgerConfig } from "./recall-ledger.js";
+import type { QmdMaintenanceConfig } from "./manager.js";
 import { type StewardConfig } from "./steward-config.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type ExpectationsWhispererConfig } from "./expectations-whisperer.js";
@@ -42,6 +43,13 @@ export type DecisionModelPluginConfig = {
     apiKey?: string;
     apiKeyFile?: string;
     timeoutMs: number;
+};
+export type ExtractionModelPluginConfig = {
+    endpoint?: string;
+    model?: string;
+    apiKey?: string;
+    apiKeyFile?: string;
+    timeoutMs?: number;
 };
 export declare const HOST_PROMPT_HOOK_TIMEOUT_MS = 15000;
 export declare const WHISPERER_NAMES: readonly ["memory", "skill", "people", "myTurn", "expectations", "safety"];
@@ -96,6 +104,7 @@ export type UnblockMemoryConfig = {
         executable?: string;
     };
     decisionModel: DecisionModelPluginConfig;
+    extractionModel?: ExtractionModelPluginConfig;
     qualityAudit: {
         enabled: boolean;
         corpora: readonly string[];
@@ -117,9 +126,14 @@ export type UnblockMemoryConfig = {
         };
         slackDirectory?: {
             maxEntriesPerRun: number;
+            autoSyncIntervalMinutes: number;
+            autoSyncMaxEntriesPerRun: number;
         };
         todos: {
             maxOpen: number;
+            autoResolve: boolean;
+            incompleteIdentityExpireMinutes: number;
+            softDeleteReviewExpireMinutes: number;
         };
         learning: PeopleLearningConfig;
     };
@@ -181,7 +195,11 @@ export type UnblockMemoryConfig = {
     /** On by default: open commitments, blockers and todos from the `expectations` table (read-only, zero model cost). */
     expectationsWhisperer: ExpectationsWhispererConfig;
     whispererTriggers: WhispererTriggersConfig;
+    /** Optional aggregate character cap across all `<unblock_memory>` whisperer sections (`0` = unlimited). */
+    whispererMaxInjectedChars: number;
     recallLedger: RecallLedgerConfig;
+    /** QMD index purge maintenance (FTS optimize coalescing, VACUUM policy); never weakens what a purge erases. */
+    qmdMaintenance: QmdMaintenanceConfig;
     /** Off unless configured: `deep_thought` curator and People shadow adjudication. */
     steward: StewardConfig;
 };

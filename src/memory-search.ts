@@ -619,11 +619,12 @@ export async function searchMemory(manager: MemoryCandidateManager, queries: Que
       try {
         const request = memoryUsefulnessRequest(conversation, {
           excerpt: hit.snippet, corpus: hit.corpus, sourcePath: hit.path,
-          // Observation dates let the judge order contradictory dated observations (e.g. 2025 vs 2026).
+          // Observation, session-message, and file-corpus modification dates let the judge order contradictory evidence.
           dates: [...new Set([
             ...(hit.extracted?.observedAt ? [hit.extracted.observedAt] : []),
             ...(hit.sessionMessages?.flatMap(message => message.timestamp ? [message.timestamp] : [])
               ?? (hit.messageTimestamp ? [hit.messageTimestamp] : [])),
+            ...(hit.corpus !== "sessions" && !hit.extracted?.observedAt && hit.modifiedAt ? [hit.modifiedAt] : []),
           ])],
         }, asOf, options.model);
         const { probability, usage } = await abortable(

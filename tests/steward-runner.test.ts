@@ -46,8 +46,9 @@ test("config defaults, nested overrides and strict boundaries", () => {
   assert.deepEqual(config, {
     enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
     maxActiveBackground: 1,
+    maxPassMinutes: 0,
     shutdownGraceMs: 5000, work: { maxStrikes: 3 },
-    provider: { stream: true, maxTransientRetries: 2, retryBaseMs: 100, maxSchemaRetries: 1, maxResponseBytes: 16 * 1024 * 1024 },
+    provider: { stream: true, maxTransientRetries: 2, maxConsecutiveFailures: 2, retryBaseMs: 100, maxSchemaRetries: 1, maxResponseBytes: 16 * 1024 * 1024 },
     deepThought: {
       enabled: true, maxTurns: 0, maxToolCalls: 0, maxConcurrent: 0, timeoutMs: 0, syncWaitMs: 65_000, jobRetentionMs: 1_800_000,
       wrapUpReserveMs: 20_000, maxToolResultChars: 0, maxInputTokens: 0, searchRanking: "retrieval", searchMinUsefulness: 0,
@@ -61,18 +62,18 @@ test("config defaults, nested overrides and strict boundaries", () => {
     captainsLog: {
       enabled: true, intervalMinutes: 180, lookbackMinutes: 190, maxSessionsPerRun: 0,
       maxCharsPerSession: 0, maxExistingLogChars: 0, timeoutMs: 0, excludeChatTypes: ["direct"],
+      dailyLogChatTypes: ["workspace", "channel"],
       includeEmotionalSalience: true, minSalienceScore: 0.7, minAbsoluteIntensity: 2.2, minRelativeIntensity: 1.5,
     },
     outcomeLedger: {
       enabled: true, intervalMinutes: 60, lookbackMs: 604_800_000, maxRowsPerPass: 0, publicationChunkSize: 200, matchWindowMs: 1_800_000, retentionDays: 0,
     },
     expectations: {
-      enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, sweepAfterMinutes: 1440, maxSessionsPerRun: 0,
-      maxCharsPerSession: 0, maxSweepItems: 0, sweepBatchSize: 25, maxSweepEvidenceChars: 100_000, timeoutMs: 0, excludeChatTypes: ["direct"], workspaceSweepChatTypes: ["channel"],
-      extract: true, sweep: true, blockerAutoExpireMinutes: 4320,
-      captainsLogDecisionResolve: true, captainsLogResolveChatTypes: ["workspace", "channel"],
-      captainsLogResolveMinConfidence: 0.85, captainsLogResolveTimeoutMs: 15_000,
-      decisionBatchSize: 24, maxVerifyAttempts: 3, mirrorSelfWork: true, signalBridge: true,
+      enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, maxSessionsPerRun: 0,
+      maxCharsPerSession: 0, timeoutMs: 0, excludeChatTypes: ["direct"],
+      extract: true, blockerAutoExpireMinutes: 4320, undatedExpireMinutes: 20160, overdueGraceMinutes: 10080,
+      decisionResolveChatTypes: ["workspace", "channel"], decisionResolveMinConfidence: 0.85,
+      decisionResolveTimeoutMs: 15_000, decisionBatchSize: 24, mirrorSelfWork: true, signalBridge: true,
     },
     crystals: {
       enabled: true, intervalMinutes: 360, reclusterMinIntervalMinutes: 720, autoRecluster: true, minClusterSize: 3,
@@ -82,9 +83,10 @@ test("config defaults, nested overrides and strict boundaries", () => {
     },
     overnight: {
       enabled: true, intervalMinutes: 720, voltaireEnabled: true, postmortemsEnabled: true, preAnswerEnabled: true, lookbackDays: 30,
+      includeResponseExcerpts: false, maxExcerptChars: 1200,
       minRecurrence: 2, lookaheadMinutes: 720, maxVoltairePerRun: 5, maxPostmortemsPerRun: 5, maxPreAnswersPerRun: 3,
       minConfidence: "medium", recallChatTypes: ["channel", "group"], saveDerivedObservations: true, writeDailyLogNotes: true,
-      dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, timeoutMs: 0,
+      dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, minReinvestigateMinutes: 1440, timeoutMs: 0,
     },
     // Review-only self-writing skills: on by default, pinned explicitly so a default change is a visible test change.
     skills: {
@@ -95,6 +97,11 @@ test("config defaults, nested overrides and strict boundaries", () => {
       maxEvidencePerSkill: 12, maxEvidenceChars: 1200, maxSkillBodyChars: 8000, maxDescriptionChars: 0,
       allowedCorpora: ["memory", "knowledge"], allowedAudiences: ["workspace"], allowedChatTypes: ["workspace", "channel"],
       newSkillMinHits: 3, newSkillMinBrightness: 0.75, coverageMinOverlap: 0.5, timeoutMs: 0,
+      autoApplyEnabled: true, autoApplyKinds: ["description_update", "pitfall_patch", "new_skill"], autoApplyMaxPerRun: 0,
+    },
+    maintenance: {
+      enabled: true, intervalMinutes: 360, maxTasksPerRun: 0, maxTaskAttempts: 3, maxContextChars: 8000, timeoutMs: 0,
+      autoAuditQuality: true, auditMaxPagesPerRun: 5,
     },
   });
   const overridden = resolveStewardConfig({
@@ -145,6 +152,10 @@ test("credential overrides never inherit a decision key across origins or after 
   const c = resolveStewardConfig({ enabled: true });
   const decision = { enabled: true, endpoint: "https://codex.unblocklabs.ai/v1/decisions", apiKey: "decision-key", model: "d", timeoutMs: 1000 };
   assert.equal(await resolveStewardCredential(c, decision), "decision-key");
+  assert.equal(await resolveStewardCredential(c, { ...decision, enabled: false }), "decision-key",
+    "same-origin Steward still resolves the shared credential when decisionModel is disabled");
+  assert.equal(await resolveStewardCredential({ ...c, endpoint: "not a url" }, decision), undefined,
+    "malformed endpoint fails closed instead of throwing");
   assert.equal(await resolveStewardCredential({ ...c, endpoint: "https://other.test/v1/responses" }, decision), undefined);
   assert.equal(await resolveStewardCredential({ ...c, apiKey: "explicit" }, decision), "explicit");
   assert.equal(await resolveStewardCredential({ ...c, apiKeyFile: "/nonexistent/b2-test-secret" }, decision), undefined);
@@ -728,6 +739,31 @@ test("SSE streaming decodes response.completed, response.failed, error, and prem
   assert.ok(ds.ok);
   assert.deepEqual(ds.data, { answer: "streamed" });
 
+  // SSE chunk boundaries: CR|LF split across chunks, lone-CR delimiters, \n|\n split across chunks, and oversized frame rejection.
+  const splitBoundaries = scriptedWith(instant, sse([
+    `data: {"type":"response.output_text.delta","delta":"a"}\r`,
+    `\n\r`,
+    `\ndata: ${completedBody}\r\r`,
+  ]));
+  const sb = await splitBoundaries.runner.complete(complete);
+  assert.ok(sb.ok);
+  assert.deepEqual(sb.data, { answer: "streamed" });
+
+  const splitLf = scriptedWith(instant, sse([
+    `data: {"type":"response.output_text.delta","delta":"b"}\n`,
+    `\ndata: ${completedBody}\n`,
+    `\n`,
+  ]));
+  const sl = await splitLf.runner.complete(complete);
+  assert.ok(sl.ok);
+  assert.deepEqual(sl.data, { answer: "streamed" });
+
+  const hugeFrame = scriptedWith(smallCap, sse([`data: {"type":"response.output_text.delta","delta":"${"z".repeat(600)}"}`]));
+  const hf = await hugeFrame.runner.complete(complete);
+  assert.ok(!hf.ok);
+  assert.equal(hf.code, "invalid_output");
+  assert.match(hf.error, /byte limit/u);
+
   // Explicit provider.stream=false sends non-streaming wire flag.
   const nonStream = scriptedWith({ ...deps, config: resolveStewardConfig({ provider: { stream: false } }) },
     collected(message('{"answer":"buffered"}')));
@@ -821,4 +857,49 @@ test("wrapUpReserveMs forces submit_result before a finite wall timeout discards
   assert.deepEqual(result.data, { answer: "preserved before deadline" });
   assert.deepEqual(sent[1]!.tools.map(t => t.name), ["submit_result"]);
   assert.deepEqual(sent[1]!.tool_choice, { type: "function", name: "submit_result" });
+});
+
+test("complete() shares transient retries across schema passes; run() sets sticky promptCacheKey and deduplicates identical large tool calls", async () => {
+  // M2: maxTransientRetries=2 + maxSchemaRetries=1 shares the transient budget (max 4 POSTs, never 2×3=6).
+  const badJson = Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "{}" }] }] });
+  const srvErr = () => Response.json({}, { status: 503, headers: { "Retry-After": "0" } });
+  const { runner: retryRunner, sent: retrySent } = scripted(srvErr(), srvErr(), badJson, srvErr(), badJson);
+  const failed = await retryRunner.complete({ ...prompt, schema });
+  assert.ok(!failed.ok && failed.code === "transient_provider");
+  assert.equal(retrySent.length, 4, "second schema pass does not get a fresh transient retry allowance");
+
+  // F4 + M1: run() sends one stable prompt_cache_key across turns and avoids re-executing/replaying identical large tool reads.
+  let execCount = 0;
+  const bigOutput = "evidence-chunk ".repeat(40);
+  const tools = [{ name: "read", description: "read", parameters: schema, execute: async () => { execCount++; return bigOutput; } }];
+  const { runner: runRunner, sent: runSent } = scripted(
+    collected(call("read", "r1", { answer: "same" })),
+    collected(call("read", "r2", { answer: "same" })),
+    collected(submit),
+  );
+  const res = await runRunner.run({ ...req, maxTurns: 5, tools });
+  assert.ok(res.ok);
+  assert.equal(execCount, 1, "identical tool call is not re-executed");
+  const keys = runSent.map(body => (body as Record<string, unknown>).prompt_cache_key);
+  assert.ok(typeof keys[0] === "string" && keys[0].startsWith("steward-run:") && keys.every(k => k === keys[0]),
+    "all turns share one stable prompt_cache_key");
+  const outputs = runSent[2]!.input.filter(i => i.type === "function_call_output");
+  assert.equal(outputs[0]?.output, bigOutput);
+  assert.match(String(outputs[1]?.output), /Already retrieved earlier/u, "duplicate call gets compact reference instead of replaying full output");
+
+  // Soft-failure tool outputs (e.g. status: "not_found") must NOT be cached so a later retry succeeds.
+  let probeCalls = 0;
+  const retryTools = [{ name: "read", description: "read", parameters: schema, execute: async () => {
+    probeCalls++;
+    return probeCalls === 1 ? { status: "not_found", text: "missing" } : { status: "ok", text: "found" };
+  } }];
+  const { runner: softRunner, sent: softSent } = scripted(
+    collected(call("read", "p1", { answer: "x" })),
+    collected(call("read", "p2", { answer: "x" })),
+    collected(submit),
+  );
+  assert.ok((await softRunner.run({ ...req, maxTurns: 5, tools: retryTools })).ok);
+  assert.equal(probeCalls, 2, "not_found tool result is not cached");
+  const softOuts = softSent[2]!.input.filter(i => i.type === "function_call_output");
+  assert.match(String(softOuts[1]?.output), /"status":"ok"/u);
 });

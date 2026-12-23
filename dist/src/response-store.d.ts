@@ -41,7 +41,9 @@ export declare class ResponseAuditStore {
     /** Claim one bounded scheduled attempt, never replay every missed interval. */
     claimScheduled(now: number, intervalMs: number): boolean;
     acquire(now: number): string | undefined;
-    renew(token: string, now?: number): void;
+    renew(token: string, now?: number, options?: {
+        busyTimeoutMs?: number;
+    }): void;
     release(token: string): void;
     refreshReviews(cohort: string, since: number): number;
     activeSessions(cohort: string, since: number): string[];

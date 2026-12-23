@@ -3,7 +3,7 @@ import type { CorpusConfig } from "./config.js";
 import type { ExtractionConfig } from "./extraction-config.js";
 import type { FleetCommonsConfig, FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { MemoryPluginRuntimeContract } from "./contracts.js";
-import { QmdMemoryManager, type ManagerSessionConfig, type SkillCatalogEntry } from "./manager.js";
+import { QmdMemoryManager, type ManagerSessionConfig, type QmdMaintenanceConfig, type SkillCatalogEntry } from "./manager.js";
 import { type SessionSyncResult } from "./session-sync.js";
 import type { AgentEnv } from "./host-env.js";
 export type SessionSyncStatus = {
@@ -96,6 +96,8 @@ export declare class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
         recallLedgerEnabled?: boolean;
         /** `retrieval.candidatesPerLane`: passages per lane before fusion (`0` = backend maximum). */
         candidatesPerLane?: number;
+        /** `qmdMaintenance`: QMD purge maintenance policy for every agent's index. */
+        qmdMaintenance?: QmdMaintenanceConfig;
         onError?: (error: unknown) => void;
     });
     memoryDatabasePath(agentId: string): string;

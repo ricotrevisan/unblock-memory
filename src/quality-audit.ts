@@ -123,7 +123,7 @@ export async function auditQualityPage(params: {
       d.hash, cv.pos, cv.chunk_len
     FROM documents d JOIN content c ON c.hash = d.hash JOIN content_vectors cv ON cv.hash = d.hash
     WHERE d.active = 1 AND d.collection IN (${[...sources].map(() => "?").join(",")})
-      AND (d.id > ? OR (d.id = ? AND cv.seq > ?))
+      AND d.id >= ? AND (d.id > ? OR cv.seq > ?)
     ORDER BY d.id, cv.seq LIMIT ?`);
   const current = db.prepare(`SELECT 1 FROM documents d JOIN content_vectors cv ON cv.hash = d.hash
     WHERE d.id = ? AND d.active = 1 AND d.collection = ? AND d.path = ? AND d.hash = ?

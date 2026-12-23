@@ -19,7 +19,12 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS session_sync_state (
   updated_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX IF NOT EXISTS ${REVISION_INDEX}
-  ON session_sync_state (agent_id, revision);`;
+  ON session_sync_state (agent_id, revision);
+CREATE TABLE IF NOT EXISTS session_sync_receipts (
+  agent_id TEXT PRIMARY KEY,
+  receipt_json TEXT CHECK(receipt_json IS NULL OR json_valid(receipt_json)),
+  updated_at INTEGER NOT NULL
+) STRICT;`;
 const SCHEMA_VERSION = 1;
 const MANIFEST_VERSION = 1;
 const SESSION_SYNC_INTERRUPTED = "session sync interrupted by Gateway restart";
@@ -139,10 +144,15 @@ function ensureSchema(db: DatabaseSync): void {
     if (version !== undefined && version !== SCHEMA_VERSION) throw new Error("Unsupported session sync state schema version");
     return version === SCHEMA_VERSION &&
       tableExists(db, "session_sync_state") &&
+      tableExists(db, "session_sync_receipts") &&
       Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(REVISION_INDEX));
   };
   ensureSchemaUnderWriteLock(db, ready, () => {
     db.exec(SCHEMA);
+    // One-time migration of legacy co-located receipts into the sibling table so receipt updates never rewrite multi-MB manifests.
+    db.exec(`INSERT OR IGNORE INTO session_sync_receipts (agent_id, receipt_json, updated_at)
+      SELECT agent_id, receipt_json, updated_at FROM session_sync_state WHERE receipt_json IS NOT NULL`);
+    db.exec("UPDATE session_sync_state SET receipt_json = NULL WHERE receipt_json IS NOT NULL");
     db.prepare("INSERT OR IGNORE INTO memory_schema VALUES ('session_sync',?)").run(SCHEMA_VERSION);
   });
 }
@@ -198,7 +208,8 @@ export class SessionSyncState {
   }
 
   readReceipt(): SessionSyncReceipt | undefined {
-    const stored = this.#db.prepare("SELECT receipt_json FROM session_sync_state WHERE agent_id=?").get(this.#agentId)?.receipt_json;
+    const stored = this.#db.prepare("SELECT receipt_json FROM session_sync_receipts WHERE agent_id=?").get(this.#agentId)?.receipt_json
+      ?? this.#db.prepare("SELECT receipt_json FROM session_sync_state WHERE agent_id=?").get(this.#agentId)?.receipt_json;
     if (typeof stored === "string") return JSON.parse(stored) as SessionSyncReceipt;
     if (!this.#legacyDir) return undefined;
     try { return legacyReceipt(readLegacyJson(join(this.#legacyDir, LEGACY_STATUS_FILE))); }
@@ -206,7 +217,7 @@ export class SessionSyncState {
   }
 
   writeReceipt(receipt: SessionSyncReceipt): void {
-    this.#db.prepare(`INSERT INTO session_sync_state (agent_id, receipt_json, updated_at) VALUES (?,?,?)
+    this.#db.prepare(`INSERT INTO session_sync_receipts (agent_id, receipt_json, updated_at) VALUES (?,?,?)
       ON CONFLICT(agent_id) DO UPDATE SET receipt_json=excluded.receipt_json, updated_at=excluded.updated_at`)
       .run(this.#agentId, JSON.stringify(receipt), Date.now());
   }
@@ -216,7 +227,7 @@ export class SessionSyncState {
     const current = this.readReceipt();
     if (current?.status !== "running" || current.attempt !== attempt) return current;
     const failed: SessionSyncReceipt = { status: "failed", startedAt: current.startedAt, completedAt, error: SESSION_SYNC_INTERRUPTED };
-    this.#db.prepare(`UPDATE session_sync_state SET receipt_json=?, updated_at=?
+    this.#db.prepare(`UPDATE session_sync_receipts SET receipt_json=?, updated_at=?
       WHERE agent_id=? AND json_extract(receipt_json,'$.status')='running' AND json_extract(receipt_json,'$.attempt')=?`)
       .run(JSON.stringify(failed), Date.now(), this.#agentId, attempt);
     return this.readReceipt();

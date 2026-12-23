@@ -1,7 +1,7 @@
 {
   "id": "unblock-memory",
   "name": "Unblock Memory",
-  "version": "0.31.13",
+  "version": "0.32.2",
   "description": "Indexes, retrieves, and analyzes configured workspace memory with existing QMD vectors.",
   "kind": "memory",
   "activation": {
@@ -177,6 +177,26 @@
       "label": "Decision API Key File",
       "help": "Absolute path to a plaintext API key or a dotenv file (CODEX_LB_API_KEY, or DECISION_MODEL_API_KEY for custom endpoints). Use a key for the configured endpoint."
     },
+    "extractionModel.endpoint": {
+      "label": "Extraction Model Endpoint",
+      "help": "Optional separate HTTPS (or loopback HTTP) extraction API endpoint (either /v1/extractions or a /v1/decisions base URL). Inherits from decisionModel.endpoint when omitted."
+    },
+    "extractionModel.model": {
+      "label": "Extraction Model ID",
+      "help": "Optional separate model alias sent to /v1/extractions (e.g. liquid/d1.2-ultra while decisionModel uses openai/gpt-6-luna-decisions). Inherits decisionModel.model when omitted."
+    },
+    "extractionModel.apiKey": {
+      "label": "Extraction API Key",
+      "sensitive": true
+    },
+    "extractionModel.timeoutMs": {
+      "label": "Extraction Request Timeout",
+      "help": "Optional per-request timeout for Memory Whisperer v2 topic extraction (1..60000 ms). When explicitly set, overrides the default extractTimeoutMs stage cap and expands extraction's planning deadline (still bounded by the turn timeout). When omitted, uses memoryWhisperer.extractTimeoutMs capped by decisionModel.timeoutMs."
+    },
+    "extractionModel.apiKeyFile": {
+      "label": "Extraction API Key File",
+      "help": "Optional absolute path to a plaintext API key or dotenv file for the extraction endpoint. When omitted, shares decisionModel credentials only on the same origin."
+    },
     "keepEmbeddingModelWarm": {
       "label": "Keep Embedding Model Warm",
       "help": "Keep the QMD embedding model resident after first use. Disable to unload it after five minutes without model activity."
@@ -246,8 +266,8 @@
       "help": "Background, proposal-only review of People Learning manifests. Never publishes; compare with `openclaw memory-steward shadow-report`."
     },
     "steward.outcomeLedger.enabled": {
-      "label": "Outcome Ledger",
-      "help": "Deterministic (no model call) background scoring of whether memory hits, skills and person whispers helped, were ignored or hurt. Inspect with `openclaw memory-steward outcomes`."
+      "label": "Outcome Ledger (retired)",
+      "help": "Deprecated no-op. Inspect raw signals with openclaw memory-steward outcomes."
     },
     "steward.endpoint": {
       "label": "Steward Endpoint",
@@ -1012,7 +1032,21 @@
               "maxOpen": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Open todos kept per person before new ones fold into an overflow item. 0 = unlimited."
+                "description": "Open todos kept before new ones fold into an overflow item. 0 = unlimited."
+              },
+              "autoResolve": {
+                "type": "boolean",
+                "description": "Automatically reconcile administrative people_todos (needs_enrichment, soft_delete_review, incomplete_slack_identity, overflow) during Steward People passes. Default true."
+              },
+              "incompleteIdentityExpireMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Minutes after which stale incomplete_slack_identity todos auto-resolve (default 10080 = 7 days; 0 = never expire by age)."
+              },
+              "softDeleteReviewExpireMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Minutes after which unreviewed soft_delete_review todos auto-resolve (default 10080 = 7 days; 0 = never expire by age)."
               }
             }
           },
@@ -1023,7 +1057,17 @@
               "maxEntriesPerRun": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Maximum entries per sync run; 0 follows all remaining pages."
+                "description": "Maximum entries per manual sync tool call; 0 follows all remaining pages."
+              },
+              "autoSyncIntervalMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "How often Steward refreshes Slack directory metadata (is_bot, deactivation, display names) before People Learning passes. 0 disables automatic directory sync."
+              },
+              "autoSyncMaxEntriesPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum Slack directory entries per automatic Steward refresh; 0 follows all pages."
               }
             }
           },
@@ -1119,6 +1163,40 @@
             "type": "boolean",
             "default": true
           },
+          "endpoint": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^[Hh][Tt][Tt][Pp](?:[Ss]://(?:\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\\.?)|://(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\\.0\\.0\\.1|\\[::1\\]))(?::\\d+)?(?:/[^\\s?#]*)?$"
+          },
+          "model": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "apiKey": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "apiKeyFile": {
+            "type": "string",
+            "pattern": "\\S"
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 60000
+          }
+        }
+      },
+      "extractionModel": {
+        "type": "object",
+        "additionalProperties": false,
+        "not": {
+          "required": [
+            "apiKey",
+            "apiKeyFile"
+          ]
+        },
+        "properties": {
           "endpoint": {
             "type": "string",
             "format": "uri",
@@ -1502,6 +1580,12 @@
           }
         }
       },
+      "whispererMaxInjectedChars": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "Optional aggregate character cap across all <unblock_memory> whisperer sections (safety is never dropped; 0 = unlimited)."
+      },
       "whispererTriggers": {
         "type": "object",
         "additionalProperties": false,
@@ -1860,6 +1944,40 @@
           "enabled": false
         }
       },
+      "qmdMaintenance": {
+        "type": "object",
+        "description": "QMD index maintenance after purges. Every connection runs secure_delete, so withdrawals and rewrites are erased (orphan rows deleted, FTS optimized, WAL truncated) without a full VACUUM; these settings only tune compaction write volume, never what is erased.",
+        "additionalProperties": false,
+        "properties": {
+          "supersededOptimizeIntervalMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Coalesce FTS optimize + WAL truncation after strict appends (e.g. a session's new turns), which remove no indexed text, to at most one per interval in ms. In-place rewrites, redactions and withdrawals always optimize immediately. 0 = optimize on every append. Default 600000."
+          },
+          "vacuumMinFreelistRatio": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Run a full VACUUM when free pages reach this share of the index file (at most once per vacuumCooldownMs). 0 = never VACUUM for freelist bloat alone. Default 0.25."
+          },
+          "vacuumCooldownMs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Minimum time between freelist-driven full VACUUMs, persisted in the index so restarts do not reset it. 0 = no cooldown. Default 86400000."
+          },
+          "incrementalVacuumPages": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Free pages each withdrawal returns to the OS on an incremental auto-vacuum index (new indexes, or any index after its next full VACUUM). 0 = all free pages. Default 256."
+          },
+          "shutdownFlushTimeoutMs": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647,
+            "description": "How long shutdown waits for a deferred FTS optimize before leaving it for the next start, in ms. 0 = wait until it finishes. Default 5000."
+          }
+        }
+      },
       "steward": {
         "type": "object",
         "description": "Steward sub-agent: the deep_thought memory curator tool and proposal-only People shadow adjudication. Enabled by default; set enabled: false to opt out.",
@@ -1904,6 +2022,13 @@
             "default": 1,
             "description": "Maximum concurrent background Steward passes across agents. 0 is unlimited."
           },
+          "maxPassMinutes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "default": 0,
+            "description": "Cooperative wall-clock budget per background pass in minutes, checked between audience calls. 0 is unlimited."
+          },
           "shutdownGraceMs": {
             "type": "integer",
             "minimum": 0,
@@ -1933,6 +2058,12 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Retries per transient provider request failure; 0 disables retries."
+              },
+              "maxConsecutiveFailures": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 2,
+                "description": "Consecutive provider-wide failures (overload, rate limit, gateway timeout, auth) before stopping the outer audience loop early; 0 disables the circuit breaker."
               },
               "retryBaseMs": {
                 "type": "integer",
@@ -2141,6 +2272,20 @@
                   ]
                 }
               },
+              "dailyLogChatTypes": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "workspace",
+                    "channel",
+                    "group",
+                    "direct"
+                  ]
+                },
+                "uniqueItems": true,
+                "description": "Audience chat types appended to shared memory/YYYY-MM-DD.md. Default [\"workspace\", \"channel\"]; add \"group\" or \"direct\" to opt in. Other entries remain private in the captains_log_entries ledger."
+              },
               "includeEmotionalSalience": {
                 "type": "boolean"
               },
@@ -2162,6 +2307,7 @@
             }
           },
           "outcomeLedger": {
+            "description": "Deprecated. All eight settings are accepted for compatibility and ignored.",
             "type": "object",
             "additionalProperties": false,
             "properties": {
@@ -2175,7 +2321,7 @@
               "lookbackMs": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "First-sweep history and Inside Out baseline window in ms. 0 = all history."
+                "description": "Deprecated no-op."
               },
               "maxRowsPerPass": {
                 "type": "integer",
@@ -2184,7 +2330,7 @@
               "publicationChunkSize": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Rows per fenced publication transaction; does not limit the pass."
+                "description": "Deprecated no-op."
               },
               "matchWindowMs": {
                 "type": "integer",
@@ -2197,14 +2343,14 @@
               "lateEvidenceRescanMs": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "History re-scored behind the watermark to pick up late Response Audit / Inside Out evidence, in ms. 0 = the full lookbackMs; unset = up to two days (all history when lookbackMs is 0)."
+                "description": "Deprecated no-op."
               }
             }
           },
           "expectations": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Expectations pass (6th primitive). Captain's Log [BLOCKED] entries and open people todos are mirrored deterministically with no model call, even without a Steward runner; session extraction and the due/resolution sweep use the Steward model. Enabled by default.",
+            "description": "Expectations pass (6th primitive). Open people todos sync and source-agnostic TTL expiry run deterministically with no model; unified per-audience session extraction and judgment uses the Steward model. Enabled by default.",
             "properties": {
               "enabled": {
                 "type": "boolean"
@@ -2221,12 +2367,12 @@
               "dueLeadMinutes": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Sweep open expectations due within this many minutes; overdue ones always qualify."
+                "description": "Lead window stored in triggerSpec.dueLeadMs for due-soon expectation whispers."
               },
               "sweepAfterMinutes": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Sweep open expectations older than this, due date or not."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "maxSessionsPerRun": {
                 "type": "integer",
@@ -2241,17 +2387,17 @@
               "maxSweepItems": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "0 = unlimited."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "sweepBatchSize": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Open expectations judged per sweep model call; 0 = unlimited."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "maxSweepEvidenceChars": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Character budget of session evidence per sweep model call; 0 = unlimited."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "timeoutMs": {
                 "type": "integer",
@@ -2280,22 +2426,33 @@
                   ]
                 },
                 "uniqueItems": true,
-                "description": "Session chat types whose conversations are evidence for sweeping workspace-audience expectations. Default [\"channel\"]; a 1:1 assistant can add \"group\" or \"direct\" (sessions must not be in excludeChatTypes); [] = none."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "extract": {
                 "type": "boolean"
               },
               "sweep": {
-                "type": "boolean"
+                "type": "boolean",
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "blockerAutoExpireMinutes": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Auto-expire a mirrored Captain's Log blocker (and close its ledger entries) when its topic has not been re-captured within this many minutes. Default 4320 (72h); 0 = never auto-expire."
+                "description": "Auto-expire open non-manual blockers without fresh evidence within this many minutes (and close legacy open Captain's Log blocker rows). Default 4320 (72h); 0 = never auto-expire."
+              },
+              "undatedExpireMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Auto-expire open undated non-blocker expectations without fresh evidence within this many minutes. Default 20160 (14d); 0 = never auto-expire."
+              },
+              "overdueGraceMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Auto-expire open overdue expectations once both dueAt and last evidence are older than this many minutes. Default 10080 (7d); 0 = never auto-expire."
               },
               "captainsLogDecisionResolve": {
                 "type": "boolean",
-                "description": "After each Captain's Log append, check open expectations in the entries' exact audience (filtered by captainsLogResolveChatTypes) with batched d1.2 choice calls. Requires decisionModel.enabled. Default true."
+                "description": "Deprecated compatibility no-op (Captain's Log cross-feed has been removed)."
               },
               "captainsLogResolveChatTypes": {
                 "type": "array",
@@ -2309,32 +2466,57 @@
                   ]
                 },
                 "uniqueItems": true,
-                "description": "Expectation chat types eligible for the audience-scoped post-Captain's-Log d1.2 check. Default [\"workspace\", \"channel\"]; add \"group\" or \"direct\" to opt in."
+                "description": "Deprecated alias for decisionResolveChatTypes."
               },
               "captainsLogResolveMinConfidence": {
                 "type": "number",
                 "minimum": 0,
                 "maximum": 1,
-                "description": "Minimum probability of the chosen resolved/broken option before the post-Captain's-Log check applies it. Default 0.85."
+                "description": "Deprecated alias for decisionResolveMinConfidence."
               },
               "captainsLogResolveTimeoutMs": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Post-Captain's-Log d1.2 request timeout in ms. Default 15000; 0 = no plugin-side limit (the decisions SDK still caps one request at 60 s)."
+                "description": "Deprecated alias for decisionResolveTimeoutMs."
+              },
+              "decisionResolveChatTypes": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "workspace",
+                    "channel",
+                    "group",
+                    "direct"
+                  ]
+                },
+                "uniqueItems": true,
+                "description": "Expectation chat types eligible for OODA Signal Bus d1.2 verification. Default [\"workspace\", \"channel\"]; add \"group\" or \"direct\" to opt in."
+              },
+              "decisionResolveMinConfidence": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "description": "Minimum probability of the chosen resolved/broken option before OODA Signal Bus d1.2 verification applies it. Default 0.85."
+              },
+              "decisionResolveTimeoutMs": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "OODA Signal Bus d1.2 request timeout in ms. Default 15000; 0 = no plugin-side limit (the decisions SDK still caps one request at 60 s)."
               },
               "decisionBatchSize": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Open expectations per d1.2 verdict call (post-Captain's-Log and OODA Signal Bus checks). Default 24; 0 = all candidates in one call."
+                "description": "Open expectations per d1.2 verdict call (OODA Signal Bus checks). Default 24; 0 = all candidates in one call."
               },
               "maxVerifyAttempts": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Sweep evidence re-verification rounds before audiences whose transcripts changed are held for the next pass. Default 3; 0 = repeat until stable."
+                "description": "Deprecated compatibility no-op (judgment now runs inline with extraction)."
               },
               "mirrorSelfWork": {
                 "type": "boolean",
-                "description": "Mirror the agent's own Captain's Log [BLOCKED] rows and self-commitments into expectations. Default true on OpenClaw; false on OODA, where objectives own the agent's own work."
+                "description": "Track the agent's own blockers and self-commitments in expectations. Default true on OpenClaw; false on OODA, where objectives own the agent's own work."
               },
               "signalBridge": {
                 "type": "boolean",
@@ -2408,7 +2590,7 @@
               "ltmPromoteMinHelped": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Deprecated and ignored. The outcome ledger does not record Crystal verdicts. Default 0."
+                "description": "Deprecated and ignored. File outcomes do not promote Crystals. Default 0."
               },
               "ltmPromoteMinHits": {
                 "type": "integer",
@@ -2438,7 +2620,7 @@
           "overnight": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Overnight Thinking pass: Voltaire Drift (re-investigate moved or recurring questions with a fresh deep_thought and record truth shifts), Shortfall Post-Mortems (diagnose hurt outcomes) and Anticipatory Pre-Answering (verify recurring questions before their usual hour). Needs the Steward model; Voltaire and pre-answering also need steward.deepThought. Enabled by default.",
+            "description": "Overnight Thinking pass: Voltaire Drift (re-investigate moved or recurring questions with a fresh deep_thought and record truth shifts), Shortfall Post-Mortems (diagnose qualifying audited shortfalls) and Anticipatory Pre-Answering (verify recurring questions before their usual hour). Needs the Steward model; Voltaire and pre-answering also need steward.deepThought. Enabled by default.",
             "properties": {
               "enabled": {
                 "type": "boolean"
@@ -2487,6 +2669,17 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Default 5; 0 = unlimited."
+              },
+              "includeResponseExcerpts": {
+                "type": "boolean",
+                "default": false,
+                "description": "Include redacted visible answers and human corrections from eligible audited chats in shortfall diagnosis."
+              },
+              "maxExcerptChars": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 1200,
+                "description": "Combined response excerpt character budget after redaction. 0 = unlimited."
               },
               "maxPostmortemsPerRun": {
                 "type": "integer",
@@ -2556,6 +2749,11 @@
                 "minimum": 0,
                 "description": "Distinct citation sources listed per daily-log note. Default 3; 0 = unlimited."
               },
+              "minReinvestigateMinutes": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Minimum minutes before Voltaire re-investigates an observation after corpus generations advance. Default 1440 (24h); 0 = no minimum."
+              },
               "timeoutMs": {
                 "type": "integer",
                 "minimum": 0,
@@ -2574,7 +2772,7 @@
           "skills": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Self-writing skills (review-only): replay-validated routing description updates, grounded ## Pitfalls patches from hurt outcomes and post-mortems, and new SKILL.md drafts mined from procedural memory crystals. Every draft is a pending row in skill_proposals; the Steward never writes a live SKILL.md. Review with `openclaw memory-steward skills`, `skill-review <id> --approve|--reject` and `skill-apply <id>`, which writes only inside configured skills corpus roots. Needs the Steward model and a skills corpus; description replay also needs decisionModel. Enabled by default.",
+            "description": "Self-writing skills (review-only): replay-validated routing description updates, grounded ## Pitfalls patches from distinct audited shortfalls, and new SKILL.md drafts mined from procedural memory crystals. Every draft is a pending row in skill_proposals; the Steward never writes a live SKILL.md. Review with `openclaw memory-steward skills`, `skill-review <id> --approve|--reject` and `skill-apply <id>`, which writes only inside configured skills corpus roots. Needs the Steward model and a skills corpus; description replay also needs decisionModel. Enabled by default.",
             "properties": {
               "enabled": {
                 "type": "boolean"
@@ -2678,7 +2876,7 @@
               "minPitfallEvidence": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Hurt outcomes + post-mortems a skill needs before a pitfall patch is drafted. Default 2."
+                "description": "Distinct cited shortfall incidents required to draft and auto-apply a pitfall patch. Default 2."
               },
               "maxEvidencePerSkill": {
                 "type": "integer",
@@ -2754,6 +2952,72 @@
                 "type": "integer",
                 "minimum": 0,
                 "description": "Per model call; 0 = unlimited (the pass signal still aborts)."
+              },
+              "autoApplyEnabled": {
+                "type": "boolean",
+                "description": "Automatically approve and apply qualified pending skill proposals in the background (capturing a base_content rollback snapshot before writing SKILL.md). Default true."
+              },
+              "autoApplyKinds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "description_update",
+                    "pitfall_patch",
+                    "new_skill"
+                  ]
+                },
+                "description": "Skill proposal kinds eligible for autonomous background auto-apply. Default [\"description_update\", \"pitfall_patch\", \"new_skill\"]."
+              },
+              "autoApplyMaxPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum skill proposals auto-applied per pass; 0 = unlimited."
+              }
+            }
+          },
+          "maintenance": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Autonomous background consumer for curation maintenance_tasks (ambiguous_event_time, exact_duplicate, quality_review) plus optional incremental quality_audit scanning. Writes grounded temporal_annotations and triage notes without editing source Markdown.",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "description": "Run the autonomous Steward maintenance pass. Default true."
+              },
+              "intervalMinutes": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Minimum minutes between scheduled maintenance passes. Default 360."
+              },
+              "maxTasksPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum pending maintenance_tasks drained per pass; 0 = unlimited."
+              },
+              "maxTaskAttempts": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Defer a task after this many deterministic model failures on unchanged input. Default 3. Set to 0 for unlimited attempts."
+              },
+              "maxContextChars": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum document excerpt characters sent to the model per task; 0 = unlimited. Default 8000."
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Per model call timeout in milliseconds; 0 = unlimited."
+              },
+              "autoAuditQuality": {
+                "type": "boolean",
+                "description": "Run incremental quality_audit pages before draining maintenance_tasks when qualityAudit.enabled and decision credentials are available. Default true."
+              },
+              "auditMaxPagesPerRun": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum quality_audit pages scanned per maintenance pass; 0 = until cursor exhausted. Default 5."
               }
             }
           }

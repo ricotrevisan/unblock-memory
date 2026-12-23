@@ -107,9 +107,10 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
   let cancelStart = () => {};
   const tick = () => {
     if (running || lifetime.signal.aborted) return;
+    const signal = lifetime.signal;
     running = (async () => {
       for (const id of listAgentIds(api.config)) {
-        if (lifetime.signal.aborted) break;
+        if (signal.aborted) break;
         try {
           const params = options(api.config, id);
           const store = new ResponseAuditStore(params.storePath);
@@ -117,7 +118,7 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
           try { due = store.claimScheduled(Date.now(), config.responseAudit.intervalMinutes * 60_000); }
           finally { store.close(); }
           if (!due) continue;
-          const result = await auditResponses({ ...params, signal: lifetime.signal, workers: workers?.() });
+          const result = await auditResponses({ ...params, signal, workers: workers?.() });
           if (result.status === "unavailable") api.logger.warn("unblock-memory response audit unavailable; inspect operator report");
         } catch { api.logger.warn("unblock-memory response audit unavailable"); }
       }
@@ -126,6 +127,7 @@ export function registerResponseAudit(api: OpenClawPluginApi, config: UnblockMem
   api.on("gateway_start", () => {
     cancelStart();
     if (timer) clearInterval(timer);
+    lifetime.abort();
     lifetime = new AbortController();
     // Staggered against the other schedulers so a gateway boot doesn't stampede SQLite.
     cancelStart = afterStartupJitter("responseAudit", () => {

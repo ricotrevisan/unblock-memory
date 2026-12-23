@@ -1,12 +1,14 @@
 import type { ChatType, DecisionModelPluginConfig } from "./config.js";
-import { resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, sharesDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
 import { isAbsolute } from "node:path";
 import { DEFAULT_EMOTIONAL_SALIENCE_OPTIONS } from "./emotional-salience.js";
 import { isHttpsOrLoopbackUrl, isRecord } from "./guards.js";
 import { MAX_TIMEOUT_MS } from "./long-timer.js";
 import { CRYSTALS_DEFAULTS } from "./steward-crystals.js";
+import { MAINTENANCE_DEFAULTS } from "./steward-maintenance.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
+import { SKILL_PROPOSAL_KINDS, type SkillProposalKind } from "./skill-proposals-store.js";
 import { DEFAULTS } from "./defaults.js";
 
 const efforts = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
@@ -92,8 +94,14 @@ type StewardCaptainsLogConfig = {
   maxExistingLogChars: number;
   /** Model timeout in ms (`0` = unlimited). */
   timeoutMs: number;
-  /** Chat types excluded from workspace `memory/YYYY-MM-DD.md` distillation (default: `["direct"]`). */
+  /** Chat types excluded from Captain's Log distillation (default: `["direct"]`). */
   excludeChatTypes: ChatType[];
+  /**
+   * Audience chat types written to the shared workspace `memory/YYYY-MM-DD.md` file (default: `["workspace", "channel"]`;
+   * add `"group"` / `"direct"` on a 1:1 personal assistant to opt in). Entries outside this list still persist in the
+   * private `captains_log_entries` ledger under their strict `audience_key`.
+   */
+  dailyLogChatTypes: ExpectationChatType[];
   /** Cue emotionally salient human messages (Inside Out grades) to Steward and rank salient entries behind blockers. */
   includeEmotionalSalience: boolean;
   /** 0..1 salience score at which a graded message is cued as high-salience. */
@@ -103,7 +111,7 @@ type StewardCaptainsLogConfig = {
   /** 0..3 absolute intensity below which a person-relative spike never counts (a rare-but-trivial blip stays quiet). */
   minRelativeIntensity: number;
 };
-/** Deterministic (no model call) outcome scoring of memory hits, skills and person whispers into `memory_outcomes`. */
+/** @deprecated Accepted for rolling upgrades only. No settings in this section affect runtime. */
 type StewardOutcomeLedgerConfig = {
   enabled: boolean;
   intervalMinutes: number;
@@ -120,59 +128,41 @@ type StewardOutcomeLedgerConfig = {
   lateEvidenceRescanMs?: number;
 };
 /**
- * The Expectations pass (6th primitive). Deterministic Captain's Log blocker + people todo ingestion always runs, with
- * no model; session extraction and the due/resolution sweep additionally need the Steward runner.
+ * The Expectations pass (6th primitive). Deterministic people-todo sync and source-agnostic TTL expiry always run with
+ * no model; unified per-audience session extraction + judgment additionally needs the Steward runner.
  */
 type StewardExpectationsConfig = {
   enabled: boolean;
   intervalMinutes: number;
   /** Session window per run (`0` = all history). */
   lookbackMinutes: number;
-  /** Sweep open expectations due within this many minutes (overdue ones always qualify). */
+  /** Lead window stored in `triggerSpec.dueLeadMs` for due-soon expectation whispers. */
   dueLeadMinutes: number;
-  /** Sweep open expectations older than this, due date or not. */
-  sweepAfterMinutes: number;
   /** Maximum eligible sessions read per run (`0` = unlimited). */
   maxSessionsPerRun: number;
   /** Character budget per session transcript excerpt (`0` = unlimited). */
   maxCharsPerSession: number;
-  /** Open expectations judged per sweep (`0` = unlimited). */
-  maxSweepItems: number;
-  /** Open expectations judged per sweep model call (`0` = unlimited). */
-  sweepBatchSize: number;
-  /** Character budget of session evidence per sweep model call (`0` = unlimited). */
-  maxSweepEvidenceChars: number;
   /** Per model call timeout in ms (`0` = unlimited). */
   timeoutMs: number;
-  /** Chat types excluded from session extraction (default: `["direct"]`). Opted-in DMs stay in strict per-person audiences. */
+  /** Chat types excluded from session extraction/judgment (default: `["direct"]`). Opted-in DMs stay in strict per-person audiences. */
   excludeChatTypes: ChatType[];
-  /** Model-backed extraction of commitments/predictions/blockers/decision outcomes from sessions. */
+  /** Model-backed unified extraction and judgment of commitments/predictions/blockers/decision outcomes from sessions. */
   extract: boolean;
-  /**
-   * Session chat types whose conversations are evidence for sweeping `workspace` expectations (default `["channel"]`;
-   * a 1:1 assistant can add `"group"` / `"direct"`; `[]` = none).
-   */
-  workspaceSweepChatTypes: ChatType[];
-  /** Model-backed due/resolution sweep of open expectations. */
-  sweep: boolean;
-  /** Auto-expire mirrored Captain's Log blockers not re-captured within this many minutes (default 4320 = 72h; `0` = never). */
+  /** Auto-expire open non-manual blockers without fresh evidence within this many minutes (default 4320 = 72h; `0` = never). */
   blockerAutoExpireMinutes: number;
-  /**
-   * After each Captain's Log append, check open expectations in the exact same audience, filtered by
-   * `captainsLogResolveChatTypes`, with batched d1.2 `choice` calls (needs `decisionModel.enabled`).
-   */
-  captainsLogDecisionResolve: boolean;
-  /** Expectation chat types checked after Captain's Log (default: `["workspace", "channel"]`; add `"group"` / `"direct"` to opt in). */
-  captainsLogResolveChatTypes: ExpectationChatType[];
-  /** Minimum probability of the chosen `resolved` / `broken` option before it is applied (`0..1`). */
-  captainsLogResolveMinConfidence: number;
+  /** Auto-expire open undated non-blocker expectations without fresh evidence within this many minutes (default 20160 = 14d; `0` = never). */
+  undatedExpireMinutes: number;
+  /** Auto-expire open overdue expectations after `dueAt` and last evidence are both older than this many minutes (default 10080 = 7d; `0` = never). */
+  overdueGraceMinutes: number;
+  /** Expectation chat types eligible for d1.2 Signal Bus verification (default: `["workspace", "channel"]`; add `"group"` / `"direct"` to opt in). */
+  decisionResolveChatTypes: ExpectationChatType[];
+  /** Minimum probability of the chosen `resolved` / `broken` option before d1.2 Signal Bus verification applies it (`0..1`). */
+  decisionResolveMinConfidence: number;
   /** d1.2 request timeout in ms (`0` = no plugin-side limit; the decisions SDK still caps a request at 60 s). */
-  captainsLogResolveTimeoutMs: number;
-  /** Open expectations per d1.2 verdict call (Captain's Log and Signal Bus checks; `0` = all in one call). */
+  decisionResolveTimeoutMs: number;
+  /** Open expectations per d1.2 verdict call (OODA Signal Bus checks; `0` = all in one call). */
   decisionBatchSize: number;
-  /** Sweep evidence re-verification rounds before changed audiences are held (`0` = until stable). */
-  maxVerifyAttempts: number;
-  /** Mirror the agent's own blockers/commitments into expectations (OpenClaw default `true`; OODA default `false`: objectives own them). */
+  /** Track the agent's own commitments/blockers in expectations (OpenClaw default `true`; OODA default `false`: objectives own them). */
   mirrorSelfWork: boolean;
   /** Under OODA with `host.signals`: verify open expectations against Signal Bus signals and emit `expectation.resolved`. */
   signalBridge: boolean;
@@ -226,6 +216,8 @@ type StewardOvernightConfig = {
   quietHoursEndHour?: number;
   voltaireEnabled: boolean;
   postmortemsEnabled: boolean;
+  includeResponseExcerpts: boolean;
+  maxExcerptChars: number;
   preAnswerEnabled: boolean;
   /** Recall history window (`0` = unlimited). */
   lookbackDays: number;
@@ -255,34 +247,48 @@ type StewardOvernightConfig = {
   dailyLogCorpora: string[];
   /** Distinct citation sources listed per daily-log note (`0` = unlimited). */
   dailyLogMaxSources: number;
+  /** Minimum minutes before re-investigating an observation when corpus generations advance (`0` = unlimited). */
+  minReinvestigateMinutes: number;
   /** Per model call and per investigation timeout in ms (`0` = unlimited). */
   timeoutMs: number;
 };
 /**
  * Self-writing skills (`steward-skills.ts`): replay-validated description updates, grounded pitfall patches and
- * crystal-mined new skills, all written as `pending` rows in `skill_proposals`. Review-only: the Steward never writes a
- * live `SKILL.md`; only `memory-steward skill-apply` does, on an operator-approved proposal. Every field mirrors
- * `SKILLS_DEFAULTS`; `0` = unlimited for caps, budgets and timeouts.
+ * crystal-mined new skills, with optional zero-human-review background auto-apply (capturing `base_content` rollback
+ * snapshots before writing any live `SKILL.md`). Every field mirrors `SKILLS_DEFAULTS`; `0` = unlimited for caps,
+ * budgets and timeouts.
  */
 type StewardSkillsConfig = { enabled: boolean } & {
-  -readonly [K in keyof typeof SKILLS_DEFAULTS]: (typeof SKILLS_DEFAULTS)[K] extends readonly string[] ? string[]
+  -readonly [K in keyof typeof SKILLS_DEFAULTS]: K extends "autoApplyKinds" ? SkillProposalKind[]
+    : (typeof SKILLS_DEFAULTS)[K] extends readonly string[] ? string[]
     : (typeof SKILLS_DEFAULTS)[K] extends boolean ? boolean : number;
+};
+/** Autonomous background consumer for `maintenance_tasks` + incremental `quality_audit` (`steward-maintenance.ts`). */
+type StewardMaintenanceConfig = { enabled: boolean } & {
+  -readonly [K in keyof typeof MAINTENANCE_DEFAULTS]: (typeof MAINTENANCE_DEFAULTS)[K] extends boolean ? boolean : number;
 };
 export type StewardConfig = {
   enabled: boolean; model: string; reasoning: typeof efforts[number]; endpoint: string;
   apiKey?: string; apiKeyFile?: string; maxActiveBackground: number;
+  /** Cooperative wall-clock budget per background pass in minutes (`0` = unlimited). Checked between audience calls. */
+  maxPassMinutes: number;
   shutdownGraceMs: number;
   work: { maxStrikes: number };
-  provider: { stream: boolean; maxTransientRetries: number; retryBaseMs: number; maxSchemaRetries: number; maxResponseBytes: number };
+  provider: {
+    stream: boolean; maxTransientRetries: number; maxConsecutiveFailures: number;
+    retryBaseMs: number; maxSchemaRetries: number; maxResponseBytes: number;
+  };
   deepThought: StewardDeepThoughtConfig; peopleShadow: StewardPeopleShadowConfig;
   captainsLog: StewardCaptainsLogConfig; outcomeLedger: StewardOutcomeLedgerConfig;
   expectations: StewardExpectationsConfig; crystals: StewardCrystalsConfig; overnight: StewardOvernightConfig;
   skills: StewardSkillsConfig;
+  maintenance: StewardMaintenanceConfig;
 };
 
 const DEFAULT_STEWARD_CONFIG: StewardConfig = {
   enabled: true, model: "gpt-6.2-sol", reasoning: "medium", endpoint: "https://codex.unblocklabs.ai/v1/responses",
   maxActiveBackground: DEFAULTS.steward.maxActiveBackground,
+  maxPassMinutes: DEFAULTS.steward.maxPassMinutes,
   shutdownGraceMs: DEFAULTS.steward.shutdownGraceMs,
   work: DEFAULTS.steward.work,
   provider: DEFAULTS.steward.provider,
@@ -327,6 +333,7 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     maxExistingLogChars: 0,
     timeoutMs: 0,
     excludeChatTypes: ["direct"],
+    dailyLogChatTypes: ["workspace", "channel"],
     includeEmotionalSalience: true,
     minSalienceScore: DEFAULT_EMOTIONAL_SALIENCE_OPTIONS.minSalienceScore,
     minAbsoluteIntensity: DEFAULT_EMOTIONAL_SALIENCE_OPTIONS.minAbsoluteIntensity,
@@ -346,24 +353,18 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     intervalMinutes: 60,
     lookbackMinutes: 70,
     dueLeadMinutes: 60,
-    sweepAfterMinutes: 1440,
     maxSessionsPerRun: 0,
     maxCharsPerSession: 0,
-    maxSweepItems: 0,
-    sweepBatchSize: 25,
-    maxSweepEvidenceChars: 100_000,
     timeoutMs: 0,
     excludeChatTypes: ["direct"],
-    workspaceSweepChatTypes: ["channel"],
     extract: true,
-    sweep: true,
     blockerAutoExpireMinutes: 4320,
-    captainsLogDecisionResolve: true,
-    captainsLogResolveChatTypes: ["workspace", "channel"],
-    captainsLogResolveMinConfidence: 0.85,
-    captainsLogResolveTimeoutMs: 15_000,
+    undatedExpireMinutes: 20160,
+    overdueGraceMinutes: 10080,
+    decisionResolveChatTypes: ["workspace", "channel"],
+    decisionResolveMinConfidence: 0.85,
+    decisionResolveTimeoutMs: 15_000,
     decisionBatchSize: 24,
-    maxVerifyAttempts: 3,
     mirrorSelfWork: true,
     signalBridge: true,
   },
@@ -373,6 +374,8 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     intervalMinutes: 720,
     voltaireEnabled: true,
     postmortemsEnabled: true,
+    includeResponseExcerpts: DEFAULTS.steward.overnightIncludeResponseExcerpts,
+    maxExcerptChars: DEFAULTS.steward.overnightMaxExcerptChars,
     preAnswerEnabled: true,
     lookbackDays: 30,
     minRecurrence: 2,
@@ -387,13 +390,15 @@ const DEFAULT_STEWARD_CONFIG: StewardConfig = {
     dailyLogChatTypes: ["workspace", "channel"],
     dailyLogCorpora: ["memory", "knowledge"],
     dailyLogMaxSources: DEFAULTS.steward.overnightDailyLogMaxSources,
+    minReinvestigateMinutes: 1440,
     timeoutMs: 0,
   },
-  // Default-on is safe: proposals are review-only and nothing touches a live skill without an operator apply.
   skills: {
     enabled: true, ...SKILLS_DEFAULTS, allowedCorpora: [...SKILLS_DEFAULTS.allowedCorpora],
     allowedAudiences: [...SKILLS_DEFAULTS.allowedAudiences], allowedChatTypes: [...SKILLS_DEFAULTS.allowedChatTypes],
+    autoApplyKinds: [...SKILLS_DEFAULTS.autoApplyKinds],
   },
+  maintenance: { enabled: true, ...MAINTENANCE_DEFAULTS },
 };
 
 function section(value: unknown = {}, defaults: object, label: string, optional: string[] = []) {
@@ -504,6 +509,7 @@ function resolveProvider(value: unknown): StewardConfig["provider"] {
   return {
     stream: f.bool("stream"),
     maxTransientRetries: f.int("maxTransientRetries"),
+    maxConsecutiveFailures: f.int("maxConsecutiveFailures"),
     retryBaseMs: f.int("retryBaseMs", 0, MAX_TIMEOUT_MS),
     maxSchemaRetries: f.int("maxSchemaRetries"),
     maxResponseBytes: f.int("maxResponseBytes"),
@@ -566,6 +572,7 @@ function resolveCaptainsLog(value: unknown): StewardCaptainsLogConfig {
     maxExistingLogChars: f.int("maxExistingLogChars"),
     timeoutMs: f.int("timeoutMs"),
     excludeChatTypes: f.chatTypes("excludeChatTypes"),
+    dailyLogChatTypes: f.expectationChatTypes("dailyLogChatTypes"),
     includeEmotionalSalience: f.bool("includeEmotionalSalience"),
     minSalienceScore: f.unit("minSalienceScore"),
     minAbsoluteIntensity: f.intensity("minAbsoluteIntensity"),
@@ -588,31 +595,47 @@ function resolveOutcomeLedger(value: unknown): StewardOutcomeLedgerConfig {
   };
 }
 
+/** Retired keys accepted for backward compatibility with existing node configs; ignored unless aliased below. */
+const DEPRECATED_EXPECTATION_KEYS = [
+  "sweepAfterMinutes", "maxSweepItems", "sweepBatchSize", "maxSweepEvidenceChars", "workspaceSweepChatTypes",
+  "sweep", "captainsLogDecisionResolve", "captainsLogResolveChatTypes", "captainsLogResolveMinConfidence",
+  "captainsLogResolveTimeoutMs", "maxVerifyAttempts",
+];
+
 function resolveExpectations(value: unknown): StewardExpectationsConfig {
-  const f = sectionFields(section(value, DEFAULT_STEWARD_CONFIG.expectations, "steward.expectations"), "expectations");
+  const raw = isRecord(value) ? value : {};
+  const e = section(value, DEFAULT_STEWARD_CONFIG.expectations, "steward.expectations", DEPRECATED_EXPECTATION_KEYS);
+  const f = sectionFields(e, "expectations");
+  for (const key of ["sweepAfterMinutes", "maxSweepItems", "sweepBatchSize", "maxSweepEvidenceChars", "maxVerifyAttempts"] as const) {
+    if (raw[key] !== undefined) f.int(key);
+  }
+  for (const key of ["sweep", "captainsLogDecisionResolve"] as const) {
+    if (raw[key] !== undefined) f.bool(key);
+  }
+  if (raw.workspaceSweepChatTypes !== undefined) f.chatTypes("workspaceSweepChatTypes");
+  const legacyChatTypes = raw.captainsLogResolveChatTypes !== undefined ? f.expectationChatTypes("captainsLogResolveChatTypes") : undefined;
+  const legacyMinConf = raw.captainsLogResolveMinConfidence !== undefined ? f.unit("captainsLogResolveMinConfidence") : undefined;
+  const legacyTimeout = raw.captainsLogResolveTimeoutMs !== undefined ? f.int("captainsLogResolveTimeoutMs") : undefined;
   return {
     enabled: f.bool("enabled"),
     intervalMinutes: f.int("intervalMinutes", 1),
     lookbackMinutes: f.int("lookbackMinutes"),
     dueLeadMinutes: f.int("dueLeadMinutes"),
-    sweepAfterMinutes: f.int("sweepAfterMinutes"),
     maxSessionsPerRun: f.int("maxSessionsPerRun"),
     maxCharsPerSession: f.int("maxCharsPerSession"),
-    maxSweepItems: f.int("maxSweepItems"),
-    sweepBatchSize: f.int("sweepBatchSize"),
-    maxSweepEvidenceChars: f.int("maxSweepEvidenceChars"),
     timeoutMs: f.int("timeoutMs"),
     excludeChatTypes: f.chatTypes("excludeChatTypes"),
-    workspaceSweepChatTypes: f.chatTypes("workspaceSweepChatTypes"),
     extract: f.bool("extract"),
-    sweep: f.bool("sweep"),
     blockerAutoExpireMinutes: f.int("blockerAutoExpireMinutes"),
-    captainsLogDecisionResolve: f.bool("captainsLogDecisionResolve"),
-    captainsLogResolveChatTypes: f.expectationChatTypes("captainsLogResolveChatTypes"),
-    captainsLogResolveMinConfidence: f.unit("captainsLogResolveMinConfidence"),
-    captainsLogResolveTimeoutMs: f.int("captainsLogResolveTimeoutMs"),
+    undatedExpireMinutes: f.int("undatedExpireMinutes"),
+    overdueGraceMinutes: f.int("overdueGraceMinutes"),
+    decisionResolveChatTypes: raw.decisionResolveChatTypes === undefined && legacyChatTypes !== undefined
+      ? legacyChatTypes : f.expectationChatTypes("decisionResolveChatTypes"),
+    decisionResolveMinConfidence: raw.decisionResolveMinConfidence === undefined && legacyMinConf !== undefined
+      ? legacyMinConf : f.unit("decisionResolveMinConfidence"),
+    decisionResolveTimeoutMs: raw.decisionResolveTimeoutMs === undefined && legacyTimeout !== undefined
+      ? legacyTimeout : f.int("decisionResolveTimeoutMs"),
     decisionBatchSize: f.int("decisionBatchSize"),
-    maxVerifyAttempts: f.int("maxVerifyAttempts"),
     mirrorSelfWork: f.bool("mirrorSelfWork"),
     signalBridge: f.bool("signalBridge"),
   };
@@ -656,6 +679,8 @@ function resolveOvernight(value: unknown): StewardOvernightConfig {
     }),
     voltaireEnabled: f.bool("voltaireEnabled"),
     postmortemsEnabled: f.bool("postmortemsEnabled"),
+    includeResponseExcerpts: f.bool("includeResponseExcerpts"),
+    maxExcerptChars: f.int("maxExcerptChars"),
     preAnswerEnabled: f.bool("preAnswerEnabled"),
     lookbackDays: f.int("lookbackDays"),
     minRecurrence: f.int("minRecurrence", 1),
@@ -670,6 +695,7 @@ function resolveOvernight(value: unknown): StewardOvernightConfig {
     dailyLogChatTypes: f.expectationChatTypes("dailyLogChatTypes"),
     dailyLogCorpora: f.corpora("dailyLogCorpora"),
     dailyLogMaxSources: f.int("dailyLogMaxSources"),
+    minReinvestigateMinutes: f.int("minReinvestigateMinutes"),
     timeoutMs: f.int("timeoutMs"),
   };
 }
@@ -709,6 +735,23 @@ function resolveSkills(value: unknown): StewardSkillsConfig {
     newSkillMinBrightness: f.unit("newSkillMinBrightness"),
     coverageMinOverlap: f.unit("coverageMinOverlap"),
     timeoutMs: f.int("timeoutMs"),
+    autoApplyEnabled: f.bool("autoApplyEnabled"),
+    autoApplyKinds: f.enumList("autoApplyKinds", SKILL_PROPOSAL_KINDS),
+    autoApplyMaxPerRun: f.int("autoApplyMaxPerRun"),
+  };
+}
+
+function resolveMaintenance(value: unknown): StewardMaintenanceConfig {
+  const f = sectionFields(section(value, DEFAULT_STEWARD_CONFIG.maintenance, "steward.maintenance"), "maintenance");
+  return {
+    enabled: f.bool("enabled"),
+    intervalMinutes: f.int("intervalMinutes", 1),
+    maxTasksPerRun: f.int("maxTasksPerRun"),
+    maxTaskAttempts: f.int("maxTaskAttempts"),
+    maxContextChars: f.int("maxContextChars"),
+    timeoutMs: f.int("timeoutMs"),
+    autoAuditQuality: f.bool("autoAuditQuality"),
+    auditMaxPagesPerRun: f.int("auditMaxPagesPerRun"),
   };
 }
 
@@ -722,6 +765,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
     enabled: boolean(c.enabled, "steward.enabled"), model: text(c.model, "model"), reasoning, endpoint: endpoint(c.endpoint),
     ...(apiKey ? { apiKey } : {}), ...(c.apiKeyFile === undefined ? {} : { apiKeyFile: absolutePath(c.apiKeyFile) }),
     maxActiveBackground: integer(c.maxActiveBackground, 0, "maxActiveBackground"),
+    maxPassMinutes: integer(c.maxPassMinutes, 0, "maxPassMinutes"),
     shutdownGraceMs: integer(c.shutdownGraceMs, 0, "shutdownGraceMs", MAX_TIMEOUT_MS),
     work: { maxStrikes: integer(w.maxStrikes, 0, "work.maxStrikes") },
     provider: resolveProvider(c.provider),
@@ -733,6 +777,7 @@ export function resolveStewardConfig(value: unknown): StewardConfig {
     crystals: resolveCrystals(c.crystals),
     overnight: resolveOvernight(c.overnight),
     skills: resolveSkills(c.skills),
+    maintenance: resolveMaintenance(c.maintenance),
   };
 }
 
@@ -747,6 +792,8 @@ export async function resolveStewardCredential(config: StewardConfig, decision: 
   hostCredential?: HostDecisionCredential) {
   if (config.apiKey !== undefined || config.apiKeyFile !== undefined) return resolveDecisionCredential(config);
   if (!config.enabled) return undefined;
-  if (new URL(config.endpoint).origin === new URL(decision.endpoint).origin) return resolveDecisionCredential(decision, hostCredential);
+  if (sharesDecisionCredential(decision, { endpoint: config.endpoint })) {
+    return resolveDecisionCredential({ ...decision, enabled: true }, hostCredential);
+  }
   return hostCredential ? resolveDecisionCredential({ enabled: true, endpoint: config.endpoint }, hostCredential) : undefined;
 }

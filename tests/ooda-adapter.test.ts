@@ -213,7 +213,8 @@ test("service start is nonblocking; immediate stop releases subscriptions and re
 test("a malformed Pi block preserves the previous session projection without blocking another session", async t => {
   const h = await oodaMemory(t);
   await h.service.start();
-  await h.sync();
+  // Drain start()'s automatic startup sync so its 50ms coalesced timer cannot race with the manual sync below.
+  await eventually(() => h.call("memory_sync_status"), r => r.status === "completed");
   const search = async (query: string) => (await h.call("memory_search", {
     bm25Query: query, vectorQuery: query, corpora: ["sessions"],
   })).results as { path: string }[];

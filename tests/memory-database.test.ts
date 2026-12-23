@@ -6,7 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
 import { CurationStore } from "../src/curation.js";
-import { hasMemoryTable, HOT_PATH_BUSY_TIMEOUT_MS, MEMORY_DATABASE, openMemoryDatabase, withBusyTimeout } from "../src/memory-database.js";
+import { ExpectationsStore } from "../src/expectations-store.js";
+import { createMemoryReaders, hasMemoryTable, HOT_PATH_BUSY_TIMEOUT_MS, MEMORY_DATABASE, openMemoryDatabase, withBusyTimeout } from "../src/memory-database.js";
 import { PeopleStore } from "../src/people-store.js";
 import { ResponseAuditStore } from "../src/response-store.js";
 import { ResponsePeople } from "../src/response-identity.js";
@@ -281,4 +282,46 @@ test("connections use WAL with durable synchronous=FULL (power-loss safe) and ho
   } finally {
     db.close();
   }
+});
+
+test("createMemoryReaders preserves cache across unrelated writes when domainRevision is unchanged and supports readDirect", async t => {
+  const path = join(await temp(t), MEMORY_DATABASE);
+  const expectations = new ExpectationsStore(path);
+  const curation = new CurationStore(path);
+  const readers = createMemoryReaders<string[]>(HOT_PATH_BUSY_TIMEOUT_MS, {
+    domainRevision: db => {
+      const row = db.prepare("SELECT rev FROM expectations_revision WHERE id=1").get() as { rev?: number } | undefined;
+      return typeof row?.rev === "number" ? row.rev : undefined;
+    },
+  });
+  t.after(() => { readers.stop(); expectations.close(); curation.close(); });
+
+  const loadSummaries = (db: DatabaseSync) =>
+    (db.prepare("SELECT summary FROM expectations ORDER BY summary").all() as { summary: string }[]).map(row => row.summary);
+  expectations.upsertExpectation({
+    agentId: "main", dedupKey: "k1", kind: "commitment", sourceKind: "manual", sourceRef: "r1",
+    audienceKey: "workspace", chatType: "workspace", summary: "Ship release", expectedState: "shipped",
+  });
+  let loads = 0;
+  const read = () => readers.read("main", path, "all", db => { loads++; return loadSummaries(db); }, data => data, []);
+  assert.deepEqual(read(), ["Ship release"]);
+  assert.equal(loads, 1);
+
+  // Unrelated table write on another connection bumps PRAGMA data_version, but expectations_revision stays unchanged.
+  curation.cacheQualityJudgment("unrelated-key", { noise: 0.1, evidence: 0.9 });
+  assert.deepEqual(read(), ["Ship release"]);
+  assert.equal(loads, 1, "unrelated writes must not evict domainRevision-scoped caches");
+
+  // Domain write triggers expectations_revision increment and drops the cache immediately.
+  expectations.upsertExpectation({
+    agentId: "main", dedupKey: "k2", kind: "commitment", sourceKind: "manual", sourceRef: "r2",
+    audienceKey: "workspace", chatType: "workspace", summary: "Verify metrics", expectedState: "verified",
+  });
+  assert.deepEqual(read(), ["Ship release", "Verify metrics"]);
+  assert.equal(loads, 2);
+
+  // readDirect reuses the open read-only handle without invoking load.
+  const count = readers.readDirect("main", path, db => Number(db.prepare("SELECT count(*) n FROM expectations").get()?.n ?? 0), -1);
+  assert.equal(count, 2);
+  assert.equal(loads, 2);
 });

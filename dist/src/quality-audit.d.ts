@@ -23,7 +23,7 @@ export declare function auditQualityPage(params: {
     signal: AbortSignal;
     isActive: () => boolean;
 }): Promise<{
-    status: "partial" | "ok";
+    status: "ok" | "partial";
     done: boolean;
     next: QualityCursor | undefined;
     scanned: number;
@@ -44,7 +44,7 @@ export declare function auditQualityPage(params: {
     scope: string;
 } | {
     error: string;
-    status: "partial" | "ok";
+    status: "ok" | "partial";
     done: boolean;
     next: QualityCursor | undefined;
     scanned: number;

@@ -4,7 +4,6 @@ import test from "node:test";
 import { writeFile } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { createStore } from "@unblocklabs/qmd";
 import type { OpenClawPluginApi, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
 import { registerUnblockMemory } from "../src/plugin.js";
@@ -17,7 +16,7 @@ import type { RetrievalTimings } from "../src/retrieval-timing.js";
 import { DEFAULT_MAX_CONCURRENT_JUDGMENTS, memoryPassageId, searchMemory, type MemoryCandidateManager, type RecallCandidateTrace } from "../src/memory-search.js";
 import { decisionStageDeadline } from "../src/decision-client.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { grade, memoryHit, signalDatabase } from "./helpers/outcome-signals.js";
 import type { SessionManifest } from "../src/session-sync-state.js";
 import { sqliteSessionState } from "./helpers/session-index.js";
 import { tempDir } from "./helpers/temp-dir.js";
@@ -475,22 +474,19 @@ test("outcome brightness reorders qualifying hits before truncation without chan
   const hurt = topicHit("stale advice", 0.3), helped = topicHit("verified advice", 0.2), irrelevant = topicHit("unrelated answer", 0.4);
   const manager = { searchCandidates: async () => [hurt, helped, irrelevant] };
   const queries = { lex: "advice", vec: "What should I do?" };
-  const db = new DatabaseSync(":memory:");
+  const db = signalDatabase();
   t.after(() => db.close());
-  const ledger = new OutcomeLedgerStore(db);
   const nowMs = Date.UTC(2026, 10, 27);
-  const insert = ledger.db.prepare(`INSERT INTO memory_outcomes
-    (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-    VALUES (?,'main','memory_hit',?,?,1,'turn','{}',?)`);
-  for (const [hit, verdict] of [[hurt, "hurt"], [helped, "helped"], [irrelevant, "helped"]] as const) {
-    insert.run(hit.path, hit.path, verdict, nowMs);
-  }
+  memoryHit(db,"hurt",hurt.path,nowMs,false);
+  grade(db,"hurt",nowMs);
+  memoryHit(db,"helped",helped.path,nowMs,true);
+  memoryHit(db,"irrelevant",irrelevant.path,nowMs,true);
   judgeBy(t, excerpt => excerpt === irrelevant.snippet ? 0.1 : 0.8);
   const options = { ...judgeOptions, maxResults: 1, minUsefulness: 0.7 };
   const batches: (readonly string[])[] = [];
   const brightness = { recipe: "outcome_v1" as const, weight: 8, maxBoost: 1, lookup(subjects: readonly string[]) {
     batches.push(subjects);
-    return computeBrightnessMap(db, { agentId: "main", recipe: "outcome_v1", subjects, nowMs });
+    return computeBrightnessMap(db, { agentId: "main", recipe: "outcome_v1", responseCohort: "current", subjects, nowMs });
   } };
   for (const inactive of [undefined, { ...brightness, recipe: "off" as const }, { ...brightness, weight: 0 }]) {
     const baseline = await searchMemory(manager, queries, { ...options, brightness: inactive });
@@ -506,8 +502,8 @@ test("outcome brightness reorders qualifying hits before truncation without chan
   assert.deepEqual(asyncRanked.results, active.results);
   assert.deepEqual(traces.map(trace => [trace.hit.path, trace.usefulnessScore, trace.disposition, trace.preBrightnessRank,
     trace.finalRank, trace.brightnessScore, trace.brightnessBoost]), [
-    [hurt.path, 0.8, "rank_limit", 1, undefined, Math.tanh(-1.5 / 3), -1],
-    [helped.path, 0.8, "passed", 2, 1, Math.tanh(1 / 3), 1],
+    [hurt.path, 0.8, "rank_limit", 1, undefined, Math.tanh(-1.35 / 3), -1],
+    [helped.path, 0.8, "passed", 2, 1, Math.tanh(0.8 / 3), 1],
     [irrelevant.path, 0.1, "below_threshold", undefined, undefined, undefined, undefined],
   ]);
   const unavailable = await searchMemory(manager, queries, { ...options,
@@ -591,6 +587,31 @@ test("usefulness judging sees an extracted observation's own date", async t => {
     { ...judgeOptions, maxJudgeCandidates: 6 });
   assert.equal(bodies.length, 1);
   assert.ok(bodies[0]!.includes(observedAt), "the observation date is passed as a candidate date");
+});
+
+test("usefulness judging forwards file-corpus modifiedAt while preserving session and extracted dates", async t => {
+  const fileModifiedAt = "2026-11-20T18:30:00.000Z";
+  const sessionModifiedAt = "2026-12-01T00:00:00.000Z";
+  const extractedObservedAt = "2025-03-14T09:30:00.000Z";
+  const extractedModifiedAt = "2026-12-02T00:00:00.000Z";
+  const fileHit = { ...topicHit("Updated Q4 launch date is Dec 10.", 0.9, "memory"), modifiedAt: fileModifiedAt };
+  const sessionHit = { ...topicHit("Session transcript snippet", 0.85, "sessions"), modifiedAt: sessionModifiedAt };
+  const extractedHit = {
+    ...topicHit("Observed preference.", 0.8, "extracted"),
+    modifiedAt: extractedModifiedAt,
+    extracted: { id: "x2", revision: 1, observedAt: extractedObservedAt, sessionId: "s2", evidence: [] },
+  };
+  const bodies = judgeBy(t, () => 0.9);
+  await searchMemory({ searchCandidates: async () => [fileHit, sessionHit, extractedHit] as never },
+    { lex: "launch", vec: "when is the launch" }, { ...judgeOptions, maxJudgeCandidates: 6 });
+  assert.equal(bodies.length, 3);
+  const fileBody = bodies.find(body => body.includes("Updated Q4 launch date"))!;
+  const sessionBody = bodies.find(body => body.includes("Session transcript snippet"))!;
+  const extractedBody = bodies.find(body => body.includes("Observed preference."))!;
+  assert.ok(fileBody.includes(fileModifiedAt), "file-corpus hit forwards QMD modifiedAt to the judge");
+  assert.ok(!sessionBody.includes(sessionModifiedAt), "session hit must not use QMD projection modifiedAt as event date");
+  assert.ok(extractedBody.includes(extractedObservedAt), "extracted hit keeps observedAt");
+  assert.ok(!extractedBody.includes(extractedModifiedAt), "extracted hit does not overwrite observedAt with file modifiedAt");
 });
 
 test("parallel topic searches record into separate timing buckets and merge without overwriting", async t => {

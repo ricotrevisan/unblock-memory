@@ -1,4 +1,4 @@
-import { listField, noul, type NoulQuestion } from "@unblocklabs/decisions";
+import { deriveExtractionsEndpoint, listField, noul, type NoulQuestion } from "@unblocklabs/decisions";
 import { abortable } from "./abortable.js";
 import { DEFAULTS } from "./defaults.js";
 import { extractWithModel, readNoulScore, requestDecision } from "./decision-client.js";
@@ -20,6 +20,17 @@ export { sliceHeadSafe } from "./text-span.js";
 const MW = DEFAULTS.memoryWhisperer;
 
 export type DecisionAccess = { apiKey: string; endpoint?: string; model?: string; timeoutMs?: number };
+export type ExtractionAccess = {
+  apiKey?: string;
+  /** Resolved extraction endpoint; `null` marks an unresolvable custom gate endpoint, `undefined` inherits from gate/default. */
+  endpoint?: string | null;
+  model?: string;
+  /**
+   * Explicit per-request extraction timeout. When provided on `extraction`, overrides the default
+   * `extractTimeoutMs` stage cap and expands extraction's planning deadline (still bounded by the turn `signal`).
+   */
+  timeoutMs?: number;
+};
 
 type Grounding = {
   returnedCount: number;
@@ -47,7 +58,7 @@ export type RecallPlan = {
   gateScore?: number;
   queryFallback: boolean;
   gateFallback?: { cause: unknown };
-  extractionFallback?: { reason: "error" | "no_grounded_topics"; cause?: unknown };
+  extractionFallback?: { reason: "error" | "no_grounded_topics" | "missing_key"; cause?: unknown };
   grounding?: Grounding;
 };
 
@@ -304,7 +315,9 @@ export async function recallGate(params: DecisionAccess & {
 }
 
 /** Step 2: one grounded extraction call producing verbatim anchors (capped later, after query dedup). */
-async function extractTopicAnchors(params: DecisionAccess & {
+async function extractTopicAnchors(params: Omit<DecisionAccess, "endpoint"> & {
+  endpoint?: string | null;
+  explicitTimeoutMs?: number;
   conversation: QueryConversation;
   signal: AbortSignal;
   deadline?: AbortSignal;
@@ -312,11 +325,19 @@ async function extractTopicAnchors(params: DecisionAccess & {
   maxTopics?: number;
 }) {
   const { conversation, signal } = params;
-  const timeoutMs = boundedTimeout(params.extractTimeoutMs ?? MW.extractTimeoutMs, params.timeoutMs);
+  const timeoutMs = params.explicitTimeoutMs !== undefined
+    ? Math.min(params.explicitTimeoutMs, 60_000)
+    : boundedTimeout(params.extractTimeoutMs ?? MW.extractTimeoutMs, params.timeoutMs);
   const callSignal = stageSignal(signal, timeoutMs, params.deadline);
   const transcript = conversationLines(conversation);
   const { answers } = await abortable(extractWithModel(
-    { apiKey: params.apiKey, endpoint: params.endpoint, model: params.model, timeoutMs, signal: callSignal },
+    {
+      apiKey: params.apiKey,
+      ...(params.endpoint !== undefined ? { endpoint: params.endpoint } : {}),
+      model: params.model,
+      timeoutMs,
+      signal: callSignal,
+    },
     transcript.text, topicFields(params.maxTopics ?? MW.maxTopics), { validateModel: false },
   ), callSignal);
   signal.throwIfAborted();
@@ -330,11 +351,18 @@ async function extractTopicAnchors(params: DecisionAccess & {
   return { ...result, grounding };
 }
 
+function resolveInheritedExtractionEndpoint(gateEndpoint?: string): string | null | undefined {
+  if (gateEndpoint === undefined) return undefined;
+  return deriveExtractionsEndpoint(gateEndpoint) ?? null;
+}
+
 /**
  * Gate, route and extract in parallel under one planning deadline. A gate skip aborts the in-flight extraction;
  * a passing (or failed-open) gate awaits it. Fails open to deterministic queries; rethrows only turn cancellation.
  */
 export async function planRecall(params: DecisionAccess & {
+  /** Optional separate extraction model/endpoint/key; defaults to the gate's access when omitted. */
+  extraction?: ExtractionAccess;
   conversation: QueryConversation;
   asOf: string;
   corpora: readonly string[];
@@ -356,10 +384,30 @@ export async function planRecall(params: DecisionAccess & {
   const stopExtraction = new AbortController();
   params.onStage?.("gate");
   const gating = recallGate({ ...params, deadline });
+  const ext = params.extraction;
+  const extApiKey = ext ? ext.apiKey : params.apiKey;
+  const extEndpoint = ext && ext.endpoint !== undefined
+    ? ext.endpoint
+    : resolveInheritedExtractionEndpoint(params.endpoint);
+  const extModel = ext ? (ext.model ?? params.model) : params.model;
+  const explicitExtTimeoutMs = ext?.timeoutMs !== undefined ? Math.min(ext.timeoutMs, 60_000) : undefined;
+  const extBudgetMs = explicitExtTimeoutMs !== undefined && budgetMs > 0
+    ? Math.max(budgetMs, explicitExtTimeoutMs)
+    : budgetMs;
+  const extDeadline = extBudgetMs === budgetMs
+    ? deadline
+    : (extBudgetMs ? AbortSignal.timeout(extBudgetMs) : undefined);
   // Settle into a value so an aborted extraction can never surface as an unhandled rejection.
-  const extraction = extractTopicAnchors({
-    ...params, deadline: deadline ? AbortSignal.any([deadline, stopExtraction.signal]) : stopExtraction.signal,
-  }).catch((cause: unknown) => ({ cause }));
+  const extraction = extApiKey
+    ? extractTopicAnchors({
+      ...params,
+      apiKey: extApiKey,
+      ...(extEndpoint !== undefined ? { endpoint: extEndpoint } : { endpoint: undefined }),
+      model: extModel,
+      explicitTimeoutMs: explicitExtTimeoutMs,
+      deadline: extDeadline ? AbortSignal.any([extDeadline, stopExtraction.signal]) : stopExtraction.signal,
+    }).catch((cause: unknown) => ({ cause }))
+    : Promise.resolve({ missingKey: true as const });
   try {
     const gate = await gating;
     if (!gate.shouldRecall) {
@@ -374,6 +422,7 @@ export async function planRecall(params: DecisionAccess & {
       ...(gate.error ? { gateFallback: gate.error } : {}) };
     const fallback = (extractionFallback: NonNullable<RecallPlan["extractionFallback"]>, grounding?: Grounding): RecallPlan =>
       ({ ...base, topics: [fallbackQueries(conversation)], anchors: [], queryFallback: true, extractionFallback, ...(grounding ? { grounding } : {}) });
+    if ("missingKey" in extracted) return fallback({ reason: "missing_key" });
     if ("cause" in extracted) return fallback({ reason: "error", cause: extracted.cause });
     if (!conversation.currentRequest.trim()) throw new Error("Missing or unparseable current request");
     if (!extracted.topics.length) return fallback({ reason: "no_grounded_topics" }, extracted.grounding);

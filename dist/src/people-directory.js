@@ -1,5 +1,6 @@
 import { DEFAULTS } from "./defaults.js";
 import { nonBlank } from "./guards.js";
+import { tableExists } from "./memory-database.js";
 export function displayName(value) {
     return nonBlank(value)?.slice(0, DEFAULTS.people.slackDisplayNameMaxChars)
         .replace(/\p{Cs}/gu, "").trimEnd() || undefined;
@@ -101,4 +102,96 @@ export async function syncSlackDirectory(params) {
         nextCursor,
         ...counts,
     };
+}
+const SLACK_AUTO_SYNC_ERROR_RETRY_MS = 60 * 60_000;
+/**
+ * Keeps Slack `person_identities.is_bot` / `last_synced_at` fresh before People Learning inventories sessions.
+ * Without `is_bot = 0`, hosts whose events emit `senderKind: "unknown"` drop every human message as unmapped.
+ * Syncs each distinct Slack `account_scope` when stale (`>= intervalMinutes`), once on startup when any row has
+ * `is_bot IS NULL`, or after the error retry window when a prior sync failed (even if earlier pages already wrote
+ * `last_synced_at`). `attemptedAt` bounds retries so permanently-unknown external/deleted users never cause hourly loops.
+ */
+export async function syncStaleSlackDirectories(params) {
+    const summary = { accountsSynced: 0, created: 0, updated: 0, failed: 0 };
+    if (params.intervalMinutes <= 0 || params.signal?.aborted || !tableExists(params.db, "person_identities")) {
+        return summary;
+    }
+    const rows = params.db.prepare(`
+    SELECT account_scope,
+           SUM(CASE WHEN is_bot IS NULL THEN 1 ELSE 0 END) AS unknown_bot_count,
+           MAX(last_synced_at) AS last_synced_at
+    FROM person_identities
+    WHERE provider = 'slack'
+    GROUP BY account_scope
+  `).all();
+    if (!rows.length)
+        return summary;
+    const now = params.now ?? Date.now;
+    const intervalMs = params.intervalMinutes * 60_000;
+    const dueAccounts = [];
+    const nowMs = now();
+    for (const row of rows) {
+        const accountScope = nonBlank(row.account_scope);
+        if (!accountScope)
+            continue;
+        const key = JSON.stringify([params.dbPath, accountScope]);
+        const lastAttempt = params.attemptedAt.get(key);
+        if (lastAttempt !== undefined) {
+            if (lastAttempt.ok) {
+                if (nowMs - lastAttempt.at < intervalMs)
+                    continue;
+            }
+            else {
+                // A prior pass failed (possibly mid-page after writing last_synced_at): retry once the backoff expires.
+                const retryMs = lastAttempt.permanent ? intervalMs : Math.min(intervalMs, SLACK_AUTO_SYNC_ERROR_RETRY_MS);
+                if (nowMs - lastAttempt.at >= retryMs)
+                    dueAccounts.push(accountScope);
+                continue;
+            }
+        }
+        const syncedMs = row.last_synced_at ? Date.parse(row.last_synced_at) : NaN;
+        const stale = Number.isNaN(syncedMs) || nowMs - syncedMs >= intervalMs;
+        const needsBotBackfill = Number(row.unknown_bot_count) > 0 && lastAttempt === undefined;
+        if (stale || needsBotBackfill)
+            dueAccounts.push(accountScope);
+    }
+    if (!dueAccounts.length)
+        return summary;
+    const store = params.openPeopleStore();
+    try {
+        for (const accountId of dueAccounts) {
+            if (params.signal?.aborted)
+                break;
+            const key = JSON.stringify([params.dbPath, accountId]);
+            const attemptMs = now();
+            try {
+                const res = await syncSlackDirectory({
+                    store,
+                    reader: params.reader,
+                    accountId,
+                    limit: params.maxEntriesPerRun,
+                    signal: params.signal,
+                    syncedAt: new Date(attemptMs).toISOString(),
+                });
+                params.attemptedAt.set(key, { at: attemptMs, ok: true });
+                summary.accountsSynced += 1;
+                summary.created += res.created;
+                summary.updated += res.updated;
+                summary.failed += res.failed;
+            }
+            catch (error) {
+                if (params.signal?.aborted)
+                    break;
+                const message = error instanceof Error ? error.message : String(error);
+                const permanent = /accountId does not match/iu.test(message);
+                params.attemptedAt.set(key, { at: attemptMs, ok: false, ...(permanent ? { permanent: true } : {}) });
+                summary.failed += 1;
+                params.warn?.(`unblock-memory slack directory auto-sync (${accountId}): ${message}`);
+            }
+        }
+    }
+    finally {
+        store.close();
+    }
+    return summary;
 }

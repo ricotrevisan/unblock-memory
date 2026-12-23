@@ -36,7 +36,7 @@ import { chatTypeFromSessionKey } from "./session-chat-type.js";
 import { registerOpenClawEventsTools } from "./openclaw-events-tools.js";
 import { createOpenClawSlackDirectory } from "./slack-directory.js";
 import { createSearchTool, createGetTool, createSyncSessionsTool, createSyncStatusTool } from "./memory-tools.js";
-import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry } from "./host-wiring.js";
+import { buildMemoryWhispererOptions, canonicalSkillCatalog, createRecallTelemetry, normalizeRuntimeCorpora, normalizeWhispererBudgets, } from "./host-wiring.js";
 function formatDateInTimezone(timestamp, timezone) {
     const parts = new Intl.DateTimeFormat("en-US", {
         timeZone: timezone,
@@ -129,6 +129,7 @@ export function registerUnblockMemory(api) {
         pluginConfig: config,
         createRunner: () => config.steward.enabled ? stewardRunner() : undefined,
         memory: () => stewardMemory,
+        slackDirectory: cfg => createOpenClawSlackDirectory({ getConfig: () => cfg }),
         shutdownGraceMs: config.steward.shutdownGraceMs,
     });
     if (api.registrationMode === "cli-metadata") {
@@ -155,8 +156,7 @@ export function registerUnblockMemory(api) {
         cancelTokenizerWarmup = scheduleO200kWarmup();
     });
     api.on("gateway_stop", () => cancelTokenizerWarmup());
-    const runtime = new QmdMemoryRuntime(config.corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
-        ? { ...corpus, maxExpandedTokens: Infinity } : corpus), {
+    const runtime = new QmdMemoryRuntime(normalizeRuntimeCorpora(config.corpora), {
         analysisExecutable: config.analysis.executable,
         keepEmbeddingModelWarm: config.keepEmbeddingModelWarm,
         extraction: config.extraction,
@@ -164,6 +164,7 @@ export function registerUnblockMemory(api) {
         syntheticInput: config.syntheticInput,
         recallLedgerEnabled: config.recallLedger.enabled,
         candidatesPerLane: config.retrieval.candidatesPerLane,
+        qmdMaintenance: config.qmdMaintenance,
     });
     responseTranscriptWorkers = runtime.responseTranscriptWorkers;
     registerExtraction(api, config, runtime);
@@ -233,18 +234,14 @@ export function registerUnblockMemory(api) {
         // One gateway-start probe: otherwise a missing key only shows up as per-turn info-level credential skips.
         api.on("gateway_start", () => {
             void warnIfMemoryWhispererCredentialMissing({
-                config: whisperer, decisionModel: config.decisionModel,
+                config: whisperer, decisionModel: config.decisionModel, extractionModel: config.extractionModel,
                 resolve: () => resolveDecisionCredential(config.decisionModel), warn: message => api.logger.warn(message),
             }).catch(() => { });
         });
     }
+    const budgets = normalizeWhispererBudgets(config, whispererDeadlineMs);
     registerWhispererPrompt(api, {
-        memory: registerMemoryWhisperer(api, runtime, {
-            ...whisperer,
-            maxHints: whisperer.maxHints || Infinity,
-            timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
-            minJudgeBudgetMs: whisperer.timeoutMs === 0 ? 0 : whisperer.minJudgeBudgetMs,
-        }, config.decisionModel, diagnostics, recallLedger, buildMemoryWhispererOptions({
+        memory: registerMemoryWhisperer(api, runtime, budgets.memory, config.decisionModel, diagnostics, recallLedger, buildMemoryWhispererOptions({
             config,
             dbPathForAgent: memoryDatabasePath,
             getCollectionGenerations: (agentId, corpora) => runtime.committedCollectionGenerations({ cfg: api.config, agentId }, corpora),
@@ -253,7 +250,7 @@ export function registerUnblockMemory(api) {
         skill: registerSkillWhisperer(api, runtime, config.skillWhisperer, config.decisionModel, diagnostics, recallLedger && {
             writer: recallLedger.writer, dbPathForAgent: memoryDatabasePath,
             ...(config.skillWhisperer.recipeHash ? { recipeHash: config.skillWhisperer.recipeHash } : {}),
-        }),
+        }, config.syntheticInput),
         people: peopleWhisperer,
         myTurn: registerMyTurn(api, config.myTurn, config.decisionModel, diagnostics, {
             agentName: agentDisplayName,
@@ -275,13 +272,11 @@ export function registerUnblockMemory(api) {
         // A disabled whisperer must not register the conversation-access prompt hook at all.
         expectations: config.expectationsWhisperer.enabled
             ? createExpectationsWhisperer(api, memoryDatabasePath, config.expectationsWhisperer) : undefined,
-        safety: registerSafetyWhisperer(api, config.safetyWhisperer.timeoutMs === 0 ? {
-            ...config, safetyWhisperer: { ...config.safetyWhisperer, timeoutMs: whispererDeadlineMs },
-        } : config, diagnostics),
+        safety: registerSafetyWhisperer(api, budgets.safetyConfig, diagnostics),
     }, config.whispererTriggers, observeTurn, 
     // Every in-flight build pins its run so a late overlapping build stays ignored past turnContextTtlMs; the last release
     // sweeps the expired observed-run marker.
-    fallbackSearch && (context => fallbackSearch.beginTurn(context.agentId, nonBlank(context.runId))), () => promptDecisionCredential(config.decisionModel));
+    fallbackSearch && (context => fallbackSearch.beginTurn(context.agentId, nonBlank(context.runId))), () => promptDecisionCredential(config.decisionModel), config.whispererMaxInjectedChars);
     if (writer)
         api.on("gateway_stop", async () => {
             // Admission has stopped. Let already-finalized deliveries enqueue their setImmediate callbacks.

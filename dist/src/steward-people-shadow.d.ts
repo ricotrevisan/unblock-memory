@@ -1,7 +1,7 @@
 import { Type, type Static } from "typebox";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { PeopleManifestEnsureResult } from "./people-learning-runtime.js";
-import type { StewardRunner, StewardUsage } from "./steward-runner.js";
+import { type StewardRunner, type StewardUsage } from "./steward-runner.js";
 import { type WorkStore } from "./work-store.js";
 export declare const PEOPLE_SHADOW_KIND = "people_shadow";
 /** Interaction-learning work kind; scope `<manifestId>:<personId>:interactions`. */
@@ -74,6 +74,8 @@ export type PeopleInteractionArtifact = {
     mode: PeopleLearningMode;
     manifestId: string;
     manifestRevision: string;
+    /** Per-assertion input revision (manifest window + target assertion + person roster/session exports). */
+    inputRevision?: string;
     personId: string;
     /** The dossier revision (latest change id) the prompt showed; the publish fence refuses any other. */
     dossierRevision: string | null;
@@ -114,6 +116,8 @@ export type PeopleShadowArtifact = {
     mode?: PeopleLearningMode;
     manifestId: string;
     manifestRevision: string;
+    /** Per-assertion input revision (manifest window + target assertion + person roster/session exports). */
+    inputRevision?: string;
     personId: string;
     assertionId: string;
     source: "model" | "host";
@@ -159,6 +163,10 @@ export type PeopleShadowPassOptions = {
     timeoutMs?: number;
     /** Maximum model calls this pass; `0` or omitted = unlimited. */
     maxItems?: number;
+    /** Limit ambiguous provider failures and distinct person timeouts between valid completions (`0` = unlimited). */
+    maxConsecutiveFailures?: number;
+    /** Cooperative wall-clock budget for this pass in minutes (`0` = unlimited). */
+    maxPassMinutes?: number;
     /** Evidence handles per packet (most recent kept); `0` or omitted = unlimited. */
     maxHandles?: number;
     /** Characters per excerpt; `0` or omitted = unlimited. */
@@ -256,6 +264,8 @@ type PeopleShadowComparison = {
     scope: string;
     manifestId: string;
     manifestRevision: string;
+    /** Per-assertion input revision (manifest window + target assertion + person roster/session exports). */
+    inputRevision?: string;
     personId: string;
     assertionId: string;
     shadow?: Disposition;

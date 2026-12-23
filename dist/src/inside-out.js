@@ -62,7 +62,7 @@ import { INSIDE_OUT_EMOTIONS, PURGED_GRADE, deviationReader, purgedMessageReader
 import { PERSON_MATCH, openInsideOutStore, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 import { jsonHash } from "./json-hash.js";
 import { conversationUserText } from "./response-text.js";
-import { humanEvidenceText } from "./synthetic-input.js";
+import { humanEvidenceText, isExactControlToken } from "./synthetic-input.js";
 import { readTableColumns, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import { WorkFenceLostError, WorkStore, safeDeadline, startWorkHeartbeat } from "./work-store.js";
 import { LEASE_MS, HEARTBEAT_MS } from "./inside-out-config.js";
@@ -140,7 +140,7 @@ export function humanIdentity(source, message) {
 /** A message's gradeable text, or `undefined` for a bare control reply that grading skips without touching history. */
 function gradeableText(text, strip) {
     const stripped = strip(text).trim();
-    return ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(stripped) ? undefined : stripped;
+    return isExactControlToken(stripped) ? undefined : stripped;
 }
 const HOST_PREFIX = /^(?:\[cron:|\[OpenClaw heartbeat poll\]|\[Inter-session message\]|\[Subagent Context\]|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>)/;
 /**
@@ -175,6 +175,7 @@ export function userTurnClassifier(syntheticInput, strip = stripOodaReasoning) {
 }
 export function* interactions(source, budget, cached, after, syntheticInput, purged = () => false, strip = stripOodaReasoning) {
     let history = [], thread;
+    const messageCosts = new WeakMap();
     const classify = userTurnClassifier(syntheticInput, strip);
     const events = source.events.filter(e => e.type === "message" || e.type === "reset");
     // Queued humans may be persisted after a later assistant answer. Unknown times retain source order.
@@ -238,10 +239,15 @@ export function* interactions(source, budget, cached, after, syntheticInput, pur
             for (let i = history.length - 1; !oversized && i >= 0; i--) {
                 if (i === assistant)
                     continue;
-                const cost = estimateDecisionTokens(history[i]) + 2;
+                const item = history[i];
+                let cost = messageCosts.get(item);
+                if (cost === undefined) {
+                    cost = estimateDecisionTokens(item) + 2;
+                    messageCosts.set(item, cost);
+                }
                 if (size + cost > budget)
                     break;
-                selected.push({ message: history[i], position: i });
+                selected.push({ message: item, position: i });
                 size += cost;
             }
             const state = { history: selected.sort((a, b) => a.position - b.position).map(s => s.message), target: message };

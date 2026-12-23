@@ -8,7 +8,7 @@ import { readCaptainsLogExcerpts } from "../src/steward-captains-log.js";
 import { readExpectationExcerpts } from "../src/steward-expectations.js";
 import {
   activeTranscriptWorkers, budgetSequencePrefix, drainTranscriptWorkers, owedActivityProbe, partialContentHash,
-  readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead, verifySweepSnapshotUnchanged,
+  readActiveSessionWindows, readSessionCandidates, runStewardExcerptRead,
   visibleTranscriptMessage, type StewardExcerptInput,
 } from "../src/steward-transcript.js";
 import { liveTranscriptMessageId } from "../src/inside-out-sources.js";
@@ -262,10 +262,8 @@ test("the publication-boundary verifier probes a current index in O(1) per sessi
   } finally { DatabaseSync.prototype.prepare = prepare; }
   t.diagnostic(`owedActivityProbe, ${SESSIONS} × ${ROWS} consumed rows: ${best.toFixed(1)} ms`);
   assert.ok(best < 50, `took ${best} ms`);
-  const snapshot = await verifySweepSnapshotUnchanged({ databasePath, from: NOW - 60 * MINUTE, to: NOW, generations: new Map(), consumed,
-    automation: /^$/u });
-  try { assert.deepEqual(snapshot?.changed, new Set(), "worker verifier agrees nothing is owed"); }
-  finally { snapshot?.close(); }
+  const owed = readActiveSessionWindows({ databasePath, agentId: "main", from: NOW - 60 * MINUTE, to: NOW, cursor: consumed }, [], rows => rows.map(r => r.sessionId));
+  assert.deepEqual(owed, [], "readActiveSessionWindows agrees nothing is owed");
   // No statement touching transcript events scans a table, or walks the session's rows under a correlated subquery.
   const probes = [...prepared].filter(sql => /\btranscript_events\b/u.test(sql) && !/^\s*(?:PRAGMA|SELECT 1 FROM (?:sqlite_schema|pragma_))/u.test(sql));
   assert.ok(probes.some(sql => /session_transcript_index_state/u.test(sql)), "the stale-index probe was prepared");
@@ -363,7 +361,6 @@ test("cold-archived sessions with zero hot rows stay owed while their archive ma
   assert.equal(readCaptainsLogExcerpts(input(databasePath, { cursor: { seen: 5 } })).resumeAtMs, NOW - 60 * MINUTE);
   const expectations = readExpectationExcerpts(input(databasePath, { cursor: { seen: 5 } }));
   assert.equal(expectations.resumeAtMs, NOW - 60 * MINUTE);
-  assert.deepEqual(expectations.unread?.map(session => session.audienceKey), ["channel:slack:workspace:native-owed"]);
 });
 
 /** The host's `session_windows` activity columns, plus its batch archiver's marker table. */
@@ -405,12 +402,6 @@ test("a months-old session batch-archived today owes nothing: it never holds res
   assert.deepEqual(captains.excerpts.map(excerpt => excerpt.messages.map(m => m.text)), [["Approved the Friday release."]]);
   const expectations = readExpectationExcerpts(input(databasePath));
   assert.equal(expectations.resumeAtMs, undefined, "Expectations capture time advances past the archived sessions");
-  assert.deepEqual(expectations.unread ?? [], []);
-  // The publication-boundary verifier agrees: no archived session blocks a terminal verdict.
-  const changed = await verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: { live: 1 },
-    automation: /^$/u });
-  try { assert.deepEqual([...changed?.changed ?? []], []); }
-  finally { changed?.close(); }
 });
 
 test("a genuinely recent session archived today still holds resumeAtMs and blocks terminal verdicts", async t => {
@@ -428,12 +419,6 @@ test("a genuinely recent session archived today still holds resumeAtMs and block
   assert.equal(readCaptainsLogExcerpts(input(databasePath, { cursor })).resumeAtMs, from);
   const expectations = readExpectationExcerpts(input(databasePath, { cursor }));
   assert.equal(expectations.resumeAtMs, from);
-  assert.deepEqual(expectations.unread?.map(session => session.audienceKey).sort(),
-    ["channel:slack:workspace:native-recent", "channel:slack:workspace:native-unknown"]);
-  const changed = await verifySweepSnapshotUnchanged({ databasePath, from, to: NOW, generations: new Map(), consumed: cursor,
-    automation: /^$/u });
-  try { assert.deepEqual([...changed?.changed ?? []].sort(), ["recent", "unknown"]); }
-  finally { changed?.close(); }
 });
 
 test("a configured transcript DB that does not exist is reported as source-unavailable, not as an empty read", t => {

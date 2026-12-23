@@ -7,7 +7,7 @@ import test from "node:test";
 import type { Static } from "typebox";
 import { openInsideOutStore } from "../src/inside-out-store.js";
 import { computeBrightnessMap } from "../src/memory-brightness.js";
-import { OutcomeLedgerStore, runOutcomeLedgerPass, summarizeOutcomeMetrics } from "../src/outcome-ledger.js";
+import { summarizeOutcomeSignals } from "../src/outcome-signals.js";
 import { writeRecallBatch, type RecallHitRecord, type RecallLedgerEvent } from "../src/recall-ledger.js";
 import { CAPTAINS_LOG_SCHEMA, listCaptainsLogEntries, runCaptainsLogPass } from "../src/steward-captains-log.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
@@ -30,11 +30,10 @@ test("joy and grief with intensity flow from Inside Out through Captain's Log, O
   const root = mkdtempSync(join(realpathSync(tmpdir()), "emotional-salience-e2e-"));
   const dbPath = join(root, "unblock-memory.sqlite"), workspaceDir = join(root, "workspace");
   mkdirSync(workspaceDir);
-  const ledger = new OutcomeLedgerStore(dbPath);
-  const workStore = new WorkStore(ledger.db);
+  const workStore = new WorkStore(dbPath);
   const transcripts = createAgentDatabase(join(root, "agent.sqlite"));
-  t.after(() => { transcripts.close(); ledger.close(); rmSync(root, { recursive: true, force: true }); });
-  const db = ledger.db;
+  t.after(() => { transcripts.close(); workStore.close(); rmSync(root, { recursive: true, force: true }); });
+  const db = workStore.db;
 
   // 1. Transcripts: a launch, a quietly stated bereavement, and routine work, each a human message with a stable id.
   const say = (sessionId: string, messageId: string, at: number, text: string) => {
@@ -100,7 +99,7 @@ test("joy and grief with intensity flow from Inside Out through Captain's Log, O
   const daily = readFileSync(join(workspaceDir, "memory", "2026-11-26.md"), "utf8");
   assert.doesNotMatch(daily, /salience|intensity|valence|sadness|joy\/|\b[0-3]\.\d/iu, "no emotion analytics reach Markdown");
 
-  // 4. Outcome Ledger: memories recalled and read in the grief session. The grief reply is a sharp valence drop with
+  // 4. Raw exposures: memories recalled and read in the grief session. The grief reply is a sharp valence drop with
   // intensity 3, which is the human's own emotion and never blames the recalled memories.
   const dailyPath = "qmd://memory/2026-11-26.md";
   const joyPath = "qmd://sessions/slack/channel/workspace/C1/2026-11-27T04-10-00Z--launch.md";
@@ -115,20 +114,9 @@ test("joy and grief with intensity flow from Inside Out through Captain's Log, O
       rankingMode: "decision", outcome: "emitted", hits: [hit(dailyPath, 1), hit(joyPath, 2), hit(mundanePath, 3)] } },
     read(dailyPath), read(joyPath), read(mundanePath),
   ]);
-  const scoredAt = EXPOSURE + 1_000;
-  assert.equal((await runOutcomeLedgerPass({ agentId, owner: "e2e", workStore, intervalMinutes: 1, lookbackMs: 5 * DAY,
-    matchWindowMs: 100, leaseMs: 500, heartbeatMs: 100, baselineMinInteractions: 3, now: () => scoredAt })).status, "ok");
-  const outcomes = db.prepare("SELECT subject_id, verdict, signals_json FROM memory_outcomes ORDER BY subject_id").all();
-  assert.equal(outcomes.length, 3);
-  for (const row of outcomes) {
-    const signals = JSON.parse(String(row.signals_json));
-    assert.equal(row.verdict, "helped", `${String(row.subject_id)} was read; grief never turns it into hurt`);
-    assert.equal(signals.sharpDrop, true);
-    assert.equal(signals.insideOutIntensity, 3);
-    assert.equal(signals.negative, false);
-  }
-  assert.deepEqual(summarizeOutcomeMetrics(db, { agentId }).byVerdict, { helped: 3, ignored: 0, hurt: 0 });
-  assert.equal(summarizeOutcomeMetrics(db, { agentId }).shortfallsPer100Turns, 0);
+  const outcomes = summarizeOutcomeSignals(db, { agentId, nowMs: EXPOSURE + 1000 });
+  assert.deepEqual(outcomes.byVerdict, { helped: 3, ignored: 0, hurt: 0 });
+  assert.equal(outcomes.shortfallsPer100Turns, null);
 
   // 5. emotion_v1 Brightness over those real outcomes: the Captain's Log day (grief) and the launch session (joy) get a
   // bounded boost and decay more slowly than the mundane memory, which scores exactly as outcome_v1.

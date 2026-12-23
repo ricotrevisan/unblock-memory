@@ -11,6 +11,8 @@ import { SkillSessionStore } from "./skill-session-store.js";
 import { abortable } from "./abortable.js";
 import { redactSecrets } from "./expectations-store.js";
 import { isRecord, nonBlank, record } from "./guards.js";
+import { stripInjectedUserScaffolding } from "./response-text.js";
+import { classifySyntheticInput } from "./synthetic-input.js";
 import { matchesEndedSession } from "./whisperer-admission.js";
 import { guardReplayFinalize, hasWhispererTrigger, trustedWhispererOrigin, whispererChatType, whispererSurface, withFinalize, } from "./whisperer-prompt.js";
 const settings = DEFAULTS.skillWhisperer;
@@ -50,13 +52,20 @@ function routingErrorSummary(error) {
     return parts.length ? parts.join(" ") : "unknown error";
 }
 /** What the live skill router sees: the redacted current request plus as much redacted visible history as fits. */
-function decisionConversation(prompt, messages) {
-    const currentRequest = redactedTail(prompt.trim(), MAX_SKILL_QUERY_CHARS);
+function decisionConversation(prompt, messages, senderId) {
+    const cleanedPrompt = stripInjectedUserScaffolding(prompt, senderId);
+    const currentRequest = redactedTail(cleanedPrompt.trim(), MAX_SKILL_QUERY_CHARS);
     let remaining = MAX_SKILL_QUERY_CHARS - currentRequest.length;
     const history = [];
-    for (let i = messages.length - 1; i >= 0 && remaining > 0; i--) {
+    // The host (e.g. OODA) can include the current user message at the tail of `messages`; do not send it twice.
+    let last = messages.length - 1;
+    if (last >= 0 && messages[last].role === "user" && stripInjectedUserScaffolding(messages[last].text, senderId).trim() === cleanedPrompt.trim()) {
+        last--;
+    }
+    for (let i = last; i >= 0 && remaining > 0; i--) {
         const message = messages[i];
-        const content = redactedTail(message.text, remaining);
+        const raw = message.role === "user" ? stripInjectedUserScaffolding(message.text, senderId) : message.text;
+        const content = redactedTail(raw, remaining);
         history.unshift({ role: message.role, content });
         remaining -= content.length;
     }
@@ -66,8 +75,8 @@ function decisionConversation(prompt, messages) {
  * The request the router judges, as recorded for offline replay: exactly the redacted, bounded `currentRequest` the scorer
  * receives (see {@link decisionConversation}). Blank = not recorded.
  */
-function routedRequestText(prompt) {
-    const text = redactedTail(prompt.trim(), MAX_SKILL_QUERY_CHARS).trim();
+function routedRequestText(prompt, senderId) {
+    const text = redactedTail(stripInjectedUserScaffolding(prompt, senderId).trim(), MAX_SKILL_QUERY_CHARS).trim();
     return text || undefined;
 }
 function readPath(params) {
@@ -167,7 +176,7 @@ export function skillRecipeHash(config) {
     const { enabled, historyMessages, minScore } = config;
     return createHash("sha256").update(JSON.stringify(["skill_whisperer", enabled, historyMessages, minScore])).digest("hex");
 }
-export function registerSkillWhisperer(api, runtime, config, decisionModel, diagnostics, recallLedger) {
+export function registerSkillWhisperer(api, runtime, config, decisionModel, diagnostics, recallLedger, syntheticInput) {
     if (!config.enabled)
         return;
     const recipeHash = nonBlank(recallLedger?.recipeHash) ?? "default";
@@ -314,6 +323,21 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
         }
         if (state.seenRuns.has(runId))
             return;
+        const { provider, accountId, senderId } = trustedWhispererOrigin(hostContext);
+        // Classify before allocating deadline timers so pure empty control prompts never leak active handles,
+        // while keeping opted-in subagents (`[Subagent Context]`) and real work envelopes eligible.
+        if (typeof event.prompt === "string") {
+            const cleaned = stripInjectedUserScaffolding(event.prompt, senderId).trim();
+            if (cleaned) {
+                const classifiedPrompt = classifySyntheticInput({ text: cleaned, role: "user" }, syntheticInput);
+                const pureControl = classifiedPrompt.action === "skip" &&
+                    (classifiedPrompt.reason === "exact_alias" || classifiedPrompt.reason === "empty_envelope");
+                const unrequestedAutomation = (classifiedPrompt.family === "cron_wrapper" || classifiedPrompt.family === "heartbeat_control") &&
+                    surface !== "cron" && surface !== "heartbeat";
+                if (pureControl || unrequestedAutomation)
+                    return;
+            }
+        }
         retireRun(state);
         if (ephemeral)
             state.skills = new Map();
@@ -343,9 +367,8 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
         // The sender identity lets person erasure reach this row directly (no recall query need exist for the run). A turn
         // without one could never be erased by person, so its request text is recorded only in a KNOWN shared scope
         // (channel/group); a direct or unknown-scope turn (e.g. a custom `session.mainKey` like `agent:main:inbox`) is not.
-        const { provider, accountId, senderId } = trustedWhispererOrigin(hostContext);
         const requestText = recallLedger && typeof event.prompt === "string" && ((provider && senderId) || chatType === "channel" || chatType === "group")
-            ? routedRequestText(event.prompt) : undefined;
+            ? routedRequestText(event.prompt, senderId) : undefined;
         const route = recallLedger && {
             agentId, sessionId: context.sessionId, sessionKey: context.sessionKey, runId,
             ...(provider ? { provider } : {}), ...(accountId ? { accountId } : {}), ...(senderId ? { senderId } : {}),
@@ -353,35 +376,85 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             // A missing run id must never collapse distinct routing events onto one key.
             eventKey: JSON.stringify([agentId, scope, nonBlank(runId) ?? randomUUID()]), createdAtMs: Date.now(),
             recipeHash, surface: surface ?? whispererSurface(context), mode: "fallback",
-            candidateCount: 0, scores: [], emitted, outcome: "no_candidates",
+            candidateCount: 0, scores: [], emitted, fresh: [], outcome: "no_candidates",
         };
-        const emit = (entries, added = false) => {
-            const rendered = [];
-            const block = renderSkills(entries, limits.maxInjectedChars, rendered);
-            if (route)
-                emitted.push(...rendered);
-            if (!block)
+        let routeRecorded = false;
+        const flushRoute = () => {
+            if (!route || routeRecorded)
                 return;
-            state.rendered ??= new Set();
-            for (const path of rendered)
-                state.rendered.add(path);
-            const outcome = added ? "emitted" : "active_reused";
-            diagnose(outcome);
-            if (route && (route.outcome === "no_candidates" || route.outcome === "rejected"))
-                route.outcome = outcome;
+            routeRecorded = true;
+            route.elapsedMs = performance.now() - started;
+            recordSkillEvent({ kind: "skill_routing", record: route });
+        };
+        let deferCommit = false;
+        const emit = (entries, additions = [], renderedOut, commitState) => {
+            const rendered = renderedOut ?? [];
+            const block = renderedOut ? renderSkills(entries, limits.maxInjectedChars) : renderSkills(entries, limits.maxInjectedChars, rendered);
+            if (!block) {
+                commitState?.();
+                return;
+            }
+            const outcome = additions.length ? "emitted" : "active_reused";
             const result = { appendContext: block };
-            return withFinalize(result, () => ownsRun() && !state.lifetime.signal.aborted && !signal.aborted ? result : undefined);
+            let committed = false;
+            const commitDelivery = () => {
+                if (committed)
+                    return;
+                committed = true;
+                commitState?.();
+                if (route) {
+                    emitted.push(...rendered);
+                    route.fresh = additions.map(entry => entry.canonicalPath).filter(path => rendered.includes(path));
+                }
+                state.rendered ??= new Set();
+                for (const path of rendered)
+                    state.rendered.add(path);
+                diagnose(outcome);
+                if (route && (route.outcome === "no_candidates" || route.outcome === "rejected"))
+                    route.outcome = outcome;
+                flushRoute();
+            };
+            // When invoked via the combined whisperer prompt (`surface` set), defer persistence & telemetry until `finalize()`
+            // admits the block, so an aggregate cap drop never leaves phantom pins, touches, or false `wasWhispered` attribution.
+            if (!surface) {
+                commitDelivery();
+            }
+            else {
+                deferCommit = true;
+            }
+            return withFinalize(result, () => {
+                if (!ownsRun() || state.lifetime.signal.aborted || signal.aborted) {
+                    flushRoute();
+                    return undefined;
+                }
+                commitDelivery();
+                return result;
+            }, () => {
+                if (route && !routeRecorded) {
+                    if (route.outcome === "no_candidates")
+                        route.outcome = "rejected";
+                    flushRoute();
+                }
+            });
         };
         const finish = (entries, additions = []) => {
             const now = Date.now();
+            const combined = [...entries, ...additions];
+            // Determine which skills actually fit in the rendered block so overflowed pins are not passively refreshed.
+            const rendered = [];
+            renderSkills(combined, limits.maxInjectedChars, rendered);
+            const renderedSet = new Set(rendered);
             const updated = [];
             const touches = [];
             const reused = [];
             for (const entry of entries) {
                 const previous = state.skills?.get(entry.canonicalPath) ?? entry;
+                const metadataChanged = entry.name !== previous.name || entry.description !== previous.description;
+                if (!renderedSet.has(entry.canonicalPath) && !metadataChanged)
+                    continue;
                 const persisted = persistedUse.get(previous) ?? previous.lastUsedAtMs;
                 const next = { ...entry, lastUsedAtMs: now };
-                if (entry.name !== previous.name || entry.description !== previous.description)
+                if (metadataChanged)
                     updated.push(next);
                 else {
                     const flush = now - persisted >= RETENTION_TOUCH_MS;
@@ -390,13 +463,15 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                     reused.push([next, flush ? now : persisted]);
                 }
             }
-            store?.touch(state.scope, touches, now);
-            save(state, [...updated, ...additions], store);
-            for (const [entry, persisted] of reused) {
-                persistedUse.set(entry, persisted);
-                state.skills?.set(entry.canonicalPath, entry);
-            }
-            return emit([...entries, ...additions], additions.length > 0);
+            const persist = () => {
+                store?.touch(state.scope, touches, now);
+                save(state, [...updated, ...additions], store);
+                for (const [entry, persisted] of reused) {
+                    persistedUse.set(entry, persisted);
+                    state.skills?.set(entry.canonicalPath, entry);
+                }
+            };
+            return emit(combined, additions, rendered, persist);
         };
         const run = async () => {
             try {
@@ -456,7 +531,7 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
                 const matches = !eligible.length ? [] : apiKey ? await scoreSkillCatalog({
                     apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: requestTimeoutMs(),
                     signal: judgment.signal,
-                    maxMatches: limits.maxMatchesPerTurn, ...decisionConversation(event.prompt, recent), candidates: eligible.map(([, candidate]) => candidate),
+                    maxMatches: limits.maxMatchesPerTurn, ...decisionConversation(event.prompt, recent, senderId), candidates: eligible.map(([, candidate]) => candidate),
                     onAllScores: route && recordScores,
                     onUsage: route && (usage => Object.assign(route, usage)),
                     onBatchFailure: (batchIndex, error) => {
@@ -521,10 +596,8 @@ export function registerSkillWhisperer(api, runtime, config, decisionModel, diag
             finally {
                 clearTimeout(timer);
                 judgment.clear();
-                if (route) {
-                    route.elapsedMs = performance.now() - started;
-                    recordSkillEvent({ kind: "skill_routing", record: route });
-                }
+                if (!deferCommit)
+                    flushRoute();
             }
         };
         state.result = run();

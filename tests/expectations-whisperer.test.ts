@@ -11,6 +11,7 @@ import {
   type ExpectationsWhispererConfig,
 } from "../src/expectations-whisperer.js";
 import { ensureExpectationsSchema } from "../src/expectations-store.js";
+import { createWhispererPrompt, type WhispererContribution } from "../src/whisperer-prompt.js";
 import { runPlainNode } from "./helpers/plain-node.js";
 
 const HOUR = 3_600_000;
@@ -334,6 +335,74 @@ test("cooldown is per session and counts new runs, with one bypass when the dead
   t.mock.timers.setTime(NOW + 11);
   assert.deepEqual(await turn(3), [["deadline", "overdue"]]);
   assert.deepEqual(await turn(4), [["blocker", "open"]]);
+});
+
+test("aggregate cap drops on both the original build and replay leave the next turn eligible", async t => {
+  const { db, whisper } = fixture(t, "file");
+  seed(db, { id: "pending", kind: "blocker" });
+  const expectations = whisper();
+  const build = (cap: number) => createWhispererPrompt({ warn: message => assert.fail(message) }, { expectations },
+    { cron: [], heartbeat: [], subagent: [] }, undefined, undefined, undefined, cap);
+  const capped = build(1);
+  assert.equal(await capped("user", event, shared), undefined);
+  assert.equal(await capped("user", event, shared), undefined);
+  const unrestricted = build(0);
+  assert.match((await unrestricted("user", event, { ...shared, runId: "run-2" }))?.appendContext ?? "", /"id":"pending"/u);
+  assert.equal(await unrestricted("user", event, { ...shared, runId: "run-3" }), undefined);
+});
+
+async function preview(hook: Prompt, context = shared) {
+  const result = await hook(event, context, "user") as WhispererContribution | undefined;
+  assert.ok(result?.finalize);
+  return { ids: hints(result).map(item => item.id), finalize: result.finalize };
+}
+
+test("only unchanged hints delivered at finalization enter cooldown", async t => {
+  const { db, whisper } = fixture(t, "file");
+  seed(db, { id: "a", kind: "blocker" }, { id: "b", kind: "blocker" });
+  const hook = whisper();
+  const first = await preview(hook);
+  assert.deepEqual(first.ids, ["a", "b"]);
+  db.exec("UPDATE expectations SET summary='changed' WHERE id='b'");
+  assert.deepEqual(hints(first.finalize()).map(item => item.id), ["a"]);
+  assert.deepEqual((await preview(hook, { ...shared, runId: "run-2" })).ids, ["b"]);
+});
+
+test("replay cannot grow past its live preview and later rebuilds can deliver additional IDs", async t => {
+  const { db, whisper } = fixture(t, "file");
+  seed(db, { id: "a", kind: "blocker" }, { id: "b", kind: "blocker" });
+  const hook = whisper();
+  await preview(hook);
+  db.exec("UPDATE expectations SET summary='changed' WHERE id='b'");
+  const replay = await preview(hook);
+  assert.deepEqual(replay.ids, ["a"]);
+  db.exec("UPDATE expectations SET summary='b' WHERE id='b'");
+  assert.deepEqual(hints(replay.finalize()).map(item => item.id), ["a"]);
+  assert.deepEqual(hints((await preview(hook)).finalize()).map(item => item.id), ["a", "b"]);
+  assert.equal(await hook(event, { ...shared, runId: "run-2" }, "user"), undefined);
+});
+
+test("direct selection starts cooldown immediately without a replay or finalize", async t => {
+  const { db, whisper } = fixture(t, "file");
+  seed(db, { id: "direct", kind: "blocker" });
+  const hook = whisper();
+  assert.equal(hints(await hook(event, shared)).length, 1);
+  assert.equal(await hook(event, { ...shared, runId: "run-2" }), undefined);
+});
+
+test("repeated finalization preserves the one-time overdue bypass", async t => {
+  const { db, whisper } = fixture(t, "file");
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  seed(db, { id: "deadline", dueAtMs: NOW + 10 });
+  const hook = whisper();
+  const first = await preview(hook);
+  assert.equal(hints(first.finalize())[0]?.status, "due_soon");
+  assert.equal(hints(first.finalize())[0]?.status, "due_soon");
+  assert.equal(await hook(event, { ...shared, runId: "run-2" }, "user"), undefined);
+  t.mock.timers.setTime(NOW + 11);
+  const overdue = await preview(hook, { ...shared, runId: "run-3" });
+  assert.equal(hints(overdue.finalize())[0]?.status, "overdue");
+  assert.equal(await hook(event, { ...shared, runId: "run-4" }, "user"), undefined);
 });
 
 test("zero limits preserve all hints; positive budgets count the escaped block and skip oversized records", async t => {

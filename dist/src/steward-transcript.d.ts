@@ -2,8 +2,6 @@ import { DatabaseSync } from "node:sqlite";
 import { Type } from "typebox";
 import { AgentTranscriptReader } from "./agent-transcript.js";
 import type { ChatType } from "./config.js";
-import { isSqliteBusy } from "./sqlite-busy.js";
-export { isSqliteBusy };
 import { classifySyntheticInput, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type OodaTranscriptSource } from "./ooda-transcript-reader.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
@@ -27,6 +25,7 @@ export declare const PARTIAL_MESSAGE_SCHEMA: Type.TRecord<"^.*$", Type.TObject<{
 export declare function parseTranscriptMessage(eventJson: string, injectedContext: RegExp, syntheticInput: SyntheticInputFilterConfig | undefined, label: string): {
     role: TranscriptRole;
     input: ClassifiedInput;
+    eventId?: string;
 } | undefined;
 /** Opens the capture window no later than the watermark's last capture or missed-source resume point, never below epoch. */
 export declare function captureWindowStart(startedAt: number, lookbackMinutes: number, watermark: {
@@ -53,8 +52,6 @@ export type ActiveSessionWindow = {
     senderId?: unknown;
     pooled?: number;
 };
-/** Each listed session's transcript rewrite generation (`transcript_rewrite_watermarks.generation`, `""` when unset). */
-type SessionGenerations = ReadonlyMap<string, string>;
 /** A session's owed in-window activity past `seen`: what a pass must still judge (or hold capture time for). */
 type OwedActivity = {
     latestSeq: number;
@@ -103,26 +100,10 @@ type WindowOptions = {
     to: number;
     identity?: boolean;
     cursor?: Readonly<Record<string, number>>;
+    /** Optional pass-specific key predicate evaluated before probing `owed()`. */
+    skipSessionKey?: (sessionKey: string) => boolean;
 };
-export declare function readActiveSessionWindows<T>(options: WindowOptions, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: WindowReader, generations: SessionGenerations) => T, missing?: T, ooda?: OodaTranscriptSource): T;
-export type SweepSnapshotInput = Pick<StewardExcerptInput, "databasePath" | "transcriptSource" | "excludeChatTypes" | "syntheticInput" | "from" | "to"> & {
-    generations: ReadonlyMap<string, string>;
-    consumed: Readonly<Record<string, number>>;
-    automation: RegExp;
-};
-type FileIdentity = {
-    ino: bigint;
-    dev: bigint;
-};
-export declare function sameSweepFile(path: string, file: FileIdentity): boolean;
-/** Pin the observer BEFORE the worker opens its snapshot. data_version is connection-local: never compare across
- * handles or hold a read transaction on the observer (which would hide WAL commits). The caller owns a successful
- * guard until publication; all unsuccessful paths close the observer here. */
-export declare function verifySweepSnapshotUnchanged(input: SweepSnapshotInput, signal?: AbortSignal): Promise<{
-    changed: Set<string>;
-    close: () => void;
-    stillCurrent: () => boolean;
-} | undefined>;
+export declare function readActiveSessionWindows<T>(options: WindowOptions, empty: T, read: (windows: readonly ActiveSessionWindow[], reader: WindowReader) => T, missing?: T, ooda?: OodaTranscriptSource): T;
 /** Plain, structured-cloneable inputs of a pass's excerpt read (no runner, store or signal). */
 export type StewardExcerptInput = {
     databasePath: string;
@@ -138,17 +119,11 @@ export type StewardExcerptInput = {
     /** `0` = unlimited. */
     maxSessions: number;
     maxCharsPerSession: number;
-    /** Report rewrite generations (Expectations sweep pages): for these sessions and every session this read consumed. */
-    watchGenerations?: readonly string[];
 };
 export type StewardExcerptPass = "captains-log" | "expectations";
 export type TranscriptWorkerJob = {
     pass: StewardExcerptPass;
     input: StewardExcerptInput;
-} | {
-    pass: "sweep-snapshot";
-    input: SweepSnapshotInput;
-    file: FileIdentity;
 };
 /**
  * Resolves once every transcript worker spawned so far, including ones still terminating after an abort, has exited.
@@ -174,6 +149,7 @@ export declare function isCronSessionKey(sessionKey: string, syntheticInput?: Sy
 export declare function visibleTranscriptMessage(parsed: unknown, injectedContext: RegExp, syntheticInput?: SyntheticInputFilterConfig): {
     role: TranscriptRole;
     input: ClassifiedInput;
+    eventId?: string;
 } | undefined;
 /** Compact and detached: never the decoded row (`eventJson`), whose image or tool payloads may dwarf the visible text. */
 export type SessionCandidate = {
@@ -259,3 +235,4 @@ export declare function budgetSequencePrefix<T extends {
 };
 /** A redacted, human-readable channel label (`#name` when present); never for DMs or opaque native ids. */
 export declare function humanChannelLabel(chatType: ChatType, rawLabel: string | null | undefined): string | undefined;
+export {};

@@ -10,6 +10,8 @@ export type ResponseHuman = {
 export declare class ResponsePeople {
     #private;
     constructor(path?: string);
+    confirmedHumanKeys(): ReadonlySet<string>;
+    isConfirmedHuman(provider: string, accountScope: string, senderId: string): boolean;
     resolve(e: ResponseEpisode): ResponseHuman;
     close(): void;
 }
