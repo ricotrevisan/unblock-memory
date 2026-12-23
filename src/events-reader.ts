@@ -75,6 +75,7 @@ function beginSnapshot(input: Access, db: DatabaseSync): Unavailable | undefined
   if (typeof version !== "number" || version < 17) return { status: "unavailable", reason: "schema_unsupported" };
   assertAgentTranscriptIdentity(db, input.databaseAgentId ?? input.agentId, version);
   db.function("event_chat_type", { deterministic: true }, effectiveType);
+  // Intentionally omit `spawnedBy`: host visibility (`event_visible`) governs tree-spawned sessions in memory_events_*.
   db.function("event_interactive", { deterministic: true }, (key, hook, createdVia, heartbeatBase) => {
     const sessionKey = typeof key === "string" ? key : "";
     return Number(hook === null && !isStandaloneAutomationSession(sessionKey, createdVia, heartbeatBase)

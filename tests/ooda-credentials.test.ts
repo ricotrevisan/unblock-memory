@@ -5,11 +5,13 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import type { OodaHostContext, OodaSignals, SignalRecord } from "@unblocklabs/ooda-sdk";
+import { disableAllStewards } from "./helpers/steward-config.js";
 import { eventually, oodaMemory } from "./fixtures/ooda-memory.js";
 import { DEFAULTS } from "../src/defaults.js";
 import { ExpectationsStore } from "../src/expectations-store.js";
 import { record } from "../src/guards.js";
 import { MEMORY_DATABASE } from "../src/memory-database.js";
+import { resolveOodaConfig } from "../src/ooda-config.js";
 import { SIGNALS_CONSUMER } from "../src/ooda-signals-bridge.js";
 
 const ENDPOINT = DEFAULTS.decisionModel.endpoint;
@@ -226,7 +228,8 @@ async function operatorHost(t: TestContext, decisionModel: Record<string, unknow
   lookup?: (options: { provider?: string; baseUrl?: string }) => string | undefined) {
   const bus = invoiceBus();
   const hosted = await host(t, decisionModel, lookup, {
-    config: { peoplePrimer: { enabled: true, corpora: ["memory"] },
+    config: { steward: disableAllStewards({ expectations: { enabled: true, signalBridge: true, extract: false } }),
+      peoplePrimer: { enabled: true, corpora: ["memory"] },
       corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }, { name: "skills", kind: "skills", paths: ["skills"] }] },
     overrides: { signals: bus.signals },
   });
@@ -239,7 +242,10 @@ async function operatorHost(t: TestContext, decisionModel: Record<string, unknow
       expectedState: "Invoice sent", triggerSpec: { keywords: ["invoice"] }, nowMs: Date.now() - 60_000 });
   } finally { expectations.close(); }
   await hosted.h.service.start();
-  await eventually(() => bus.drained(), drained => drained);
+  if (!lookup || decisionModel.apiKeyFile) {
+    await eventually(() => hosted.warnings.includes("Signal verification paused: credentials unavailable"), warned => warned);
+    assert.equal(bus.drained(), false, "a missing credential leaves verification pending");
+  } else await eventually(() => bus.drained(), drained => drained);
   hosted.h.commit("slack:direct:mira", hosted.h.main.context.principal, "Confirmed human follow-up.");
   const person = await eventually(() => hosted.h.call("memory_people_inspect", {
     view: "person", identity: { provider: "slack", accountScope: "work", externalId: "U_MIRA" } }), found => found.status === "ok");
@@ -305,4 +311,52 @@ test("a missing explicit OODA decisionModel.apiKeyFile keeps every secondary con
   assert.deepEqual(await missing.skillsErrors(), REPLAY_UNAVAILABLE);
   assert.deepEqual(tokens, [], "neither the host nor the ambient key reached the decision model");
   assert.deepEqual(missing.lookups, [], "a set apiKeyFile never consults the host");
+});
+
+test("OODA resolves split extractionModel credentials by origin and resolves relative extractionModel.apiKeyFile", async t => {
+  codexEnv(t, undefined);
+  const extEndpoint = "https://extract.example.test/v1/extractions";
+  const seen: { url: string; auth: string; model: string }[] = [];
+  t.mock.method(globalThis, "fetch", async (...[url, init]: Parameters<typeof fetch>) => {
+    const body = JSON.parse(String(init?.body)) as { model: string; questions?: Record<string, { type: string }> };
+    seen.push({ url: String(url), auth: new Headers(init?.headers).get("authorization") ?? "", model: body.model });
+    if (String(url).endsWith("/v1/extractions")) {
+      return Response.json({ model: body.model, answers: { topics: { type: "list", value: ["cobalt lantern"] } } });
+    }
+    return Response.json({
+      model: body.model,
+      answers: Object.fromEntries(Object.keys(body.questions ?? {}).map(k => [k, { type: "noul", noul: 0.9 }])),
+    });
+  });
+
+  // 1. Cross-origin extractionModel consults host.resolveProviderCredential with the extraction URL.
+  const { h, lookups } = await host(
+    t,
+    { model: "openai/gpt-6-luna-decisions" },
+    ({ baseUrl }) => baseUrl === extEndpoint ? "host-ext-key" : baseUrl === ENDPOINT ? "host-dec-key" : undefined,
+    { config: { extractionModel: { endpoint: extEndpoint, model: "liquid/d1.2-ultra" } } },
+  );
+  await h.service.start();
+  await h.wake("Where is the cobalt lantern velvet fuse?", { runId: "split-host-key" });
+  const decReq = seen.find(r => r.url === ENDPOINT);
+  const extReq = seen.find(r => r.url === extEndpoint);
+  assert.deepEqual(decReq, { url: ENDPOINT, auth: "Bearer host-dec-key", model: "openai/gpt-6-luna-decisions" });
+  assert.deepEqual(extReq, { url: extEndpoint, auth: "Bearer host-ext-key", model: "liquid/d1.2-ultra" });
+  assert.ok(lookups.some(o => JSON.stringify(o) === JSON.stringify({ baseUrl: extEndpoint })));
+  await h.service.stop();
+
+  // 2. Relative extractionModel.apiKeyFile resolves against OODA's configPath directory.
+  const dir = keyDir(t);
+  const keyFileName = "relative-ext.key";
+  writeFileSync(join(dir, keyFileName), "file-ext-key\n");
+  const resolved = resolveOodaConfig({
+    agentId: "bill",
+    workspace: dir,
+    stateDir: dir,
+    configPath: join(dir, "ooda.json"),
+    timezone: "UTC",
+    transcripts: { agentId: "bill", dbPath: join(dir, "t.sqlite"), readerModuleUrl: "", getConversation: () => null },
+    pluginConfig: { extractionModel: { endpoint: extEndpoint, model: "liquid/d1.2-ultra", apiKeyFile: keyFileName } },
+  });
+  assert.equal(resolved.config.extractionModel?.apiKeyFile, join(dir, keyFileName));
 });

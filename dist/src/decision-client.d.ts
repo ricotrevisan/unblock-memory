@@ -48,6 +48,25 @@ export type HostDecisionCredential = (endpoint: string) => string | undefined;
 export declare function resolveDecisionCredential(config: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "apiKey" | "apiKeyFile"> & {
     endpoint?: string;
 }, hostCredential?: HostDecisionCredential): Promise<string | undefined>;
+export type EffectiveExtractionModel = {
+    endpoint?: string;
+    model: string;
+    timeoutMs: number;
+};
+/**
+ * Effective extraction endpoint, model, and whisperer-stage timeout derived from `decisionModel` + optional
+ * `extractionModel` overrides. Always computed at the callsite so hand-spread configs stay consistent.
+ */
+export declare function effectiveExtraction(decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "endpoint" | "model" | "timeoutMs">, extractionModel?: UnblockMemoryConfig["extractionModel"]): EffectiveExtractionModel;
+/** True when extraction reuses `decisionModel`'s exact credential (no explicit key override and same origin). */
+export declare function sharesDecisionCredential(decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "endpoint">, extractionModel?: UnblockMemoryConfig["extractionModel"]): boolean;
+/**
+ * Resolve extraction-model credentials with strict origin isolation:
+ * 1. Explicit `extractionModel.apiKey` / `apiKeyFile` (fail-closed; never falls back to decision or host).
+ * 2. Exact same origin as `decisionModel.endpoint` → reuses `resolveDecisionCredential(decisionModel, hostCredential)`.
+ * 3. Distinct origin → resolves for the extraction origin alone (ambient `CODEX_LB_API_KEY` on Codex, else host key).
+ */
+export declare function resolveExtractionCredential(decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "apiKey" | "apiKeyFile">, extractionModel?: UnblockMemoryConfig["extractionModel"], hostCredential?: HostDecisionCredential): Promise<string | undefined>;
 /** A shared, already-bound credential lookup (e.g. explicit config, then ambient env, then the host's provider key). */
 export type DecisionCredentialSource = () => Promise<string | undefined>;
 /** One build's consumers share credential I/O, but their abort signals and later builds stay independent. */
@@ -63,7 +82,9 @@ export declare function decisionStageDeadline(signal: AbortSignal, budgetMs: num
 };
 export type TurnBudget = ReturnType<typeof decisionStageDeadline>;
 /** Typed extraction call backed directly by @unblocklabs/decisions. */
-export declare function extractWithModel<const F extends FieldMap>(params: DecisionRequestOptions, state: string, fields: F, options?: {
+export declare function extractWithModel<const F extends FieldMap>(params: Omit<DecisionRequestOptions, "endpoint"> & {
+    endpoint?: string | null;
+}, state: string, fields: F, options?: {
     validateModel?: boolean;
 }): Promise<ExtractionResult<F>>;
 /** Typed decision call backed directly by @unblocklabs/decisions. */

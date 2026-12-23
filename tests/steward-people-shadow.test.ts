@@ -23,10 +23,11 @@ import {
   type PeopleShadowProposal,
 } from "../src/steward-people-shadow.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
-import type { StewardCompleteRequest, StewardCompleteResult, StewardRunner } from "../src/steward-runner.js";
+import { STEWARD_ERROR_CODES, type StewardCompleteRequest, type StewardCompleteResult, type StewardErrorCode, type StewardRunner } from "../src/steward-runner.js";
 import { activeBackgroundStewards, tryAcquireBackgroundSlot } from "../src/steward-runtime.js";
 import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
+import { disableAllStewards } from "./helpers/steward-config.js";
 
 type CompleteRunner = Pick<StewardRunner, "complete">;
 
@@ -164,7 +165,7 @@ function scriptedRunner(decide: Decide, learn: Learn = NO_NEWS) {
   const learnPrompts: string[] = [];
   const runner: CompleteRunner = {
     async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {
-      const prompt = request.userPrompt;
+      const prompt = request.cachedPrefix ? `${request.cachedPrefix}\n${request.userPrompt}` : request.userPrompt;
       const handles = [...prompt.matchAll(/\[(ev_\d+)\]/gu)].map(match => match[1]!);
       if (request.schema === PEOPLE_INTERACTION_SCHEMA) {
         learnPrompts.push(prompt);
@@ -205,7 +206,7 @@ test("shadow pass: opaque handles, rejected hallucinations, work_items-only writ
       reason: "Newer statement reverses it", citedHandles: [handleFor(prompt, "live syncs")], confidence: "medium" };
     if (prompt.includes(fridayDigest!.statement)) return { disposition: "retired", reason: "No longer referenced",
       citedHandles: [handles[0]!, handles[0]!], confidence: "low" };
-    return { disposition: "revalidated", reason: "trust me", citedHandles: ["ev_99", "/etc/passwd"], confidence: "high" };
+    return { disposition: "revalidated", reason: "trust me", citedHandles: ["ev_99", "/etc/passwd", "sk-handleSecret"], confidence: "high" };
   });
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
@@ -225,7 +226,8 @@ test("shadow pass: opaque handles, rejected hallucinations, work_items-only writ
     .map(a => `${f.manifest.id}:${f.mira.id}:${a!.id}`).sort());
   for (const item of items) {
     assert.equal(item.mode, "item");
-    assert.equal(item.inputRevision, f.revision);
+    assert.ok(item.inputRevision, "assertion row carries per-assertion inputRevision");
+    assert.notEqual(item.inputRevision, f.revision, "not keyed on global manifestRevision");
   }
 
   // Evidence packet: opaque handles only — no raw paths, other people, other accounts or outside-root files.
@@ -243,7 +245,8 @@ test("shadow pass: opaque handles, rejected hallucinations, work_items-only writ
   const rejected = store.get(PEOPLE_SHADOW_KIND, `${f.manifest.id}:${f.mira.id}:${workingStyle!.id}`)!;
   assert.equal(rejected.status, "quarantined");
   assert.equal(rejected.artifactJson, null);
-  assert.match(rejected.lastError ?? "", /hallucinated_handles: ev_99, \/etc\/passwd/u);
+  assert.equal(rejected.lastError, "hallucinated_handles: ev_99, /etc/passwd, [redacted]");
+  assert.equal(result.items.find(item => item.scope === rejected.scope)?.detail, rejected.lastError);
 
   // Verified proposal lives ONLY in work_items.artifact_json, without file paths.
   const corrected = store.get(PEOPLE_SHADOW_KIND, `${f.manifest.id}:${f.mira.id}:${asyncUpdates!.id}`)!;
@@ -352,7 +355,8 @@ test("heartbeat keeps a slow model call's lease alive; a lost fence aborts the c
   // Slow call outlives the 60ms lease several times over; renewals keep a rival owner out.
   const slow: CompleteRunner = {
     async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {
-      const handle = /\[(ev_\d+)\]/u.exec(request.userPrompt)![1]!;
+      const combined = request.cachedPrefix ? `${request.cachedPrefix}\n${request.userPrompt}` : request.userPrompt;
+      const handle = /\[(ev_\d+)\]/u.exec(combined)![1]!;
       const scope = running().scope;
       for (let i = 0; i < 4; i += 1) {
         await new Promise(resolve => setTimeout(resolve, 50));
@@ -390,13 +394,34 @@ test("heartbeat keeps a slow model call's lease alive; a lost fence aborts the c
     "the fenced-out attempt published nothing over the reset row");
 });
 
+test("People Shadow redacts thrown errors before clipping and persisting the diagnostic", async t => {
+  const f = await fixture();
+  t.after(f.cleanup);
+  const store = new WorkStore(f.dbPath);
+  t.after(() => store.close());
+  const prefix = "TypeError: [redacted] ".padEnd(298, "x");
+  const runner: CompleteRunner = { async complete() {
+    throw new TypeError("sk-sensitive " + "x".repeat(298 - "TypeError: [redacted] ".length) + "😀 tail");
+  } };
+  const options = { agentId: "main", owner: "test", dbPath: f.dbPath, workStore: store, runner, maxStrikes: 1 };
+  for (const key of ["maxPassMinutes", "maxConsecutiveFailures"]) {
+    await assert.rejects(runPeopleShadowPass({ ...options, [key]: NaN }), RangeError);
+  }
+  assert.equal(store.list(PEOPLE_SHADOW_KIND).length, 0);
+  const result = await runPeopleShadowPass({ ...options, maxPassMinutes: 0, maxConsecutiveFailures: 0 });
+  assert.equal(result.failed, 5);
+  for (const item of result.items) assert.equal(item.detail, prefix + "…");
+  for (const row of store.list(PEOPLE_SHADOW_KIND)) assert.equal(row.lastError, prefix + "…");
+  assert.equal((await runPeopleShadowPass(options)).attempted, 0);
+});
+
 test("runner failures: invalid output strikes toward quarantine, missing credentials stop the pass without strikes", async t => {
   const f = await fixture();
   t.after(f.cleanup);
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
   let calls = 0;
-  const failWith = (code: "invalid_output" | "missing_credentials" | "auth_denied" | "transient_provider" | "gateway_timeout" | "lifecycle_reload" | "timeout"): CompleteRunner => ({
+  const failWith = (code: StewardErrorCode): CompleteRunner => ({
     complete: async () => { calls += 1; return { ok: false, code, error: code, retryable: false, usage: { requests: code === "invalid_output" ? 1 : 0 } }; },
   });
   const invalid = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner: failWith("invalid_output"),
@@ -429,7 +454,60 @@ test("runner failures: invalid output strikes toward quarantine, missing credent
   assert.equal(calls, 5);
   assert.equal(slow.failed, 5);
   assert.ok(store.list(PEOPLE_SHADOW_KIND).every(item => item.status === "quarantined" && item.strikes === 1));
+
+  // Ambiguous provider_error strikes toward quarantine AND trips maxConsecutiveFailures; provider-wide provider_error stops immediately without strikes.
+  for (const item of store.list(PEOPLE_SHADOW_KIND)) assert.equal(store.requeue(item.kind, item.scope), true);
+  calls = 0;
+  const overloaded: CompleteRunner = { complete: async () => { calls++; return { ok: false, code: "provider_error", error: "server_is_overloaded", retryable: false, usage: { requests: 1 } }; } };
+  const stopOverload = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner: overloaded, owner: "o", maxStrikes: 1 });
+  assert.equal(calls, 1, "provider-wide provider_error stops immediately");
+  assert.equal(stopOverload.failed, 1);
+  assert.ok(store.list(PEOPLE_SHADOW_KIND).every(item => item.strikes === 0), "provider-wide provider_error adds no strike");
+
+  calls = 0;
+  const bad400: CompleteRunner = { complete: async () => { calls++; return { ok: false, code: "provider_error", error: "http=400, code=bad_request", retryable: false, usage: { requests: 1 } }; } };
+  const stopBreaker = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner: bad400, owner: "o", maxStrikes: 1, maxConsecutiveFailures: 2 });
+  assert.equal(calls, 2, "ambiguous provider_error trips maxConsecutiveFailures instead of quarantining the whole queue");
+  assert.equal(stopBreaker.failed, 2);
+  assert.equal(store.list(PEOPLE_SHADOW_KIND).filter(item => item.status === "quarantined").length, 2);
+
+  // Exhaustive guard: every StewardErrorCode must either strike its item toward quarantine OR stop the pass early.
+  for (const code of STEWARD_ERROR_CODES) {
+    if (code === "aborted") continue;
+    for (const item of store.list(PEOPLE_SHADOW_KIND)) assert.equal(store.requeue(item.kind, item.scope), true);
+    calls = 0;
+    await runPeopleShadowPass({
+      dbPath: f.dbPath, agentId: "main", workStore: store, runner: failWith(code),
+      owner: "o", maxStrikes: 1, maxConsecutiveFailures: 2,
+    });
+    const struck = store.list(PEOPLE_SHADOW_KIND).some(item => item.strikes > 0);
+    assert.ok(struck || calls < 5, `StewardErrorCode "${code}" must either strike its item or stop the pass early`);
+  }
 });
+
+for (const [fault, expectedCalls] of [["timeout", 2], ["invalid_output", 4], ["schema_invalid", 4]] as const) {
+  test(`alternating ${fault} and provider_error trips the breaker before exhausting the queue`, async t => {
+    const f = await fixture();
+    t.after(f.cleanup);
+    const store = new WorkStore(f.dbPath);
+    t.after(() => store.close());
+    let calls = 0;
+    const runner: CompleteRunner = {
+      async complete<T>(): Promise<StewardCompleteResult<T>> {
+        const code = ++calls % 2 ? fault : "provider_error";
+        if (code === "schema_invalid") return { ok: true, data: {} as T, backend: "responses_api", usage: { requests: 1 } };
+        return { ok: false, code, error: code, retryable: false, usage: { requests: 1 } };
+      },
+    };
+    const result = await runPeopleShadowPass({ dbPath: f.dbPath, agentId: "main", workStore: store, runner,
+      owner: "o", maxStrikes: 1, maxConsecutiveFailures: 2 });
+    assert.equal(calls, expectedCalls);
+    assert.equal(result.rejected, fault === "schema_invalid" ? 2 : 0);
+    const items = store.list(PEOPLE_SHADOW_KIND);
+    assert.equal(items.filter(item => item.status === "quarantined" && item.strikes === 1).length, expectedCalls);
+    assert.equal(items.filter(item => item.status === "pending" && item.strikes === 0).length, 5 - expectedCalls);
+  });
+}
 
 test("usage accumulates on the row across failed and successful attempts", async t => {
   const f = await fixture();
@@ -481,7 +559,7 @@ test("revision binding: claims, resumes and the report only use artifacts for th
   // A staged artifact proposed against another revision is not resumed: the model re-adjudicates this revision.
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
-  const scope = store.list(PEOPLE_SHADOW_KIND).find(item => item.inputRevision === f.revision && item.status === "completed")!.scope;
+  const scope = store.list(PEOPLE_SHADOW_KIND).find(item => item.status === "completed")!.scope;
   assert.equal(store.requeue(PEOPLE_SHADOW_KIND, scope), true);
   const ref = store.claim({ kind: PEOPLE_SHADOW_KIND, scope, owner: "crashed", leaseMs: 1, now: 0, ignoreDueAt: true })!;
   const foreign: PeopleShadowArtifact = { schemaVersion: 1, manifestId: f.manifest.id, manifestRevision: "some-other-revision",
@@ -572,13 +650,16 @@ test("gateway_stop interrupts the owner synchronously before aborting: 0 strikes
 
 test("disabled runtime registers only the CLI", () => {
   const events: string[] = [];
+  const cliNames: string[] = [];
   const api = { registrationMode: "full", config: {}, logger: { warn() {} },
-    on: (event: string) => events.push(event), registerCli: () => {} } as unknown as OpenClawPluginApi;
-  const runtime = registerStewardRuntime(api, { config: resolveStewardConfig({ enabled: true, peopleShadow: { enabled: false }, captainsLog: { enabled: false },
-    outcomeLedger: { enabled: false }, expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
-    skills: { enabled: false } }),
+    on: (event: string) => events.push(event),
+    registerCli: (_reg: unknown, opts?: { descriptors?: { name: string }[] }) => {
+      cliNames.push(...(opts?.descriptors ?? []).map(d => d.name));
+    } } as unknown as OpenClawPluginApi;
+  const runtime = registerStewardRuntime(api, { config: resolveStewardConfig(disableAllStewards()),
     createRunner: () => undefined, openWorkStore: () => { throw new Error("unused"); } });
   assert.equal(runtime.enabled, false);
+  assert.deepEqual(cliNames, ["memory-steward"]);
   assert.deepEqual(events, []);
 });
 
@@ -852,7 +933,7 @@ test("configurable limits: 0 = unlimited for handles, excerpt chars and items; t
   const runner: CompleteRunner = {
     async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {
       timeouts.push(request.timeoutMs);
-      prompts.push(request.userPrompt);
+      prompts.push(request.cachedPrefix ? `${request.cachedPrefix}\n${request.userPrompt}` : request.userPrompt);
       return { ok: true, backend: "host_llm", usage: { requests: 1 },
         data: { disposition: "unresolved", reason: "n/a", citedHandles: [], confidence: "low" } as T };
     },
@@ -955,7 +1036,9 @@ test("publish mode re-checks the stored manifest revision inside the fenced comm
   t.after(f.cleanup);
   const baseline = dossierChanges(f.dbPath, f.mira.id).length;
   let refreshed = false;
+  let modelCalls = 0;
   const { runner } = scriptedRunner((_prompt, handles) => {
+    modelCalls += 1;
     if (!refreshed) {
       // The manifest is refreshed (reopened at a new revision) while the model is adjudicating.
       refreshed = true;
@@ -974,16 +1057,20 @@ test("publish mode re-checks the stored manifest revision inside the fenced comm
   const result = await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner,
     owner: "o", manifestIds: [f.manifest.id] });
   assert.ok(refreshed);
+  assert.equal(modelCalls, 1, "remaining assertions on the moved manifest skip model calls instead of paying for doomed work");
   assert.equal(result.published.applied, 0, "no dossier edit against a refreshed manifest");
-  assert.ok(result.published.skipped > 0);
+  assert.equal(result.published.skipped, 0, "stale assertions are left staged/pending for re-adjudication, never permanently closed");
   assert.equal(dossierChanges(f.dbPath, f.mira.id).length, baseline);
-  const skipped = store.list(PEOPLE_SHADOW_KIND).map(i => JSON.parse(i.artifactJson ?? "{}") as PeopleShadowArtifact)
-    .filter(a => a.publication?.status === "skipped");
-  assert.ok(skipped.length > 0);
-  for (const artifact of skipped) {
-    assert.match(artifact.publication!.reason, /Manifest was refreshed/u);
-    assert.equal(artifact.publication!.disposition, "unresolved");
-  }
+  const staleItems = result.items.filter(item => item.outcome === "staged" && item.detail === "stale_manifest");
+  assert.ok(staleItems.length > 0);
+  assert.ok(store.list(PEOPLE_SHADOW_KIND).every(row => row.status !== "completed"),
+    "no assertion on a moved manifest is permanently marked completed");
+
+  // Next pass against the refreshed manifest re-adjudicates and publishes cleanly.
+  const pass2 = await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner,
+    owner: "o", manifestIds: [f.manifest.id] });
+  assert.ok(pass2.published.applied > 0, "re-adjudication against the refreshed manifest succeeds and publishes");
+  assert.ok(dossierChanges(f.dbPath, f.mira.id).length > baseline);
 });
 
 /* ───────────── Interaction learning (net-new claims) ───────────── */
@@ -1102,7 +1189,7 @@ test("interaction learning: hallucinated handles strike to quarantine and write 
   t.after(f.cleanup);
   const baseline = dossierChanges(f.dbPath, f.mira.id).length;
   const { runner } = scriptedRunner(UNRESOLVED, prompt => ({ status: "learned", summary: "trust me",
-    proposals: [learnedClaim(prompt, { citedHandles: [handleFor(prompt, "live syncs"), "ev_99", "/etc/passwd"] })] }));
+    proposals: [learnedClaim(prompt, { citedHandles: [handleFor(prompt, "live syncs"), "ev_99", "/etc/passwd", "sk-handleSecret"] })] }));
   const store = new WorkStore(f.dbPath);
   t.after(() => store.close());
   const result = await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner,
@@ -1110,7 +1197,8 @@ test("interaction learning: hallucinated handles strike to quarantine and write 
   const row = store.get(PEOPLE_INTERACTIONS_KIND, learnScope(f))!;
   assert.equal(row.status, "quarantined");
   assert.equal(row.artifactJson, null);
-  assert.match(row.lastError ?? "", /hallucinated_handles: ev_99, \/etc\/passwd/u);
+  assert.equal(row.lastError, "hallucinated_handles: ev_99, /etc/passwd, [redacted]");
+  assert.equal(result.items.find(item => item.scope === row.scope)?.detail, row.lastError);
   assert.ok(result.items.some(i => i.scope === learnScope(f) && i.outcome === "rejected"));
   assert.equal(dossierChanges(f.dbPath, f.mira.id).length, baseline, "nothing published");
   const review = f.ledger.get(f.manifest.id)!.receipt!.peopleReviews.find(p => p.personId === f.mira.id)!;
@@ -1417,4 +1505,67 @@ test("assertion review: a person paused mid-pass is rechecked live before each d
   const paused = result.items.filter(i => i.detail === "paused" && !i.scope.endsWith(":interactions"));
   assert.equal(paused.length, 4);
   for (const item of paused) assert.equal(store.get(PEOPLE_SHADOW_KIND, item.scope)!.strikes, 0, "released without a strike");
+});
+
+test("people_shadow caches shared person evidence prefix, skips unchanged unresolved assertions on manifest expand, and migrates legacy completed rows", async t => {
+  const f = await fixture();
+  t.after(f.cleanup);
+  const store = new WorkStore(f.dbPath);
+  t.after(() => store.close());
+  const seenRequests: { cachedPrefix?: string; userPrompt: string; promptCacheKey?: string }[] = [];
+  let first = true;
+  const runner: CompleteRunner = {
+    async complete<T>(request: StewardCompleteRequest<T>): Promise<StewardCompleteResult<T>> {
+      if (request.schema === PEOPLE_INTERACTION_SCHEMA) {
+        return { ok: true, backend: "responses_api", usage: { requests: 1 },
+          data: { status: "no_new_claims", proposals: [], summary: "none" } as T };
+      }
+      seenRequests.push({ cachedPrefix: request.cachedPrefix, userPrompt: request.userPrompt, promptCacheKey: request.promptCacheKey });
+      const handles = [...(request.cachedPrefix ?? "").matchAll(/\[(ev_\d+)\]/gu)].map(m => m[1]!);
+      if (first) {
+        first = false;
+        // Correct one assertion so checkpointManifest/#expandAssertions appends a new assertion and bumps manifestRevision.
+        return { ok: true, backend: "responses_api", usage: { requests: 1 },
+          data: { disposition: "corrected", proposedClaim: "Prefers live syncs over async updates.",
+            reason: "Updated from transcript", citedHandles: [handles[0]!], confidence: "high" } as T };
+      }
+      return { ok: true, backend: "responses_api", usage: { requests: 1 },
+        data: { disposition: "unresolved", reason: "Insufficient evidence", citedHandles: [], confidence: "low" } as T };
+    },
+  };
+  await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner, owner: "o",
+    includeInteractionLearning: false });
+  assert.equal(seenRequests.length, 5);
+  // All 5 assertions for Mira share an identical cachedPrefix + promptCacheKey, with only the Assertion changing in userPrompt.
+  const prefixes = new Set(seenRequests.map(r => r.cachedPrefix));
+  const keys = new Set(seenRequests.map(r => r.promptCacheKey));
+  assert.equal(prefixes.size, 1, "shared evidence packet lives in cachedPrefix");
+  assert.equal(keys.size, 1, "all assertions for one person share one promptCacheKey");
+  assert.ok(typeof seenRequests[0]!.promptCacheKey === "string" && seenRequests[0]!.promptCacheKey.length > 0,
+    "promptCacheKey must be a non-empty string, not five undefineds");
+  assert.ok(seenRequests[0]!.cachedPrefix?.includes("Evidence excerpts:"));
+  assert.ok(!seenRequests[0]!.userPrompt.includes("Evidence excerpts:"), "changing assertion alone goes in userPrompt");
+
+  // checkpointManifest expanded the manifest with the newly corrected claim (bumping manifestRevision).
+  const expanded = f.ledger.get(f.manifest.id)!;
+  assert.notEqual(expanded.manifestRevision, f.revision, "manifestRevision moved when corrected claim was appended");
+
+  // Next pass MUST evaluate ONLY the 1 newly added assertion — never re-run the 4 unchanged unresolved assertions.
+  seenRequests.length = 0;
+  await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner, owner: "o",
+    includeInteractionLearning: false });
+  assert.equal(seenRequests.length, 1, "only the 1 newly appended assertion runs; 4 unresolved assertions stay completed");
+
+  // Legacy upgrade path: an unresolved completed row still stamped with `input_revision = manifestRevision` migrates in-place with 0 model calls.
+  const migratedScope = store.list(PEOPLE_SHADOW_KIND).find(item =>
+    item.status === "completed" && (JSON.parse(item.artifactJson ?? "{}") as { proposal?: { disposition?: string } }).proposal?.disposition === "unresolved")!.scope;
+  store.db.prepare("UPDATE work_items SET input_revision=?, artifact_json=json_remove(artifact_json,'$.inputRevision') WHERE kind=? AND scope=?")
+    .run(expanded.manifestRevision, PEOPLE_SHADOW_KIND, migratedScope);
+  seenRequests.length = 0;
+  await runPeopleShadowPass({ ...PUBLISH_DEFAULTS, dbPath: f.dbPath, agentId: "main", workStore: store, runner, owner: "o",
+    includeInteractionLearning: false });
+  assert.equal(seenRequests.length, 0, "legacy completed row migrates in-place without re-invoking the model");
+  const migratedRow = store.get(PEOPLE_SHADOW_KIND, migratedScope)!;
+  assert.equal(migratedRow.status, "completed");
+  assert.notEqual(migratedRow.inputRevision, expanded.manifestRevision);
 });

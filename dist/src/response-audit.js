@@ -10,7 +10,16 @@ import { responseMemoryCandidates } from "./response-memory.js";
 import { assessResponseStages } from "./response-stages.js";
 import { ResponsePeople } from "./response-identity.js";
 import { jsonHash } from "./json-hash.js";
-import { createDisposableLongSignal } from "./long-timer.js";
+import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
+export function configuredResponseCohort(pluginConfig) {
+    const decision = pluginConfig?.decisionModel;
+    if (!pluginConfig?.responseAudit?.enabled || !decision?.enabled || typeof decision.model !== "string" ||
+        !decision.model.trim() || typeof decision.endpoint !== "string" || !decision.endpoint.trim())
+        return undefined;
+    return responseCohort(pluginConfig.responseAudit, decision.model, decision.endpoint);
+}
 export function responseCohort(config, model = DEFAULT_DECISION_MODEL, endpoint) {
     return responseRubricVersion(model, endpoint) + ":" + jsonHash({
         extractor: RESPONSE_EXTRACTOR_VERSION, historyMessages: config.historyMessages,
@@ -73,19 +82,22 @@ export async function auditResponses(options) {
             if (!lease)
                 return { status: "already_running" };
             const token = lease;
-            heartbeat = setInterval(() => {
+            heartbeat = setPeriodicTimer(() => {
                 try {
-                    store.renew(token);
+                    store.renew(token, Date.now(), { busyTimeoutMs: HEARTBEAT_BUSY_TIMEOUT_MS });
                 }
                 catch (error) {
+                    if (isSqliteBusy(error))
+                        return;
+                    heartbeat?.clear();
                     fence.abort(error);
                 }
-            }, Math.max(1, Math.floor(DEFAULTS.responseAudit.leaseMs / 3))).unref();
+            }, Math.max(1, Math.floor(DEFAULTS.responseAudit.leaseMs / 3)), { unref: true });
         }
         // The first store open may have imported people into the shared database.
         people = new ResponsePeople(options.peoplePath);
         // Discovery and every transcript read run off the gateway thread; abort terminates the in-flight read.
-        const reader = transcriptReader = new ResponseTranscriptSource(options.databasePath, agentId, { signal, workers: options.workers, reuse: true, transcriptSource: options.transcriptSource });
+        const reader = transcriptReader = new ResponseTranscriptSource(options.databasePath, agentId, { signal, workers: options.workers, confirmedHumans: people.confirmedHumanKeys(), reuse: true, transcriptSource: options.transcriptSource });
         const since = responseLookbackStart(config.responseAudit.lookbackDays, now);
         const maxEpisodes = config.responseAudit.maxEpisodes || Infinity;
         const maxSessions = config.responseAudit.maxSessionsPerPass || Infinity;
@@ -140,7 +152,7 @@ export async function auditResponses(options) {
     }
     finally {
         deadline?.dispose();
-        clearInterval(heartbeat);
+        heartbeat?.clear();
         try {
             await transcriptReader?.close();
         }
@@ -257,6 +269,7 @@ async function attemptAdmittedEpisode(run, e) {
     const { config } = options;
     const existing = store.memoryRetryResult(cohort, e);
     store.attempted(cohort, e, Date.now());
+    let readingDirectory = false;
     try {
         const params = {
             apiKey: run.apiKey, endpoint: config.decisionModel.endpoint, model: config.decisionModel.model,
@@ -284,24 +297,38 @@ async function attemptAdmittedEpisode(run, e) {
         }
         signal.throwIfAborted();
         const fresh = await reader.read(session, config.responseAudit, run.revision);
-        if (!fresh || (!("unchanged" in fresh) && !fresh.episodes.some(candidate => candidate.id === e.id && candidate.inputHash === e.inputHash))) {
+        const candidate = fresh && ("unchanged" in fresh ? e : fresh.episodes.find(item => item.id === e.id && item.inputHash === e.inputHash));
+        if (!candidate) {
             // Counted on detection: a failing cleanup below still also counts as failed, without stopping the session.
             coverage.stale++;
             store.stale(cohort, e);
-            if (fresh !== undefined) {
+            if (fresh !== undefined && (!fresh || !("unchanged" in fresh))) {
                 store.observe(cohort, session, fresh?.episodes ?? []);
                 store.checkpointForget(cohort, session);
             }
             return "stale";
+        }
+        if (candidate.requiresDirectoryConfirmation) {
+            readingDirectory = true;
+            const confirmed = run.people.isConfirmedHuman(e.session.provider ?? "slack", e.session.accountId, e.senderId);
+            readingDirectory = false;
+            if (!confirmed) {
+                coverage.stale++;
+                store.stale(cohort, e);
+                store.checkpointForget(cohort, session);
+                return "stale";
+            }
         }
         store.save(cohort, e, result, Date.now());
         const outcome = existing && result.memory.status === "unavailable" ? "failed" : "evaluated";
         coverage[outcome]++;
         return outcome;
     }
-    catch {
-        if (signal.aborted) {
+    catch (error) {
+        if (readingDirectory || signal.aborted) {
             refundCancelledAttempt(store, cohort, e);
+            if (readingDirectory)
+                throw error;
             throw new Error("Audit cancelled");
         }
         coverage.failed++;

@@ -13,17 +13,17 @@ export declare function freshPeopleReview(ledger: Pick<PeopleLearningStore, "get
     receipt: {
         manifestRevision?: string | undefined;
         analysis: {
-            reason: string;
             status: "complete" | "unresolved" | "not_approved";
+            reason: string;
         };
         changes: {
             personId: string;
             changeId: string;
         }[];
         peopleReviews: {
-            reason: string;
             status: "reviewed" | "no_interactions" | "unresolved";
             personId: string;
+            reason: string;
             reviewedAt: string;
             sessionIds: string[];
             sourceRefs: string[];
@@ -37,8 +37,8 @@ export declare function freshPeopleReview(ledger: Pick<PeopleLearningStore, "get
             assertionId: string;
         }[];
         sourceGapReviews: {
-            reason: string;
             status: "resolved" | "unresolved";
+            reason: string;
             reviewedAt: string;
             sourceRefs: string[];
             sourceGapId: string;

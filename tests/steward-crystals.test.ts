@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore, type QMDStore } from "@unblocklabs/qmd";
 import { ensureMemoryAnalysisSchema, readCluster, readClusters, type MemoryAnalysisSummary, type MemoryClusterList } from "../src/analysis.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { legacyOutcomes } from "./helpers/outcome-signals.js";
 import { upsertCrystal } from "../src/memory-crystals.js";
 import { CRYSTALS_KIND, runCrystalsPass, type CrystalSynthesis, type CrystalsAnalysis, type CrystalsPassOptions } from "../src/steward-crystals.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
@@ -75,8 +75,8 @@ function fixture(t: TestContext) {
     members.slice(0, 3).map(value => value.text.split(" ").at(-1)).join(" "), members[0]!.text.split(" ").at(-1));
   let respond: (prompt: Prompt) => CrystalSynthesis | Promise<CrystalSynthesis> = scopedSynthesis;
   const runner = createStewardRunner({ config, resolveApiKey: async () => "fake-provider-credential", fetch: async (_url, init) => {
-    const request: { input: [{ content: string }] } = JSON.parse(String(init?.body));
-    const prompt: Prompt = JSON.parse(request.input[0].content);
+    const request: { input: Array<{ content: string }> } = JSON.parse(String(init?.body));
+    const prompt = Object.assign({}, ...request.input.map(entry => JSON.parse(entry.content))) as Prompt;
     prompts.push(prompt);
     const value = await respond(prompt);
     return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(value) }] }] });
@@ -125,7 +125,10 @@ test("a stale analysis is reclustered under the lease, reread, and throttled by 
 test("no configured worker is a clean, re-armed pass with no model call or strike", async t => {
   const f = fixture(t);
   f.clearAnalysis();
-  assert.equal((await f.run()).status, "ok");
+  for (const key of ["maxPassMinutes", "maxConsecutiveFailures"]) {
+    await assert.rejects(f.run({ [key]: NaN }), RangeError);
+  }
+  assert.equal((await f.run({ maxPassMinutes: 0, maxConsecutiveFailures: 0 })).status, "ok");
   assert.equal(f.item()?.dueAt, START + INTERVAL);
   assert.equal(f.item()?.lastError, null);
   assert.equal(f.item()?.strikes, 0);
@@ -308,6 +311,7 @@ test("existing-crystal context is bounded by relevance and never admits a restri
     members: [{ corpus, sourcePath: "qmd://memory/old.md", docHash: hash(id), chunkPos: 0, chunkLen: 1, quoteSha256: hash(id) }],
   });
   for (let index = 0; index < 51; index++) seed(`unrelated-${index}`, `Weather station ${index}`);
+  seed("zz-hidden", "Lunar eclipse telescope tripod");
   seed("z-relevant", "Warehouse catalog shipments");
   seed("private-id", "PRIVATE_CRYSTAL Warehouse catalog shipments", "direct:private");
   seed("session-id", "PRIVATE_SESSION Warehouse catalog shipments", "workspace", "sessions");
@@ -328,6 +332,14 @@ test("existing-crystal context is bounded by relevance and never admits a restri
     assert.equal(prompt.existingCrystals[0]?.id, "z-relevant");
     assert.doesNotMatch(JSON.stringify(prompt.existingCrystals), /PRIVATE_|RETIRED/);
   }
+  f.advance();
+  f.load([cluster("new")]);
+  f.setResponse(() => synthesis(["m1"], "Lunar eclipse telescope tripod", "Lunar eclipse telescope tripod"));
+  assert.partialDeepStrictEqual(await f.run(), { created: 1, revised: 0 });
+  assert.ok(!f.prompts.at(-1)!.existingCrystals.some(item => item.id === "zz-hidden"));
+  assert.deepEqual(f.rows("SELECT revision FROM memory_crystals WHERE id='zz-hidden'"), [{ revision: 1 }]);
+  f.advance();
+  assert.equal((await f.run()).synthesized, 0);
 });
 
 test("synthetic inputs and repeated recaps cost zero calls; distinct substantive support must survive filtering", async t => {
@@ -360,6 +372,46 @@ test("synthetic inputs and repeated recaps cost zero calls; distinct substantive
   assert.equal(retained.length, 3);
   assert.equal(retained.at(-1), alerts.at(-1)?.text, "only the newest recap is retained");
   assert.equal(gateCalls, 2);
+});
+
+test("Crystals confirms the sorted model-scoped signature on the second trip and keeps ok status", async t => {
+  const f = fixture(t);
+  f.load([cluster("alpha"), cluster("beta")]);
+  let calls = 0;
+  const runner: CrystalsPassOptions["runner"] = { async complete() {
+    calls++;
+    return { ok: false, code: "invalid_output", error: "bad", retryable: false, usage: { requests: 1 } };
+  } };
+  const run = () => f.run({ runner, modelId: "broken", maxConsecutiveFailures: 2, ignoreDueAt: true });
+  assert.equal((await run()).status, "ok");
+  const signature = JSON.parse(f.item()!.artifactJson!).systemicInvalidSignature;
+  assert.equal(f.rows("SELECT * FROM memory_crystal_skips").length, 0);
+  assert.equal((await run()).status, "ok");
+  const skips = f.rows("SELECT input_digest, recipe_hash FROM memory_crystal_skips");
+  assert.equal(skips.length, 2);
+  assert.equal(signature, skips.map(row => `${row.input_digest}:${row.recipe_hash}`).sort().join("|"));
+  assert.match(signature, /:broken\|.*:broken$/u);
+  assert.equal(f.item()?.strikes, 0);
+  assert.equal(f.item()?.artifactJson, null);
+  assert.equal((await run()).synthesized, 0);
+  assert.equal(calls, 4);
+});
+
+test("cluster gate previews keep 320 BMP units and never split an emoji", async t => {
+  const f = fixture(t);
+  const prefix = "a".repeat(319);
+  f.load([{ id: "clip", members: [member("a", { text: prefix + "😀 tail" }), member("b", { text: prefix + "bc" }), member("c")] }]);
+  const texts: string[] = [];
+  const clusterGate: CrystalsPassOptions["clusterGate"] = async previews => {
+    texts.push(...previews.map(p => p.text));
+    return 0;
+  };
+  assert.equal((await f.run({ clusterGate })).synthesized, 0);
+  assert.ok(texts.includes(prefix));
+  assert.ok(texts.includes(prefix + "b"));
+  f.advance();
+  assert.equal((await f.run({ clusterGate })).skippedUnchanged, 1);
+  assert.equal(texts.length, 3);
 });
 
 test("skip cache saves both calls across passes and invalidates on changed evidence or recipe", async t => {
@@ -428,7 +480,7 @@ test("only opt-in, positive Crystal hit thresholds promote; file outcomes never 
   f.db.exec(`UPDATE memory_crystals SET hit_count=5 WHERE cluster_id='hits';
     UPDATE memory_crystals SET hit_count=3 WHERE cluster_id='stale';
     UPDATE memory_crystals SET stale_after_ms=NULL WHERE cluster_id IN ('no-expiry','helped','hits');`);
-  new OutcomeLedgerStore(f.db);
+  legacyOutcomes(f.db);
   const outcome = f.db.prepare(`INSERT INTO memory_outcomes
     (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
     VALUES (?,?,?,?,?,0.9,?,'{}',?)`);
@@ -552,6 +604,27 @@ test("pages past the first 50 clusters and 0 members per cluster means every mem
   assert.ok(f.events.includes("list:50@50"));
   assert.ok(f.events.includes("fetch:big:50:50"), "members page at the native page size");
   assert.equal(f.prompts.find(prompt => prompt.members.length > 3)?.members.length, 60, "0 = unlimited, not 50");
+});
+
+test("readWorkspaceEvidence advances past pages where session policy drops members", async t => {
+  const f = fixture(t);
+  const mixed = { id: "mixed", members: Array.from({ length: 6 }, (_, index) => member(`m-${index}`)) };
+  const blockedHashes = new Set([mixed.members[0]!.hash, mixed.members[1]!.hash]);
+  f.load([mixed]);
+  let dropped = 0;
+  const fetchCluster: CrystalsAnalysis["fetchCluster"] = async request => {
+    const detail = await f.analysis.fetchCluster(request);
+    if (!detail.members || !detail.page) return detail;
+    const kept = detail.members.filter(item => !blockedHashes.has(item.hash));
+    dropped += detail.members.length - kept.length;
+    return { ...detail, members: kept, page: { ...detail.page, returned: kept.length } };
+  };
+  const result = await f.run({ analysis: { ...f.analysis, fetchCluster }, readPageSize: 2, minClusterSize: 3 });
+  assert.equal(result.status, "ok");
+  assert.ok(dropped >= 2, "positive control: the first full page was genuinely policy-filtered out");
+  assert.equal(result.created, 1, "policy-filtered empty pages must not abort pagination");
+  const blockedTexts = new Set([mixed.members[0]!.text, mixed.members[1]!.text]);
+  assert.ok(f.prompts[0]?.members.every(m => !blockedTexts.has(m.text)), "blocked members never reach synthesis");
 });
 
 test("a finite member cap above one 50-row page gathers its representative sample across pages", async t => {
@@ -851,6 +924,26 @@ test("Flashbulb evidence takes at most a bounded, high-salience-only reserve; re
     "prioritizeEmotionalSalience: false sends the representative sample only");
 });
 
+test("a salience write between discovery and hydration takes effect only on the next pass", async t => {
+  const f = fixture(t);
+  const path = "qmd://memory/2026-11-19.md";
+  const members = [...cluster("release").members, member("tail", { sourcePaths: [path], eventTimeSource: path })];
+  f.load([{ id: "release", members }]);
+  f.db.exec("CREATE TABLE captains_log_entries (agent_id TEXT, day TEXT, salience_score REAL) STRICT");
+  const fetch = f.analysis.fetchCluster;
+  let reads = 0;
+  f.analysis.fetchCluster = async args => {
+    if (++reads === 2) f.db.exec("INSERT INTO captains_log_entries VALUES ('main','2026-11-19',1)");
+    return fetch(args);
+  };
+  assert.equal((await f.run({ maxMembersPerCluster: 3 })).created, 1);
+  assert.equal(reads, 2);
+  assert.ok(!f.prompts[0]!.members.some(item => item.text === members[3]!.text));
+  f.advance();
+  assert.equal((await f.run({ maxMembersPerCluster: 3 })).synthesized, 1);
+  assert.ok(f.prompts[1]!.members.some(item => item.text === members[3]!.text));
+});
+
 test("chronological sample keeps oldest and newest evidence outside the representative window", async t => {
   const f = fixture(t);
   const day = (date: number) => `2026-11-${String(date).padStart(2, "0")}T19:00:00.000Z`;
@@ -866,4 +959,133 @@ test("chronological sample keeps oldest and newest evidence outside the represen
   assert.deepEqual(sent.map(item => item.text), [oldest.text, ...representatives.slice(0, 10).reverse().map(item => item.text), newest.text]);
   assert.equal(sent[0]?.eventTime, day(1));
   assert.equal(sent[11]?.sourceModifiedAt, day(27));
+});
+
+test("converging clusters do not ping-pong across passes, invalid/empty synthesis caches a skip, and provider breaker halts outages", async t => {
+  const f = fixture(t);
+  const c1 = { id: "c1", members: [member("a1", { text: "shared topic alpha one" }), member("a2", { text: "shared topic alpha two" }), member("a3", { text: "shared topic alpha three" })] };
+  const c2 = { id: "c2", members: [member("b1", { text: "shared topic beta one" }), member("b2", { text: "shared topic beta two" }), member("b3", { text: "shared topic beta three" })] };
+  f.load([c1, c2]);
+  f.setResponse(() => synthesis(["m1", "m2"], "Unified topic crystal", "Unified topic summary"));
+  const p1 = await f.run();
+  assert.equal(p1.synthesized, 2);
+  const pass1Prompts = f.prompts.length;
+  assert.equal(pass1Prompts, 2);
+  f.advance();
+  const p2 = await f.run();
+  assert.equal(p2.synthesized, 0, "absorbed cluster digest is cached in skips so pass 2 fires 0 model calls");
+  assert.equal(f.prompts.length, pass1Prompts, "pass 2 must make zero synthesis transport calls");
+
+  // Empty synthesis AND invalid_update_target are both cached so unchanged evidence makes 0 calls on pass 2.
+  const f2 = fixture(t);
+  f2.load([{ id: "empty-c", members: [member("e1"), member("e2"), member("e3")] }]);
+  f2.setResponse(() => ({ action: "create", title: "", summary: "", citedHandles: [] }));
+  assert.equal((await f2.run()).synthesized, 1);
+  assert.equal(f2.prompts.length, 1);
+  f2.advance();
+  assert.equal((await f2.run()).synthesized, 0, "empty synthesis is cached in memory_crystal_skips");
+  assert.equal(f2.prompts.length, 1, "empty synthesis pass 2 makes zero transport calls");
+
+  const fInvalid = fixture(t);
+  fInvalid.load([{ id: "bad-upd", members: [member("u1"), member("u2"), member("u3")] }]);
+  fInvalid.setResponse(() => ({ action: "update", targetCrystalId: "nonexistent-id", title: "Bad", summary: "Bad", citedHandles: ["m1"] }));
+  assert.equal((await fInvalid.run()).synthesized, 1);
+  assert.equal(fInvalid.prompts.length, 1);
+  fInvalid.advance();
+  assert.equal((await fInvalid.run()).synthesized, 0, "invalid_update_target is cached in memory_crystal_skips");
+  assert.equal(fInvalid.prompts.length, 1, "invalid_update_target pass 2 makes zero transport calls");
+
+  // Deterministic item faults (invalid_output) cache a model-scoped skip (0 calls on Pass 2 with same model; retries on new model).
+  const fDet = fixture(t);
+  fDet.load([{ id: "det-bad", members: [member("d1"), member("d2"), member("d3")] }]);
+  let detCalls = 0;
+  let detShouldFail = true;
+  const detRunner: CrystalsPassOptions["runner"] = { async complete<T>() {
+    detCalls += 1;
+    if (detShouldFail) return { ok: false, code: "invalid_output", error: "bad json", retryable: false, usage: { requests: 1 } };
+    return { ok: true, data: synthesis(["m1", "m2"], "Recovered crystal", "Recovered after model switch") as T, usage: { requests: 1 }, backend: "host_llm" };
+  } };
+  assert.equal((await fDet.run({ runner: detRunner, modelId: "model-broken" })).synthesized, 1);
+  assert.equal(detCalls, 1);
+  fDet.advance();
+  assert.equal((await fDet.run({ runner: detRunner, modelId: "model-broken" })).synthesized, 0, "deterministic invalid_output caches a skip for unchanged evidence and model");
+  assert.equal(detCalls, 1, "pass 2 makes zero transport calls after deterministic invalid_output");
+  detShouldFail = false;
+  fDet.advance();
+  const detRecovered = await fDet.run({ runner: detRunner, modelId: "model-fixed" });
+  assert.equal(detRecovered.created, 1, "switching modelId retries previously fault-skipped cluster");
+  assert.equal(detCalls, 2);
+
+  // Systemic malformed-envelope invalid_output (0 successes across maxConsecutiveFailures clusters) stops the pass
+  // without caching permanent skips, so the SAME model recovers all clusters once the provider heals.
+  const fSys = fixture(t);
+  fSys.load([
+    { id: "sys-1", members: [member("s1a"), member("s1b"), member("s1c")] },
+    { id: "sys-2", members: [member("s2a"), member("s2b"), member("s2c")] },
+    { id: "sys-3", members: [member("s3a"), member("s3b"), member("s3c")] },
+  ]);
+  let sysCalls = 0;
+  let sysOutage = true;
+  const sysRunner: CrystalsPassOptions["runner"] = { async complete<T>(req: { userPrompt: string }) {
+    sysCalls += 1;
+    if (sysOutage) return { ok: false, code: "invalid_output", error: "malformed envelope", retryable: false, usage: { requests: 1 } };
+    const text = req.userPrompt.includes("s1a") ? "Crystal One" : req.userPrompt.includes("s2a") ? "Crystal Two" : "Crystal Three";
+    return { ok: true, data: synthesis(["m1", "m2"], text, `${text} summary`) as T, usage: { requests: 1 }, backend: "host_llm" };
+  } };
+  const pSys1 = await fSys.run({ runner: sysRunner, modelId: "same-model", maxConsecutiveFailures: 2 });
+  assert.equal(pSys1.synthesized, 2, "systemic invalid_output trips breaker after 2 calls instead of wiping all clusters");
+  assert.equal(pSys1.created, 0);
+  sysOutage = false;
+  fSys.advance();
+  const pSys2 = await fSys.run({ runner: sysRunner, modelId: "same-model", maxConsecutiveFailures: 2 });
+  assert.equal(pSys2.created, 3, "all 3 clusters recover on the SAME model after malformed provider stretch ends");
+  assert.equal(sysCalls, 5);
+
+  const f3 = fixture(t);
+  f3.load([
+    { id: "o1", members: [member("x1"), member("x2"), member("x3")] },
+    { id: "o2", members: [member("y1"), member("y2"), member("y3")] },
+    { id: "o3", members: [member("z1"), member("z2"), member("z3")] },
+    { id: "o4", members: [member("w1"), member("w2"), member("w3")] },
+  ]);
+  let outageCalls = 0;
+  const outageCodes = ["transient_provider", "invalid_output", "transient_provider", "transient_provider"] as const;
+  const outageRunner: CrystalsPassOptions["runner"] = { async complete() {
+    const code = outageCodes[outageCalls++] ?? "transient_provider";
+    return { ok: false, code, error: code, retryable: code === "transient_provider", usage: { requests: 1 } };
+  } };
+  const p3 = await f3.run({ runner: outageRunner, maxConsecutiveFailures: 2 });
+  assert.equal(p3.status, "ok");
+  assert.equal(outageCalls, 3, "interleaved invalid_output does not reset consecutiveProviderFailures; breaker stops on 2nd provider failure");
+
+  // Ambiguous failures (timeout, non-overload provider_error) trip maxConsecutiveFailures WITHOUT caching
+  // permanent skips, so a provider hiccup mid-pass stops cleanly and recovers on the next pass.
+  for (const code of ["timeout", "provider_error"] as const) {
+    const fAmb = fixture(t);
+    fAmb.load([
+      { id: "amb-1", members: [member("a1a"), member("a1b"), member("a1c")] },
+      { id: "amb-2", members: [member("a2a"), member("a2b"), member("a2c")] },
+      { id: "amb-3", members: [member("a3a"), member("a3b"), member("a3c")] },
+      { id: "amb-4", members: [member("a4a"), member("a4b"), member("a4c")] },
+    ]);
+    let ambCalls = 0;
+    let healthy = false;
+    const ambRunner: CrystalsPassOptions["runner"] = { async complete<T>(req: { userPrompt: string }) {
+      ambCalls += 1;
+      if (healthy || req.userPrompt.includes("a1a")) {
+        const title = req.userPrompt.includes("a1a") ? "Crystal A1"
+          : req.userPrompt.includes("a2a") ? "Crystal A2"
+          : req.userPrompt.includes("a3a") ? "Crystal A3" : "Crystal A4";
+        return { ok: true, data: synthesis(["m1", "m2"], title, `${title} summary`) as T, usage: { requests: 1 }, backend: "host_llm" };
+      }
+      return { ok: false, code, error: "provider=openai, stopReason=error", retryable: false, usage: { requests: 1 } };
+    } };
+    const p1Amb = await fAmb.run({ runner: ambRunner, modelId: "m-amb", maxConsecutiveFailures: 2 });
+    assert.equal(p1Amb.created, 1, `${code}: first cluster succeeds`);
+    assert.equal(ambCalls, 3, `${code}: stops after 2 consecutive failures mid-pass (1 ok + 2 fails)`);
+    healthy = true;
+    fAmb.advance();
+    const p2Amb = await fAmb.run({ runner: ambRunner, modelId: "m-amb", maxConsecutiveFailures: 2 });
+    assert.equal(p2Amb.created, 3, `${code}: failed clusters are NOT permanently skipped and recover on pass 2`);
+  }
 });

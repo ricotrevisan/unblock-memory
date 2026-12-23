@@ -15,6 +15,7 @@ const imp = file => import(pathToFileURL(`${plugin}/dist/src/${file}.js`));
 const { resolveConfig } = await imp("config");
 const { resolveSources } = await imp("sources");
 const { auditResponses, responseCohort } = await imp("response-audit");
+const { MEMORY_DATABASE } = await imp("memory-database");
 const { ResponseAuditStore } = await imp("response-store");
 const { ResponseTranscriptReader } = await imp("response-episodes");
 const raw = await readFile(`${stateRoot}/openclaw.json`, "utf8");
@@ -26,7 +27,7 @@ const config = resolveConfig({ ...hostConfig,
     historyMessages: 6, maxEpisodes: 100, intervalMinutes: 0, memoryCorpora: ["memory", "knowledge"] } });
 const options = { agentId: "main", config, databasePath: `${stateRoot}/agents/main/agent/openclaw-agent.sqlite`,
   storePath: `${output}/agents/main/unblock-memory/response-audit.sqlite`, indexPath: `${stateRoot}/agents/main/unblock-memory/index.sqlite`,
-  peoplePath: `${stateRoot}/agents/main/unblock-memory/people.sqlite`,
+  peoplePath: `${stateRoot}/agents/main/unblock-memory/${MEMORY_DATABASE}`,
   sources: resolveSources(host.agents.defaults.workspace, config.corpora.filter(c => c.kind === "files" && config.responseAudit.memoryCorpora.includes(c.name))) };
 const first = await auditResponses({ ...options, dryRun: mode === "dry-run" });
 const runs = [first];
@@ -119,7 +120,11 @@ if (mode !== "dry-run" && first.status === "ok") {
     else process.env.OPENCLAW_STATE_DIR = previousState;
   }
   // Private review evidence, written only to the approved sandbox.
-  const reader = new ResponseTranscriptReader(options.databasePath, "main");
+  const { ResponsePeople } = await imp("response-identity");
+  const people = new ResponsePeople(options.peoplePath);
+  const confirmedHumans = people.confirmedHumanKeys();
+  people.close();
+  const reader = new ResponseTranscriptReader(options.databasePath, "main", confirmedHumans);
   try {
     const evidence = [];
     for (const s of [...new Set(after.map(row => row.session_id))]) {

@@ -13,7 +13,7 @@ type ManagerLookup = Awaited<
 
 export type MemorySearchManagerContract = NonNullable<ManagerLookup["manager"]>;
 export type MemoryProviderStatus = ReturnType<MemorySearchManagerContract["status"]>;
-export type MemorySearchResult = Awaited<
+type MemorySearchResult = Awaited<
   ReturnType<MemorySearchManagerContract["search"]>
 >[number];
 export type CorpusMemorySearchResult = MemorySearchResult & {
@@ -24,6 +24,8 @@ export type CorpusMemorySearchResult = MemorySearchResult & {
   /** Structured tool output; snippet stays a string for the host and internal consumers. */
   sessionMessages?: SessionSnippetMessage[];
   extracted?: { id: string; revision: number; observedAt: string };
+  /** Source document last-modification ISO timestamp from QMD, when available. */
+  modifiedAt?: string;
   /** Internal recall-ledger metadata; omitted from memory_search output. */
   locator?: RecallHitLocator;
 };

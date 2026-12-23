@@ -51,6 +51,7 @@ export class QmdMemoryRuntime {
     #onError;
     #recallLedgerEnabled;
     #candidatesPerLane;
+    #qmdMaintenance;
     #embeddings;
     #legacyImport;
     #sessionCurrent;
@@ -248,6 +249,7 @@ export class QmdMemoryRuntime {
         this.#agentEnv = options.agentEnv;
         this.#recallLedgerEnabled = options.recallLedgerEnabled ?? false;
         this.#candidatesPerLane = options.candidatesPerLane;
+        this.#qmdMaintenance = options.qmdMaintenance;
         this.#onError = options.onError;
         this.#embeddings = options.embeddings;
         this.#legacyImport = options.legacyImport;
@@ -710,6 +712,7 @@ export class QmdMemoryRuntime {
             oodaAgentId: this.#env(agentId)?.host === "ooda" ? agentId : undefined,
             trackRecallLocators: this.#recallLedgerEnabled,
             ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
+            ...(this.#qmdMaintenance ? { maintenance: this.#qmdMaintenance } : {}),
         });
     }
     async #startManager(agentId, entry) {

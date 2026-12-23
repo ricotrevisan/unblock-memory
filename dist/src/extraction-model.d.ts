@@ -34,7 +34,7 @@ type ProposeParams = {
     newIds: string[];
     existing?: PriorMemory[];
     apiKey: string;
-    endpoint?: string;
+    endpoint?: string | null;
     model?: string;
     signal: AbortSignal;
     timeoutMs?: number;

@@ -28,6 +28,7 @@ export type MaintenanceTask = {
     contentFingerprint: string;
     detail: string | null;
     resolutionNote: string | null;
+    failedAttempts: number;
     status: MaintenanceStatus;
     createdAt: string;
     updatedAt: string;
@@ -45,6 +46,7 @@ export declare class CurationStore {
     close(): void;
     qualityJudgment(key: string): QualityJudgment | undefined;
     cacheQualityJudgment(key: string, judgment: QualityJudgment): void;
+    inTransaction<T>(fn: () => T): T;
     annotations(): TemporalAnnotation[];
     addTask(candidate: {
         type: MaintenanceTaskType;
@@ -61,7 +63,17 @@ export declare class CurationStore {
         limit?: number;
         offset?: number;
     }): MaintenanceTask[];
+    recordTaskFailure(params: {
+        id: string;
+        inputRevision: string;
+        maxAttempts: number;
+        note: string;
+    }): {
+        failedAttempts: number;
+        deferred: boolean;
+    } | undefined;
     updateTask(params: {
+        onlyIfPending?: boolean;
         id: string;
         status: Exclude<MaintenanceStatus, "pending">;
         note?: string;

@@ -55,7 +55,7 @@ function strikeLimit(maxStrikes = DEFAULTS.steward.work.maxStrikes): number | nu
   if (!Number.isSafeInteger(maxStrikes) || maxStrikes < 0) throw new RangeError("WorkStore maxStrikes must be a non-negative integer");
   return maxStrikes === 0 ? null : maxStrikes;
 }
-const HEARTBEAT_BUSY_TIMEOUT_MS = 100;
+export const HEARTBEAT_BUSY_TIMEOUT_MS = 100;
 /** `gateway_stop` must never stall on a held write lock: a busy release lets the lease expire instead. */
 const INTERRUPT_BUSY_TIMEOUT_MS = 200;
 
@@ -191,7 +191,8 @@ export class WorkStore {
    * `expectedInputRevision`/`expectedRecipeHash` refuse a row whose inputs advanced since the caller read them.
    */
   claim(options: { kind: string; scope?: string; mode?: WorkMode; owner: string; leaseMs: number; now?: number;
-    maxStrikes?: number; ignoreDueAt?: boolean; expectedInputRevision?: string; expectedRecipeHash?: string }): WorkClaim | undefined {
+    maxStrikes?: number; ignoreDueAt?: boolean; expectedInputRevision?: string; expectedRecipeHash?: string }):
+    (WorkClaim & { readonly strikes: number }) | undefined {
     requireDuration(options.leaseMs, "leaseMs");
     if (!options.owner) throw new Error("WorkStore owner is required");
     const now = safeTimestamp(options.now ?? Date.now(), "now"), maxStrikes = strikeLimit(options.maxStrikes);
@@ -224,7 +225,7 @@ export class WorkStore {
       if (!Number(changed)) return undefined;
       return {
         kind: current.kind, scope: current.scope, mode: current.mode, attempt: current.attempt + 1, owner: options.owner,
-        stage: current.stage, artifactJson: current.artifactJson, inputRevision: current.inputRevision, recipeHash: current.recipeHash,
+        strikes: current.strikes, stage: current.stage, artifactJson: current.artifactJson, inputRevision: current.inputRevision, recipeHash: current.recipeHash,
       };
     });
   }
@@ -266,20 +267,21 @@ export class WorkStore {
    * all inside one `BEGIN IMMEDIATE` on this connection. A lost fence throws before `domainFn` runs.
    */
   commitWithDomain<T>(claim: WorkClaim, options: { nextDueAt?: number; preserveDueAt?: boolean; usageJson?: string | null;
-    keepArtifact?: boolean; now?: number }, domainFn: (db: DatabaseSync) => T): T {
+    keepArtifact?: boolean; strikes?: number; now?: number }, domainFn: (db: DatabaseSync) => T): T {
     requireJson(options.usageJson, "usageJson");
     const now = safeTimestamp(options.now ?? Date.now(), "now"), keep = Number(options.keepArtifact ?? false);
     const nextDueAt = options.nextDueAt === undefined ? undefined : safeTimestamp(options.nextDueAt, "nextDueAt");
+    const strikes = options.strikes === undefined ? 0 : Math.max(0, Math.floor(options.strikes));
     // `preserveDueAt` re-arms at the row's due time as read inside this transaction (manual runs keep the schedule).
     const preserve = Number(options.preserveDueAt ?? false);
     return immediateTransaction(this.db, () => {
       this.#requireFence(claim, "commit");
       const result = domainFn(this.db);
       const changed = this.db.prepare(`UPDATE work_items SET status=?, due_at=CASE WHEN ? THEN due_at ELSE ? END, owner=NULL,
-          lease_until=0, strikes=0, last_error=NULL, usage_json=COALESCE(?, usage_json),
+          lease_until=0, strikes=?, last_error=NULL, usage_json=COALESCE(?, usage_json),
           stage=CASE WHEN ? THEN stage ELSE NULL END, artifact_json=CASE WHEN ? THEN artifact_json ELSE NULL END,
           updated_at=? WHERE kind=? AND scope=? AND attempt=? AND status='running'`)
-        .run(nextDueAt !== undefined || preserve ? "pending" : "completed", preserve, nextDueAt ?? 0, options.usageJson ?? null,
+        .run(nextDueAt !== undefined || preserve ? "pending" : "completed", preserve, nextDueAt ?? 0, strikes, options.usageJson ?? null,
           keep, keep, now, claim.kind, claim.scope, claim.attempt).changes;
       if (!Number(changed)) throw new WorkFenceLostError(claim, "commit");
       return result;
@@ -287,7 +289,8 @@ export class WorkStore {
   }
 
   /**
-   * Release a failed attempt. `addStrike: false` (default) is graceful/transient: requeue with 0 strikes.
+   * Release a failed attempt. `addStrike: false` (default) is graceful/transient: requeue without adding a strike
+   * (preserving any prior strikes so alternating transient/deterministic errors still accumulate toward quarantine).
    * `addStrike: true` marks a deterministic bad item; `mode='item'` rows quarantine at `maxStrikes`.
    */
   fail(claim: WorkClaim, options: { error: string; retryAt?: number; preserveDueAt?: boolean; addStrike?: boolean; maxStrikes?: number;
@@ -297,7 +300,7 @@ export class WorkStore {
     const retryAt = safeTimestamp(options.retryAt ?? now, "retryAt");
     return immediateTransaction(this.db, () => {
       const changed = this.db.prepare(`UPDATE work_items SET
-          strikes=CASE WHEN ? THEN strikes+1 ELSE 0 END,
+          strikes=CASE WHEN ? THEN strikes+1 ELSE strikes END,
           status=CASE WHEN ? AND mode='item' AND strikes+1 >= ? THEN 'quarantined'
             WHEN artifact_json IS NOT NULL THEN 'staged' ELSE 'pending' END,
           due_at=CASE WHEN ? THEN due_at ELSE ? END, owner=NULL, lease_until=0, last_error=?, usage_json=COALESCE(?, usage_json), updated_at=?
@@ -339,6 +342,14 @@ export class WorkStore {
   list(kind?: string): WorkItem[] {
     return this.db.prepare("SELECT * FROM work_items WHERE (? IS NULL OR kind=?) ORDER BY kind, due_at, scope")
       .all(kind ?? null, kind ?? null).map(item);
+  }
+
+  /** Indexed range scan over PK `(kind, scope)` for scopes sharing `prefix` (no LIKE wildcard traps). */
+  listByScopePrefix(kind: string, prefix: string): WorkItem[] {
+    if (!prefix) return this.list(kind);
+    const upper = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    return this.db.prepare("SELECT * FROM work_items WHERE kind=? AND scope >= ? AND scope < ? ORDER BY due_at, scope")
+      .all(kind, prefix, upper).map(item);
   }
 
   #requireFence(claim: WorkClaim, action: string): void {

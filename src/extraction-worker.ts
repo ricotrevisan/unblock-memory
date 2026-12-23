@@ -2,6 +2,9 @@ import { DEFAULTS } from "./defaults.js";
 import { existsSync } from "node:fs";
 import { MessageChannel } from "node:worker_threads";
 import { abortable } from "./abortable.js";
+import { createDisposableLongSignal, setPeriodicTimer } from "./long-timer.js";
+import { isSqliteBusy } from "./sqlite-busy.js";
+import { HEARTBEAT_BUSY_TIMEOUT_MS } from "./work-store.js";
 import type { UnblockMemoryConfig } from "./config.js";
 import { extractionProposalLimits, LEGACY_EXTRACTION_PROPOSAL_LIMITS, type ExtractionProposalLimits } from "./extraction-config.js";
 import {
@@ -22,7 +25,13 @@ import { bindExtractionPageReader, readExtractionPage, type ReadVisibleDelta } f
 import { checkpointFence, prepareExtractionChunk, type ExtractionChunkInput } from "./extraction-chunk.js";
 import type { ExtractionTranscriptRequest, ExtractionTranscriptResult } from "./extraction-transcript-worker.js";
 import { openWorkerReader, ReaderWorkerFailure, resolveWorkerSpec, serveWorkerReader } from "./worker-threads.js";
-import { resolveDecisionCredential, type HostDecisionCredential } from "./decision-client.js";
+import {
+  effectiveExtraction,
+  resolveDecisionCredential,
+  resolveExtractionCredential,
+  sharesDecisionCredential,
+  type HostDecisionCredential,
+} from "./decision-client.js";
 import { jsonHash } from "./json-hash.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 
@@ -105,6 +114,8 @@ async function validateProposals(params: {
   return { accepted, rejected };
 }
 
+type ExtractionKeys = { extractor: string; validator: string };
+
 async function processSession(params: {
   session: ExtractionSession;
   store: ExtractionStore;
@@ -113,7 +124,7 @@ async function processSession(params: {
   since?: number;
   version: string;
   policyFingerprint: string;
-  apiKey?: string;
+  keys?: ExtractionKeys;
   signal: AbortSignal;
   leaseAbort: AbortController;
   source: {
@@ -125,7 +136,7 @@ async function processSession(params: {
 }): Promise<SessionOutcome> {
   const {
     session, store, owner, config, since,
-    version, policyFingerprint, apiKey, signal, leaseAbort, source, extract, validate,
+    version, policyFingerprint, keys, signal, leaseAbort, source, extract, validate,
   } = params;
   const extractionConfig = config.extraction;
   const verifyAnchors = async (anchors: readonly string[], verifiedFence?: string) => {
@@ -140,7 +151,7 @@ async function processSession(params: {
     }
     return true;
   };
-  const proof = store.fencesToVerify(session.sessionId, !!apiKey, since, policyFingerprint);
+  const proof = store.fencesToVerify(session.sessionId, !!keys, since, policyFingerprint);
   let matches: boolean;
   try {
     matches = proof !== null && await verifyAnchors(proof.beforeRead);
@@ -155,7 +166,7 @@ async function processSession(params: {
     // Withdraw even without inference credentials; restart from the rewritten source.
     store.reset(session.sessionId, null, owner, policyFingerprint);
   }
-  if (!apiKey) {
+  if (!keys) {
     if (matches) store.markVerified(session.sessionId, owner);
     return sessionOutcome();
   }
@@ -211,17 +222,18 @@ async function processSession(params: {
 
     const messages = page.messages;
     const newIds = page.eligibleIds;
+    const effExtraction = effectiveExtraction(config.decisionModel, config.extractionModel);
     stage = "propose";
-    const proposals = newIds.length ? await extract({ messages, newIds, apiKey, signal,
+    const proposals = newIds.length ? await extract({ messages, newIds, apiKey: keys.extractor, signal,
       ...extractionProposalLimits(extractionConfig),
-      endpoint: config.decisionModel.endpoint, model: config.decisionModel.model }, page.inputTokens) : [];
+      endpoint: effExtraction.endpoint ?? null, model: effExtraction.model }, page.inputTokens) : [];
 
     stage = "validate";
     const { accepted, rejected } = await validateProposals({
       proposals,
       messages,
       newIds,
-      apiKey,
+      apiKey: keys.validator,
       config,
       signal,
       validate,
@@ -274,6 +286,11 @@ function capacityFailure(error: unknown): string | undefined {
 
 /** Legacy validator state budget; only a raised/lowered budget changes the fingerprint (legacy parity). */
 const LEGACY_VALIDATOR_BATCH_MAX_STATE_BYTES = 240_000;
+/**
+ * Legacy model slots frozen to the v0.15.x default so swapping `decisionModel.model` or `extractionModel.model`
+ * resumes from existing checkpoints instead of replaying full histories (and v0.15.x upgrades stay forward-only).
+ */
+const LEGACY_FINGERPRINT_MODEL = "liquid/d1.2-ultra";
 
 /**
  * Extends the legacy fingerprint only with settings that differ from their legacy values, so an unchanged node keeps
@@ -350,20 +367,43 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
   const config = params.config.extraction;
   if (!config.enabled) return { status: "disabled" as const };
   params.signal.throwIfAborted();
-  const missingCredential = "Decision model API key not configured";
-  const credential = (signal: AbortSignal) => abortable(resolveDecisionCredential(params.config.decisionModel, params.hostCredential), signal);
+  const missingDecisionCredential = "Decision model API key not configured";
+  const missingExtractionCredential = "Extraction model API key not configured";
+  const shareCred = sharesDecisionCredential(params.config.decisionModel, params.config.extractionModel);
+  const resolveCredentials = async (sig: AbortSignal): Promise<{ keys?: ExtractionKeys; missingReason?: string }> => {
+    if (shareCred) {
+      const key = await abortable(resolveDecisionCredential(params.config.decisionModel, params.hostCredential), sig);
+      return key ? { keys: { extractor: key, validator: key } } : { missingReason: missingDecisionCredential };
+    }
+    const [validator, extractor] = await Promise.all([
+      abortable(resolveDecisionCredential(params.config.decisionModel, params.hostCredential), sig),
+      abortable(resolveExtractionCredential(params.config.decisionModel, params.config.extractionModel, params.hostCredential), sig),
+    ]);
+    if (!validator) return { missingReason: missingDecisionCredential };
+    if (!extractor) return { missingReason: missingExtractionCredential };
+    return { keys: { extractor, validator } };
+  };
   // Without a previous store there is nothing to withdraw. Don't initialize one just to report missing credentials.
   const existing = existsSync(params.storePath);
-  const initialKey = existing ? undefined : await credential(params.signal);
+  const initialResolved = existing ? undefined : await resolveCredentials(params.signal);
   params.signal.throwIfAborted();
-  if (!existing && !initialKey) return { status: "unavailable" as const, reason: missingCredential };
+  if (!existing && !initialResolved?.keys) {
+    return { status: "unavailable" as const, reason: initialResolved?.missingReason ?? missingDecisionCredential };
+  }
   const store = new ExtractionStore(params.storePath);
   const owner = store.claim(params.scheduled ?? false, config.intervalMinutes * 60_000);
   if (!owner) { store.close(); return { status: "not_due_or_busy" as const }; }
   const leaseAbort = new AbortController();
-  const signal = AbortSignal.any([params.signal, leaseAbort.signal, AbortSignal.timeout(DEFAULTS.extraction.runTimeoutMs)]);
-  const heartbeat = setInterval(() => { try { store.renew(owner); } catch (error) { leaseAbort.abort(error); } }, DEFAULTS.extraction.heartbeatMs);
-  heartbeat.unref();
+  const runDeadline = createDisposableLongSignal(DEFAULTS.extraction.runTimeoutMs);
+  const signal = AbortSignal.any([params.signal, leaseAbort.signal, runDeadline.signal]);
+  const heartbeat = setPeriodicTimer(() => {
+    try { store.renew(owner, { busyTimeoutMs: HEARTBEAT_BUSY_TIMEOUT_MS }); }
+    catch (error) {
+      if (isSqliteBusy(error)) return;
+      heartbeat.clear();
+      leaseAbort.abort(error);
+    }
+  }, DEFAULTS.extraction.heartbeatMs, { unref: true });
   let processed = 0, acceptedCount = 0, rejectedCount = 0, unchanged = 0, failed = 0;
   const descriptor = params.transcriptSource;
   const ooda = descriptor?.kind === "ooda" ? descriptor : undefined;
@@ -378,8 +418,8 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
     minSupport: config.minSupport,
     minRetention: config.minRetention,
     minReplacement: config.minReplacement,
-    extractorModel: params.config.decisionModel.model,
-    validatorModel: params.config.decisionModel.model,
+    extractorModel: LEGACY_FINGERPRINT_MODEL,
+    validatorModel: LEGACY_FINGERPRINT_MODEL,
   });
   const policyFingerprint = extractionRunFingerprint(legacyFingerprint, config);
   try {
@@ -399,11 +439,17 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
       .map(({ session_id }) => String(session_id)));
     for (const sessionId of active) if (!visible.has(sessionId)) store.reset(sessionId, null, owner);
     if (params.sessionId && !visible.has(params.sessionId)) throw new Error("Unknown or unapproved extraction session");
-    let apiKey = initialKey;
+    let keys = initialResolved?.keys;
+    let missingReason = initialResolved?.missingReason;
     let credentialFailure: { error: unknown } | undefined;
-    if (!apiKey) {
-      try { apiKey = await credential(signal); }
-      catch (error) { credentialFailure = { error }; }
+    if (!keys) {
+      try {
+        const resolved = await resolveCredentials(signal);
+        keys = resolved.keys;
+        missingReason = resolved.missingReason;
+      } catch (error) {
+        credentialFailure = { error };
+      }
     }
     signal.throwIfAborted();
     // Oldest last-checked first: bounded runs must not starve later sessions.
@@ -418,7 +464,7 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
       for (const session of pending) {
         signal.throwIfAborted();
         if (params.sessionId && params.sessionId !== session.sessionId) continue;
-        if (!apiKey && !active.has(session.sessionId)) continue;
+        if (!keys && !active.has(session.sessionId)) continue;
         if (!checked.has(session.sessionId) && (session.changedAt ?? Infinity) < (params.since ?? store.liveSince())) continue;
         if (!unlimited && attempted >= config.maxBatches) break;
         const scope = { agentId: params.agentId, agentName: params.agentName, session, syntheticInput: params.config.syntheticInput,
@@ -444,14 +490,14 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
           since: params.since,
           version,
           policyFingerprint,
-          apiKey,
+          keys,
           signal,
           leaseAbort,
           source,
           extract,
           validate,
         });
-        attempted += apiKey ? outcome.processed : 1;
+        attempted += keys ? outcome.processed : 1;
         processed += outcome.processed;
         acceptedCount += outcome.accepted;
         rejectedCount += outcome.rejected;
@@ -462,11 +508,12 @@ export async function runExtraction(params: { config: UnblockMemoryConfig; store
       pending = next;
     }
     if (credentialFailure) throw credentialFailure.error;
-    if (!apiKey) return { status: "unavailable" as const, reason: missingCredential };
+    if (!keys) return { status: "unavailable" as const, reason: missingReason ?? missingDecisionCredential };
     return { status: "completed" as const, processed, accepted: acceptedCount, rejected: rejectedCount, unchanged, failed };
   } finally {
+    runDeadline?.dispose();
     await bridge?.close();
-    clearInterval(heartbeat);
+    heartbeat.clear();
     try { store.release(owner); } finally { store.close(); }
   }
 }

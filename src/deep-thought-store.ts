@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { extractedRevisionGenerationKey, readExtractedRevision } from "./extraction-store.js";
-import { fleetCitationsActive } from "./fleet-commons.js";
+import { createFleetCitationChecker, fleetCitationsActive } from "./fleet-commons.js";
 import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists } from "./memory-database.js";
 import { chatTypeFromSessionKey } from "./session-chat-type.js";
 
@@ -404,16 +404,69 @@ function scoreCandidates(db: DatabaseSync, query: DerivedObservationMatchQuery, 
   if (!allowed.size || !normalizeDeepThoughtQuestion(query.queryText)) return [];
   const queryHash = deepThoughtQuestionHash(query.queryText);
   const queryTokens = derivedObservationTokens(query.queryText);
+  const revision = allowed.has("extracted") ? readExtractedRevision(db) : undefined;
+  const checkFleet = createFleetCitationChecker(db, nowMs);
+  const matches: DerivedObservationMatch[] = [];
+  if (stale === undefined) {
+    // Read-only hot path: project lightweight matching columns first and hydrate full blobs + Fleet checks only on hits,
+    // inside one snapshot transaction so narrow scan and hydration see a consistent DB state.
+    const ownSnapshot = !db.isTransaction;
+    if (ownSnapshot) db.exec("BEGIN");
+    try {
+      const narrowRows = db.prepare(`SELECT id, agent_id, question, question_hash, audience_key, corpora_json, collection_generations_json, created_at
+        FROM derived_observations WHERE agent_id=? AND audience_key=? AND status='fresh'
+        ORDER BY created_at DESC, id`).all(query.agentId, query.audienceKey) as Record<string, unknown>[];
+      if (!narrowRows.length) return [];
+      const hydrate = db.prepare("SELECT * FROM derived_observations WHERE id=? AND status='fresh'");
+      for (const row of narrowRows) {
+        const id = String(row.id);
+        if (String(row.audience_key) !== query.audienceKey || String(row.agent_id) !== query.agentId) continue;
+        let corpora: string[];
+        let collectionGenerations: Record<string, number>;
+        try {
+          corpora = JSON.parse(String(row.corpora_json)) as string[];
+          collectionGenerations = JSON.parse(String(row.collection_generations_json)) as Record<string, number>;
+        } catch { continue; }
+        if (!Array.isArray(corpora) || !corpora.length || !corpora.every(corpus => allowed.has(corpus))) continue;
+        if (corpora.includes("extracted") && (revision === undefined || collectionGenerations[extractedRevisionGenerationKey(revision)] !== 0)) continue;
+        let score: number;
+        let kind: "exact" | "overlap";
+        let sharedTokens: number;
+        if (String(row.question_hash) === queryHash) {
+          score = 1;
+          kind = "exact";
+          sharedTokens = queryTokens.size;
+        } else {
+          const stored = derivedObservationTokens(String(row.question));
+          if (!stored.size) continue;
+          let shared = 0;
+          for (const token of stored) if (queryTokens.has(token)) shared += 1;
+          if (shared < minShared) continue;
+          score = Math.min(shared / stored.size, 0.999);
+          if (score < minOverlap) continue;
+          kind = "overlap";
+          sharedTokens = shared;
+        }
+        const fullRow = hydrate.get(id);
+        if (!fullRow) continue;
+        let found: DerivedObservation;
+        try { found = observation(fullRow); } catch { continue; }
+        if (!extractionRevisionMatches(found, revision) || !citedFleetActiveWith(checkFleet, found)) continue;
+        matches.push({ observation: found, score, kind, sharedTokens });
+      }
+      return matches.sort((a, b) => b.score - a.score || b.observation.createdAt - a.observation.createdAt);
+    } finally {
+      if (ownSnapshot) { try { db.exec("ROLLBACK"); } catch {} }
+    }
+  }
   const rows = db.prepare(`SELECT * FROM derived_observations WHERE agent_id=? AND audience_key=? AND status='fresh'
     ORDER BY created_at DESC, id`).all(query.agentId, query.audienceKey);
-  const matches: DerivedObservationMatch[] = [];
-  const revision = allowed.has("extracted") ? readExtractedRevision(db) : undefined;
   for (const row of rows) {
     let found: DerivedObservation;
     try { found = observation(row); } catch { continue; }
     if (found.audienceKey !== query.audienceKey || found.agentId !== query.agentId) continue;
     if (!Array.isArray(found.corpora) || !found.corpora.length || !found.corpora.every(corpus => allowed.has(corpus))) continue;
-    if (!extractionRevisionMatches(found, revision) || !citedFleetActive(db, found, nowMs)) { stale?.push(found.id); continue; }
+    if (!extractionRevisionMatches(found, revision) || !citedFleetActiveWith(checkFleet, found)) { stale.push(found.id); continue; }
     if (found.questionHash === queryHash) {
       matches.push({ observation: found, score: 1, kind: "exact", sharedTokens: queryTokens.size });
       continue;
@@ -428,6 +481,11 @@ function scoreCandidates(db: DatabaseSync, query: DerivedObservationMatchQuery, 
     matches.push({ observation: found, score, kind: "overlap", sharedTokens: shared });
   }
   return matches.sort((a, b) => b.score - a.score || b.observation.createdAt - a.observation.createdAt);
+}
+
+function citedFleetActiveWith(check: (sources: readonly string[]) => boolean, found: DerivedObservation): boolean {
+  return !Array.isArray(found.citations) || check(
+    found.citations.flatMap(citation => typeof citation?.source === "string" ? [citation.source] : []));
 }
 
 /**

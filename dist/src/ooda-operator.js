@@ -7,12 +7,13 @@ import { DEFAULTS } from "./defaults.js";
 import { OODA_RPC_ENUMS, oodaCancellationId, validateOodaRpcArgs } from "./ooda-rpc-methods.js";
 import { skillSources } from "./steward-runtime.js";
 import { buildPeopleShadowReport } from "./steward-people-shadow.js";
-import { listOpenBlockers } from "./steward-captains-log.js";
-import { summarizeOutcomeMetrics } from "./outcome-ledger.js";
+import { summarizeOutcomeSignals } from "./outcome-signals.js";
+import { configuredResponseCohort } from "./response-audit.js";
+import { retiredWork } from "./steward-pass.js";
 import { EXPECTATION_STATUSES, ExpectationsStore } from "./expectations-store.js";
 import { CRYSTAL_TIERS, listCrystals, summarizeCrystals } from "./memory-crystals.js";
 import { listShortfallPostmortems, listVoltaireShifts, summarizeOvernightThinking } from "./steward-overnight.js";
-import { applyApprovedProposal, applyApprovedProposalAsync, listSkillProposals, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, summarizeSkillProposals } from "./skill-proposals-store.js";
+import { applyApprovedProposal, applyApprovedProposalAsync, listSkillProposals, revertAppliedProposalAsync, reviewSkillProposal, SKILL_PROPOSAL_KINDS, SKILL_PROPOSAL_STATUSES, summarizeSkillProposals } from "./skill-proposals-store.js";
 import { WorkStore } from "./work-store.js";
 import { buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, formatPrometheusMetrics, pushNodeSnapshot, renderFleetMorningBrief } from "./fleet-organism.js";
 import { readFleetCommonsEntries, summarizeFleetCommons } from "./fleet-commons.js";
@@ -61,6 +62,9 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
         }
     };
     const runSteward = async (abortSignal, kind, dryRun = false) => {
+        const retired = retiredWork(kind);
+        if (!dryRun && retired)
+            return retired;
         if (!dryRun)
             await abortable(Promise.resolve(flushRecall()), abortSignal);
         return steward.runNow(agentId, abortSignal, kind, dryRun);
@@ -123,10 +127,10 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
             if (args.run === true)
                 return runSteward(abortSignal, "outcome_ledger");
             const since = hours(args, "sinceHours", 0);
-            return read(db => summarizeOutcomeMetrics(db, { agentId, sinceMs: since ? Date.now() - since * 3_600_000 : undefined,
+            return read(db => summarizeOutcomeSignals(db, { agentId, cohort: configuredResponseCohort(config), sinceMs: since ? Date.now() - since * 3_600_000 : undefined,
                 recipeHash: textParam(args, "recipeHash") }));
         },
-        "steward.blockers": args => read(db => ({ blockers: listOpenBlockers(db, agentId, numberParam(args, "limit", 0)) })),
+        "steward.blockers": args => read(db => ({ blockers: ExpectationsStore.list(db, { agentId, status: "open", kind: "blocker", limit: numberParam(args, "limit", 0) }) })),
         "steward.expectations": (args, abortSignal) => args.run === true ? runSteward(abortSignal, "expectations") : read(db => ({
             summary: ExpectationsStore.summarize(db, agentId),
             expectations: ExpectationsStore.list(db, { agentId, status: enumParam(args, "status", EXPECTATION_STATUSES), limit: numberParam(args, "limit", 0) }),
@@ -138,7 +142,8 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
             if (args.run === true)
                 return runSteward(abortSignal, "overnight_thinking");
             const filter = { agentId, limit: numberParam(args, "limit", 0) };
-            return { summary: summarizeOvernightThinking(dbPath, filter), shifts: listVoltaireShifts(dbPath, filter), postmortems: listShortfallPostmortems(dbPath, filter) };
+            return { summary: summarizeOvernightThinking(dbPath, { ...filter, ...config.steward.overnight,
+                    syntheticInput: config.syntheticInput, responseAudit: config.responseAudit, responseCohort: configuredResponseCohort(config) }), shifts: listVoltaireShifts(dbPath, filter), postmortems: listShortfallPostmortems(dbPath, filter) };
         },
         "steward.skills": (args, abortSignal) => args.run === true ? runSteward(abortSignal, "steward_skills") : read(db => ({
             summary: summarizeSkillProposals(db, agentId),
@@ -172,6 +177,27 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
                 store.close();
             }
         },
+        async "steward.skill-revert"(args, abortSignal) {
+            const allowedSources = skillSources(config, workspaceDir) ?? [];
+            const store = new WorkStore(dbPath);
+            try {
+                return await revertAppliedProposalAsync(store.db, {
+                    id: required(args, "id"),
+                    agentId,
+                    allowedSources,
+                    reviewedBy: textParam(args, "by"),
+                    note: textParam(args, "note"),
+                    lockWaitMs: numberParam(args, "lockWaitMs", DEFAULTS.steward.skillApply.lockWaitMs),
+                    lockStaleMs: numberParam(args, "lockStaleMs", DEFAULTS.steward.skillApply.lockStaleMs),
+                }, abortSignal);
+            }
+            finally {
+                store.close();
+            }
+        },
+        "steward.maintenance": (args, abortSignal) => args.run === true
+            ? runSteward(abortSignal, "steward_maintenance")
+            : { enabled: config.steward.maintenance.enabled, lastResult: steward.lastMaintenanceResults().get(agentId) ?? null },
         async "steward.fleet-telemetry"(args, abortSignal) {
             const snapshot = buildNodeTelemetrySnapshot(dbPath, { ...fleetIds(args), sinceHours: hours(args, "sinceHours", 24) });
             await push(args, snapshot, abortSignal);
@@ -188,7 +214,7 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
             : { enabled: config.fleetCommons.enabled, summary: summarizeFleetCommons(dbPath), entries: readFleetCommonsEntries(dbPath) },
         "steward.requeue": args => {
             const kind = textParam(args, "kind") ?? "people_shadow", scope = required(args, "scope");
-            return withWork(store => ({ status: !store.get(kind, scope) ? "not_found" : store.requeue(kind, scope) ? "requeued" : "busy",
+            return retiredWork(kind) ?? withWork(store => ({ status: !store.get(kind, scope) ? "not_found" : store.requeue(kind, scope) ? "requeued" : "busy",
                 item: store.get(kind, scope) }));
         },
         "responses.audit": runAudit,
@@ -241,7 +267,7 @@ export function createOodaOperator({ settings, runtime, agentName, steward, peop
             : { status: "disabled" },
     };
     function fleetIds(args) {
-        return { sourceAgentId: agentId, agentId: textParam(args, "agentAlias") ?? "default", nodeId: textParam(args, "node") ?? "local" };
+        return { responseCohort: configuredResponseCohort(config), sourceAgentId: agentId, agentId: textParam(args, "agentAlias") ?? "default", nodeId: textParam(args, "node") ?? "local" };
     }
     async function push(args, snapshot, abortSignal) {
         const endpoint = textParam(args, "push");

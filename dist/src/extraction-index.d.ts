@@ -1,6 +1,6 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 import type { CorpusMemorySearchResult } from "./contracts.js";
-import { syncProjectedOwingPurge } from "./qmd-purge-debt.js";
+import { syncProjectedOwingPurge, type QmdMaintenanceOptions } from "./qmd-purge-debt.js";
 import { type ExtractedKey, type ExtractedRecord } from "./extraction-store.js";
 export declare const EXTRACTED_COLLECTION = "unblock-extracted";
 export declare const EXTRACTED_PREFIX = "qmd://unblock-extracted/";
@@ -22,10 +22,11 @@ export declare function extractedHit(record: ExtractedRecord, score: number): Co
  * Single adapter for QMD's projected-collection API: no Markdown and no private SQL writes. The complete
  * published set replaces the collection atomically; retracted plaintext and vectors are cleaned up, then
  * the collection is embedded (incremental, and repairs interruptions between publication and embedding). Every sync owes
- * `removed` purge debt before it mutates; a withdrawal keeps it (FTS optimize + VACUUM), an upsert-only publish settles
- * to the `superseded` purge (FTS optimize, no VACUUM), and either is securely purged before this resolves.
+ * `removed` purge debt before it mutates; a withdrawal keeps it (FTS optimize under `secure_delete`, plus a full VACUUM
+ * only when the connection lacks `secure_delete`), an upsert-only publish settles to the `superseded` purge (FTS
+ * optimize, no VACUUM), and either is securely purged before this resolves.
  */
-export declare function syncExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0], records: ExtractedRecord[], signal?: AbortSignal, embed?: boolean): Promise<{
+export declare function syncExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0], records: ExtractedRecord[], signal?: AbortSignal, embed?: boolean, maintenance?: QmdMaintenanceOptions): Promise<{
     upserted: number;
     unchanged: number;
     retracted: number;
@@ -33,4 +34,4 @@ export declare function syncExtractedIndex(store: Parameters<typeof syncProjecte
     generation: number;
 }>;
 /** Project and purge first; the caller writes the returned receipt only after embedding succeeds. */
-export declare function prepareExtractedPublication(store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">, revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal, embed?: boolean): Promise<(() => void) | undefined>;
+export declare function prepareExtractedPublication(store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">, revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal, embed?: boolean, maintenance?: QmdMaintenanceOptions): Promise<(() => void) | undefined>;

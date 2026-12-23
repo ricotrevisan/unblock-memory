@@ -1,4 +1,5 @@
 import type { UnblockMemoryConfig } from "./config.js";
+import type { HostDecisionCredential } from "./decision-client.js";
 import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import type { SkillCatalogEntry } from "./manager.js";
@@ -38,11 +39,56 @@ export declare function buildMemoryWhispererOptions(options: {
     telemetry: Pick<ReturnType<typeof createRecallTelemetry>, "trackCrystals" | "writer" | "brightness">;
     derivedAudienceKey?: NonNullable<MemoryWhispererOptions["derivedObservations"]>["audienceKey"];
     crystalAudience?: Pick<NonNullable<MemoryWhispererOptions["crystals"]>, "allAudiences" | "audienceKey">;
+    hostCredential?: HostDecisionCredential;
 }): MemoryWhispererOptions;
 type SkillCatalogRuntime<P> = {
     listSkills(params: P): Promise<SkillCatalogEntry[]>;
     resolveSkillPath(params: P, path: string): string | undefined;
 };
-/** Canonical skill paths only (what `skill_open_events` / `memory_outcomes` record), first entry per canonical file. */
+/** Canonical skill paths only (what `skill_open_events` records), first entry per canonical file. */
 export declare function canonicalSkillCatalog<P>(runtime: SkillCatalogRuntime<P>, params: P): Promise<SkillCatalogEntry[]>;
+/** Expand the repo-wide `0 = unlimited` convention for session expansion tokens before handing corpora to the runtime. */
+export declare function normalizeRuntimeCorpora(corpora: UnblockMemoryConfig["corpora"]): UnblockMemoryConfig["corpora"];
+/** Expand `0 = inherit host deadline` and `0 = unlimited hints` consistently across OpenClaw and OODA hosts. */
+export declare function normalizeWhispererBudgets(config: UnblockMemoryConfig, whispererDeadlineMs: number): {
+    memory: {
+        maxHints: number;
+        timeoutMs: number;
+        minJudgeBudgetMs: number | undefined;
+        maxJudgeCandidates?: number | undefined;
+        maxConcurrentJudgments?: number | undefined;
+        maxFinalists?: number | undefined;
+        renderReserveMs?: number | undefined;
+        judgeConversationMaxBytes?: number | undefined;
+        judgeConversationMaxTokens?: number | undefined;
+        maxInjectedChars?: number | undefined;
+        maxTopics?: number | undefined;
+        planningTimeoutMs?: number | undefined;
+        gateTimeoutMs?: number | undefined;
+        extractTimeoutMs?: number | undefined;
+        enabled: boolean;
+        complementaryHints: boolean;
+        corpora: readonly string[];
+        minUsefulness: number;
+        cooldownTurns: number;
+        planningTurnShare?: number;
+        mode?: import("./config.js").MemoryWhispererMode;
+        api: {
+            endpoint: string;
+            apiKeyFile?: string;
+        };
+        recipeHash?: string;
+        derivedObservations?: boolean;
+        derivedMaxHints?: number;
+        derivedMinTokenOverlap?: number;
+        derivedMinSharedTokens?: number;
+        brightness?: import("./memory-brightness.js").BrightnessConfig;
+        crystalsEnabled?: boolean;
+        crystalMaxHints?: number;
+        crystalMinTokenOverlap?: number;
+        crystalMinSharedTokens?: number;
+        crystalLtmRankBoost?: number;
+    };
+    safetyConfig: UnblockMemoryConfig;
+};
 export {};

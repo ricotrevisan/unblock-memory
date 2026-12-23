@@ -28,12 +28,13 @@ type Prompt = {
     promptCacheKey?: string;
     signal?: AbortSignal;
 };
-export type StewardCompleteRequest<T> = Prompt & {
+export type StewardCompleteRequest<_T = unknown> = Prompt & {
     schema: Schema;
     timeoutMs?: number;
     maxRetries?: number;
 };
-type StewardErrorCode = "aborted" | "timeout" | "gateway_timeout" | "lifecycle_reload" | "missing_credentials" | "auth_denied" | "context_overflow" | "transient_provider" | "invalid_output" | "budget_exhausted" | "provider_error";
+export declare const STEWARD_ERROR_CODES: readonly ["aborted", "timeout", "gateway_timeout", "lifecycle_reload", "missing_credentials", "auth_denied", "context_overflow", "transient_provider", "invalid_output", "budget_exhausted", "provider_error"];
+export type StewardErrorCode = (typeof STEWARD_ERROR_CODES)[number];
 type Backend = "host_llm" | "responses_api";
 type Failure = {
     ok: false;
@@ -50,7 +51,7 @@ export type StewardCompleteResult<T> = Failure | {
     model?: string;
     backend: Backend;
 };
-export type StewardRunRequest<T> = Prompt & {
+export type StewardRunRequest<_T = unknown> = Prompt & {
     tools: readonly StewardToolDef[];
     submitSchema: Schema;
     submitDescription?: string;
@@ -111,5 +112,7 @@ export declare function toStrictJsonSchema(schema: Schema): JsonObject;
 export declare function stripOptionalNulls(value: unknown, schema: Schema): unknown;
 /** Exceptions can carry an SDK status/code (fetch often puts the transport code on cause). Never persist raw response bodies. */
 export declare function providerExceptionDetail(error: unknown): string;
+/** True when a completion failure indicates a provider/account outage rather than a single audience or prompt fault. */
+export declare function isProviderWideFailure(code: StewardErrorCode, detail?: string): boolean;
 export declare function createStewardRunner(deps: Deps): StewardRunner;
 export {};

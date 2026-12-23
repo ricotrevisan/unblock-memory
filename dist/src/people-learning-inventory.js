@@ -3,11 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, closeSync, constants, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync, } from "node:fs";
 import { dirname, join } from "node:path";
-import { AgentTranscriptReader, decodeTranscriptEvent, hostSessionCatalog } from "./agent-transcript.js";
+import { AgentTranscriptReader, decodeTranscriptEvent, hostSessionCatalog, inspectTranscriptColumns } from "./agent-transcript.js";
 import { detachString, record, nonBlank } from "./guards.js";
 import { jsonHash } from "./json-hash.js";
 import { isInteractionCategory } from "./people-background.js";
 import { messageText } from "./whisperer-context.js";
+import { isExactControlToken } from "./synthetic-input.js";
 import { responseUserText } from "./response-text.js";
 import { reviewWindow } from "./people-learning-time.js";
 import { manifestRevision } from "./people-learning-store.js";
@@ -268,7 +269,7 @@ function sessionInventory(session, window, byIdentity, classify) {
         }
         if (message.channel === "analysis")
             return; // Never export hidden reasoning.
-        const visibleContent = Array.isArray(message.openclawDisplayContent) ? message.openclawDisplayContent : message.content;
+        const visibleContent = Object.hasOwn(message, "openclawDisplayContent") ? message.openclawDisplayContent : message.content;
         const text = messageText({ ...message, content: visibleContent })?.text;
         if (message.errorMessage || ["error", "aborted", "cancelled"].includes(String(message.stopReason))) {
             markParticipant(personId);
@@ -287,7 +288,7 @@ function sessionInventory(session, window, byIdentity, classify) {
                 mediaUrls: Array.isArray(mediaUrls) ? mediaUrls.filter(url => typeof url === "string") : [],
             });
         }
-        if (!text || ["NO_REPLY", "HEARTBEAT_OK"].includes(text.trim()))
+        if (!text || isExactControlToken(text))
             return;
         markParticipant(personId);
         keep({ seq: row.seq, role: "assistant", timestamp: row.createdAt, text });
@@ -424,11 +425,15 @@ export function inventoryPeople(options, ooda) {
                 person.sessionIds.push(sessionId);
     };
     if (ooda) {
+        // Session-level prefilter only: never omit out-of-window rows inside a matching session (preserves export hashes & attribution).
+        const activeSessionIds = ooda.activeWindowSessionIds(window.since, window.until);
         for (const session of ooda.listSessions()) {
             options.checkAbort?.();
             if (session.lane === "cron" || session.lane === "heartbeat" || session.lane === "subagent")
                 continue;
             const { sessionId } = session;
+            if (activeSessionIds !== null && !activeSessionIds.has(sessionId))
+                continue;
             const branch = ooda.branchMetadata(sessionId);
             if (!branch) {
                 gap("Transcript source changed during inventory", sessionId);
@@ -459,15 +464,29 @@ export function inventoryPeople(options, ooda) {
         db = new DatabaseSync(options.databasePath, { readOnly: true });
         db.exec(`PRAGMA query_only=ON; PRAGMA busy_timeout=${DEFAULTS.sqlite.peopleInventoryBusyTimeoutMs}; BEGIN`);
         const reader = new AgentTranscriptReader(db, agentId);
-        // Hot event timestamps establish possible review-window activity before decoding or applying a byte budget.
-        // Check raw events here because an incomplete active projection must still surface as a source gap.
+        // Only omit a cold archive when it has valid positive archive/transcript timing and every
+        // recorded session activity timestamp strictly predates the window. `archived_at` records when
+        // the retention sweeper ran (not when messages occurred), so an old session swept inside the
+        // window stays excluded while missing, invalid, or contradictory timing still surfaces a gap.
+        const columns = inspectTranscriptColumns(db);
+        const coldCols = columns("session_transcript_cold_archives");
+        const windowCols = columns("session_windows");
+        const beforeSince = (expr) => `(typeof(${expr})='integer' AND ${expr}>0 AND ${expr}<$since)`;
+        const optionalBeforeSince = (col) => windowCols.has(col)
+            ? ` AND (w.${col} IS NULL OR ${beforeSince(`w.${col}`)})` : "";
+        const coldMayOverlap = coldCols.has("session_id") && coldCols.has("archived_at") && windowCols.has("transcript_updated_at")
+            ? `EXISTS (SELECT 1 FROM session_transcript_cold_archives cold WHERE cold.session_id=w.session_id
+          AND NOT (typeof(cold.archived_at)='integer' AND cold.archived_at>0
+            AND ${beforeSince("w.transcript_updated_at")}${optionalBeforeSince("ended_at")}${optionalBeforeSince("updated_at")}))`
+            : reader.coldSql("w.session_id");
+        // Check raw hot events even for a cold-marked window because an incomplete projection must remain visible.
         const sessions = db.prepare(`SELECT w.session_id sessionId, w.session_key sessionKey,
       w.primary_conversation_id conversationId, COALESCE(${hostSessionCatalog.accountId},'') accountId,
       COALESCE(${hostSessionCatalog.provider},'') provider, w.chat_type chatType
       ${hostSessionCatalog.from}
-      WHERE ${reader.coldSql("w.session_id")} OR EXISTS (SELECT 1 FROM transcript_events e
-        WHERE e.session_id=w.session_id AND e.created_at>=? AND e.created_at<?)
-      ORDER BY w.session_id`).all(window.since, window.until);
+      WHERE ${coldMayOverlap} OR EXISTS (SELECT 1 FROM transcript_events e
+        WHERE e.session_id=w.session_id AND e.created_at>=$since AND e.created_at<$until)
+      ORDER BY w.session_id`).all({ $since: window.since, $until: window.until });
         const orphaned = db.prepare(`SELECT DISTINCT e.session_id sessionId FROM transcript_events e
       LEFT JOIN session_windows w ON w.session_id=e.session_id
       WHERE w.session_id IS NULL AND e.created_at>=? AND e.created_at<?`).all(window.since, window.until);

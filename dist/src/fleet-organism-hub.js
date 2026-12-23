@@ -62,6 +62,11 @@ function snapshotValidators(maxAliasLength) {
         }, {
             // Optional so pre-fallback-telemetry nodes keep posting the exact earlier shape.
             fallbackSearch,
+            outcomeSignals: shape({
+                whispers: enumRecord(["proactive", "manual"], shape({ delivered: count, read: count })),
+                skills: shape({ mature: count, opened: count }),
+                audit: shape({ audited: count, shortfalls: count, bound: count }, { auditCoverage: rate(1) }),
+            }),
         }),
         brief: (value) => exact(value, {
             ...identity, operatorOnly: value => value === true,

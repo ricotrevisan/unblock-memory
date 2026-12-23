@@ -11,7 +11,7 @@ import { Worker } from "node:worker_threads";
 import { baselineFingerprint, baselineInputSnapshot, detectSentimentDrift, deviationReader, intensityProfiles, intensityReader,
   MIDRANK_TIE_EPSILON, purgedMessageReader, refreshEmotionBaselines, type SentimentDriftReport } from "../src/emotion-baselines.js";
 import { ResponseAuditStore } from "../src/response-store.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { legacyOutcomes } from "./helpers/outcome-signals.js";
 import { runInsideOut, reportInsideOut, refreshInsideOutBaselines, reportInsideOutBaselines, linkInsideOutPeople,
   purgeInsideOutPerson, refreshInsideOutBaselinesAsync, reportInsideOutBaselineOverview, reportInsideOutDrift } from "../src/inside-out.js";
 import { openInsideOutStore, refreshWithFingerprint } from "../src/inside-out-store.js";
@@ -1086,7 +1086,7 @@ test("purging Bob in a shared session never hands his frustration to Alice, and 
     signals: [{ ref: "m1", sessionId: "shared", messageId, salienceScore: 0.9 }] });
   entry.run("bob-entry", "Outage", signals(bobMessage));
   entry.run("alice-entry", "Launch", signals(aliceShared));
-  new OutcomeLedgerStore(db);
+  legacyOutcomes(db);
   const outcome = db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,
     session_id,signals_json,measured_at) VALUES (?,'main','memory_hit','qmd://memory/a.md','helped',0.8,'turn',?,?,1)`);
   const outcomeSignals = JSON.stringify({ read: true, insideOutValence: -0.6, insideOutIntensity: 2.5, insideOutDelta: -0.4,

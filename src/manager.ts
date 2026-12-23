@@ -1,4 +1,5 @@
 import { DEFAULTS } from "./defaults.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
@@ -23,6 +24,7 @@ import {
   latestAnalysisRunId,
   markMemoryAnalysisStale,
   readAnalysisSummary,
+  readSnapshot,
   inspectCluster,
   sessionPathAllowed,
   sessionUriAllowed,
@@ -46,7 +48,6 @@ import type {
   MemoryReadResult,
   MemoryRequestContext,
   MemorySearchManagerContract,
-  MemorySearchResult,
   MemorySyncParams,
   SessionSearchFilter,
 } from "./contracts.js";
@@ -85,11 +86,12 @@ import type { QueryPair } from "./query-contract.js";
 import { startTiming, timeStage, vectorTrace, vectorParts, unaccounted, type RetrievalTimings } from "./retrieval-timing.js";
 import { parseDailyFilenameDateMs, type RecallHitLocator } from "./recall-ledger.js";
 import { memoryPassageId, SESSION_HIT_HASH, type SessionHashHit } from "./memory-search.js";
-import type { QmdPurgeMode } from "./qmd-purge-worker.js";
+import { readFtsFingerprint, type QmdMaintenancePolicy, type QmdPurgeMode } from "./qmd-purge-worker.js";
 import type { ClusterReadRequest } from "./cluster-read-worker.js";
 import { createWorkerTracker, openWorkerReader, resolveWorkerSpec } from "./worker-threads.js";
-import { ensureMaintenanceTable, mutateOwingPurge, projectionFootprint, projectionPurgeMode, purgeWithDebt, recordPurgeDebt,
-  updateOwingPurge, type MaintenanceStore, type ProjectionFootprint } from "./qmd-purge-debt.js";
+import { certifyOpenedStore, ensureMaintenanceTable, flushDeferredMaintenance, mutateOwingPurge, owedPurgeMode, projectionFootprint,
+  projectionPurgeMode, purgeWithDebt, recordPurgeDebt, updateOwingPurge, type MaintenanceStore,
+  type ProjectionFootprint } from "./qmd-purge-debt.js";
 import { prepareOodaCollections, type LegacyImport } from "./qmd-legacy-import.js";
 import type { TranscriptSourceDescriptor } from "./transcript-source.js";
 import { readOodaSessionEvents } from "./events-reader.js";
@@ -101,6 +103,15 @@ const WATCH_RETRY_MS = DEFAULTS.sqlite.watchRetryMs;
 const DEFAULT_WATCH_RETRIES = DEFAULTS.manager.watchRetries;
 /** Default exact-duplicate review groups per cluster page (`manager.maxDuplicateGroups`, bundled `10`; `0` = unlimited). */
 const DEFAULT_MAX_DUPLICATE_GROUPS = DEFAULTS.manager.maxDuplicateGroups;
+/**
+ * QMD purge maintenance policy (`qmdMaintenance.*`, bundled from `defaults.json`): coalesced FTS optimize for strict
+ * appends, freelist-driven VACUUM cooldown, incremental-vacuum batch and the bounded shutdown flush.
+ */
+export type QmdMaintenanceConfig = QmdMaintenancePolicy & {
+  /** How long `close()` waits for a deferred FTS optimize before leaving it to the next start (`0` = until done). */
+  shutdownFlushTimeoutMs: number;
+};
+const DEFAULT_QMD_MAINTENANCE: Readonly<QmdMaintenanceConfig> = Object.freeze({ ...DEFAULTS.qmdMaintenance });
 const MANAGER_CLOSED_ERROR = "QmdMemoryManager is closed";
 const SKILL_EMBED_RETRY_MS = 60_000;
 /** Short, bounded retries for a `#sync` purge whose WAL checkpoint a concurrent reader briefly held. */
@@ -189,7 +200,9 @@ type Watcher =
   | { status: "starting"; watcher: FSWatcher; ready: Promise<void>; settle: () => void }
   | { status: "ready"; watcher: FSWatcher }
   | { status: "closed" };
-type PassageHit = Pick<VectorSearchResult, "file" | "body" | "bestChunk" | "chunkPos" | "chunkLen" | "displayPath" | "score" | "ref">;
+type PassageHit = Pick<VectorSearchResult, "file" | "body" | "bestChunk" | "chunkPos" | "chunkLen" | "displayPath" | "score" | "ref"> & {
+  modifiedAt?: string;
+};
 type PassageDocument = {
   body: string;
   hash?: string;
@@ -226,6 +239,9 @@ export function ignoredWatchPath(roots: readonly string[], path: string, isDirec
 function readSkillSource(source: ResolvedSource): SkillCatalogEntry[] {
   const entries: SkillCatalogEntry[] = [];
   const visitedDirectories = new Set<string>();
+  const matchPattern = picomatch(source.pattern, { dot: false });
+  // Conservative dot-dir check: preserve traversal for negated patterns or any segment/extglob/class/escape mentioning a leading dot.
+  const allowDotDirs = /^!|(?:^|[/{,(|\[\\])\.(?!\.(?:\/|$))/u.test(source.pattern);
   const visit = (directory: string) => {
     let canonicalDirectory: string;
     try {
@@ -252,12 +268,13 @@ function readSkillSource(source: ResolvedSource): SkillCatalogEntry[] {
         }
       }
       if (kind === "directory") {
+        if (!allowDotDirs && entry.name.startsWith(".")) continue;
         visit(path);
         continue;
       }
       const relativePath = relative(source.root, path).split(sep).join("/");
       if (kind !== "file" || basename(path).toLowerCase() !== "skill.md" ||
-        !picomatch.isMatch(relativePath, source.pattern, { dot: false })) continue;
+        !matchPattern(relativePath)) continue;
       entries.push(readSkillCatalogEntry(path));
     }
   };
@@ -341,8 +358,45 @@ function completedEmbeddingCount(
   return result.chunksEmbedded;
 }
 
-export function enableSecureDelete(store: QMDStore): void {
+/**
+ * Every QMD connection unblock-memory mutates zeroes the pages it frees, so deleted or superseded plaintext never
+ * survives in the freelist and a withdrawal needs no full VACUUM. A caller that explicitly turns it off afterwards is
+ * still detected (`secureDeleteEnabled`) and owes `vacuum` debt for its mutations.
+ */
+export function enableSecureDelete(store: Pick<QMDStore, "internal">): void {
   store.internal.db.exec("PRAGMA secure_delete = ON");
+}
+
+/**
+ * A brand-new (empty) file-backed index switches to `auto_vacuum = INCREMENTAL`, so `removed` purges can return freed
+ * pages to the OS with `incremental_vacuum` instead of a full VACUUM. QMD creates its schema on open, so the switch
+ * needs a VACUUM, which on an empty index only rewrites the schema pages. Best effort: a busy index stays as it is (a
+ * later full VACUUM converts it). Returns whether the index now runs incremental auto-vacuum.
+ */
+export function enableIncrementalAutoVacuum(store: Pick<QMDStore, "internal">): boolean {
+  const { db, dbPath } = store.internal;
+  try {
+    if (Number((db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum?: unknown } | undefined)?.auto_vacuum) === 2) return true;
+    if (!dbPath || dbPath === ":memory:" || dbPath.startsWith("file::memory:")) return false;
+    if (db.prepare("SELECT 1 FROM documents UNION ALL SELECT 1 FROM content LIMIT 1").get() !== undefined) return false;
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    db.exec("VACUUM");
+    return Number((db.prepare("PRAGMA auto_vacuum").get() as { auto_vacuum?: unknown } | undefined)?.auto_vacuum) === 2;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether replacing `prior` (QMD's row for this path before an upsert) with `next` removed no FTS term: the old body is a
+ * strict prefix ending at a whitespace boundary (so no token was extended), the title is unchanged, and the old row was
+ * live. A brand-new path supersedes nothing. Either way every term the superseded body held is still indexed.
+ */
+function keepsEveryTerm(prior: { doc: string; title: string; active: number } | undefined, next: { doc: string; title?: string }) {
+  if (!prior) return true;
+  if (!prior.active || prior.title !== next.title || !next.doc.startsWith(prior.doc)) return false;
+  return prior.doc.length === 0 || next.doc.length === prior.doc.length ||
+    /\s/u.test(prior.doc.at(-1)!) || /\s/u.test(next.doc[prior.doc.length]!);
 }
 
 export { cleanupRemovedDocuments } from "./qmd-purge-worker.js";
@@ -352,6 +406,7 @@ export { purgeWithDebt, readPurgeDebt, recordPurgeDebt, updateOwingPurge } from 
 async function pruneStaleCollections(
   store: QMDStore,
   staleCollections: readonly string[],
+  maintenance: QmdMaintenancePolicy,
 ): Promise<number> {
   const { db } = store.internal;
   const deleteDocuments = db.prepare(
@@ -363,11 +418,11 @@ async function pruneStaleCollections(
     for (const collection of staleCollections) count += deleteDocuments.run(collection).changes;
     if (staleCollections.includes(EXTRACTED_COLLECTION)) clearExtractedPublication(db);
     // Debt commits atomically with the hard delete, so a crash before the purge still retries it.
-    if (count > 0) recordPurgeDebt(db, "removed");
+    if (count > 0) recordPurgeDebt(db, owedPurgeMode(db, "removed"));
     return count;
   }).immediate();
   // Pruning nothing withdraws nothing: leftover residue alone owes only the superseded purge (tombstones escalate it).
-  await purgeWithDebt(store, removed > 0 ? "removed" : "superseded", removed);
+  await purgeWithDebt(store, removed > 0 ? "removed" : "superseded", removed, removed > 0, maintenance);
   return removed;
 }
 
@@ -570,10 +625,16 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   #cleanupRemovedDocuments?: (changedDocuments: number, mode?: QmdPurgeMode, pending?: boolean) => Promise<void>;
   readonly #watchRetries: number;
   readonly #maxDuplicateGroups: number;
+  readonly #maintenance: QmdMaintenanceConfig;
   #operationChain?: Promise<void>;
   #queueHolder?: string;
   #queueTail?: string;
   readonly #clusterWorkers = createWorkerTracker();
+  readonly #clusterReaderLease = new AsyncLocalStorage<{
+    reader?: ReturnType<typeof openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>>;
+    queue: Promise<unknown>;
+    closed: boolean;
+  }>();
   /** Index mutations may not overlap session maintenance, but discovery doesn't wait on that maintenance. */
   #indexWriteChain?: Promise<void>;
   /** Serializes reclusters with each other only; the worker process itself never holds `#operationChain`. */
@@ -662,6 +723,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     watchRetries?: number;
     /** Exact-duplicate groups turned into review tasks per cluster page (default 10; `0` = unlimited). */
     maxDuplicateGroups?: number;
+    /** QMD purge maintenance policy (`qmdMaintenance`); unset fields take {@link DEFAULT_QMD_MAINTENANCE}. */
+    maintenance?: Partial<QmdMaintenanceConfig>;
   }) {
     this.#dbPath = params.dbPath;
     this.#curationPath = params.curationPath ?? `${params.dbPath}.curation.sqlite`;
@@ -685,6 +748,10 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#candidatesPerLane = params.candidatesPerLane;
     this.#watchRetries = params.watchRetries ?? DEFAULT_WATCH_RETRIES;
     this.#maxDuplicateGroups = params.maxDuplicateGroups ?? DEFAULT_MAX_DUPLICATE_GROUPS;
+    this.#maintenance = { ...DEFAULT_QMD_MAINTENANCE };
+    for (const [key, value] of Object.entries(params.maintenance ?? {}) as [keyof QmdMaintenanceConfig, number | undefined][]) {
+      if (value !== undefined) this.#maintenance[key] = value;
+    }
   }
 
   async start(): Promise<void> {
@@ -841,6 +908,8 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     if (this.#storeFactory) return this.#publishStore({ kind: "factory", store: await this.#storeFactory() });
     const { createStore } = await import("@unblocklabs/qmd");
     this.#assertOpen();
+    // QMD may rewrite FTS inside `createStore()` (legacy repair / CJK rebuild), before `secure_delete` can be enabled.
+    const ftsFingerprint = readFtsFingerprint(this.#dbPath);
     const store = await createStore({
       dbPath: this.#dbPath,
       keepModelsWarm: this.#embeddings && this.#keepModelsWarm,
@@ -856,21 +925,28 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
         ),
       } } : {}),
     });
-    return this.#publishStore({ kind: "native", store });
+    return this.#publishStore({ kind: "native", store, ftsFingerprint });
   }
 
   /**
    * Prepares a freshly opened store and publishes it as `#store`, closing it on any failure (including a close that
-   * raced the open). Factory stores stay lightweight; only native QMD stores get secure delete and pruning.
+   * raced the open). Every store with a QMD connection gets `secure_delete`; only native QMD stores also get incremental
+   * auto-vacuum (when brand new) and pruning.
    */
   async #publishStore(
-    opened: { kind: "factory"; store: ManagerStore } | { kind: "native"; store: QMDStore },
+    opened: { kind: "factory"; store: ManagerStore } |
+      { kind: "native"; store: QMDStore; ftsFingerprint: string | null | undefined },
   ): Promise<ManagerStore> {
     const { store } = opened;
     try {
       this.#assertOpen();
-      if (opened.kind === "native") enableSecureDelete(opened.store);
       const { internal } = store as Partial<AnalysisStore>;
+      if (typeof internal?.db?.exec === "function") enableSecureDelete({ internal } as Pick<QMDStore, "internal">);
+      if (opened.kind === "native") {
+        // Owes one VACUUM if the open rewrote FTS before secure_delete, or the index predates secure provenance.
+        certifyOpenedStore(opened.store.internal.db, opened.ftsFingerprint);
+        enableIncrementalAutoVacuum(opened.store);
+      }
       if (internal) {
         ensureMemoryAnalysisSchema(internal.db);
         markStaleForAnalysisCollectionChange(internal.db, this.#indexCollections, this.#hasSkills);
@@ -901,7 +977,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     if (opened.kind === "native") {
       const native = opened.store;
       this.#cleanupRemovedDocuments = async (changedDocuments, mode = "removed", pending) => {
-        await purgeWithDebt(native, mode, changedDocuments, pending);
+        await purgeWithDebt(native, mode, changedDocuments, pending, this.#maintenance);
       };
     }
     this.#store = store;
@@ -929,7 +1005,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       `);
       prunedAnalysisInput = staleCollections.some((collection) => appearsInAnalysis.get(latestRunId, collection));
     }
-    const prunedDocuments = await pruneStaleCollections(store, staleCollections);
+    const prunedDocuments = await pruneStaleCollections(store, staleCollections, this.#maintenance);
     if (prunedDocuments > 0 && prunedAnalysisInput) this.#markAnalysisStale(store.internal.db);
   }
 
@@ -973,6 +1049,11 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   /** No store creation, watcher, indexing, or model work: only committed counters from an existing DB. */
   async committedCollectionGenerations(corpora: readonly string[]): Promise<Record<string, number> | undefined> {
     if (this.#closed || !statSync(this.#dbPath, { throwIfNoEntry: false })?.isFile()) return;
+    const db = (this.#store as Partial<AnalysisStore> | undefined)?.internal?.db as ({ inTransaction?: boolean; isTransaction?: boolean } | undefined);
+    if (db && !(db.inTransaction ?? db.isTransaction)) {
+      const current = this.currentCollectionGenerations(corpora);
+      if (current) return current;
+    }
     const { openReadOnlySnapshot } = await import("@unblocklabs/qmd");
     if (this.#closed) return;
     const collections = this.#collectionNames(corpora);
@@ -1020,7 +1101,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const store = await enqueue(() => this.#getAnalysisStore());
       const acknowledge = await enqueue(() => prepareExtractedPublication(store,
         revision === undefined ? undefined : JSON.stringify([revision, [...extraction.chatTypes].sort()]),
-        () => this.#currentExtracted(), signal, this.#embeddings));
+        () => this.#currentExtracted(), signal, this.#embeddings, this.#maintenance));
       if (!acknowledge) return;
       if (this.#embeddings) {
         await this.#ensureSemanticChunking(store, signal);
@@ -1041,7 +1122,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       // close() aborts an in-flight feed request instead of waiting out its timeout.
       const signal = this.#lifetimeSignal(callerSignal);
       return syncFleetCommons({
-        config, storePath: this.#curationPath, embed: this.#embeddings, signal,
+        config, storePath: this.#curationPath, embed: this.#embeddings, signal, maintenance: this.#maintenance,
         commit: apply => this.#serializeIndexWrites(async () => {
           const enqueue = <T>(run: () => Promise<T>) => this.#enqueue(run, "sync_fleet_commons", signal);
           const store = await enqueue(() => this.#getStore());
@@ -1407,12 +1488,24 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     let attemptedWrite = false;
     // Documents this batch actually withdrew (retracted or replaced away), as QMD reported them.
     let withdrawn = 0;
+    // Whether every document this batch wrote kept all of its prior FTS terms (strict appends, new sessions): its purge
+    // then owes only coalescable `appended` compaction. Any rewrite that may have dropped text clears it.
+    let appendOnly = true;
+    // Content hashes strict appends superseded (their orphans): the only orphans `appended` debt may defer compacting.
+    // In memory only: after a crash the next purge cannot explain them and compacts at once.
+    const explainedOrphans = new Set<string>();
     // Only a full replace can silently hard-delete residue: its footprint, measured under its write lock.
     let replaceFootprint: { before: ProjectionFootprint; after: ProjectionFootprint } | undefined;
     const purge = async () => {
-      if (analysis.internal) await purgeWithDebt(analysis as MaintenanceStore, "superseded");
+      if (analysis.internal) {
+        await purgeWithDebt(analysis as MaintenanceStore, "superseded", 0, false, { ...this.#maintenance, explainedOrphans });
+      }
+      explainedOrphans.clear();
       purged = true;
     };
+    const priorDocument = (path: string) => analysis.internal?.db.prepare(`SELECT c.doc AS doc, d.hash AS hash, d.title AS title,
+      d.active AS active FROM documents d LEFT JOIN content c ON c.hash = d.hash WHERE d.collection = ? AND d.path = ?`)
+      .get(collection, path) as { doc: unknown; hash: string; title: string; active: number } | undefined;
     return {
       path: this.#dbPath,
       commit: apply => this.#enqueue(apply, "session_sync", signal),
@@ -1434,13 +1527,14 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       mutateBatch: async (mode, apply) => {
         attemptedWrite = true;
         withdrawn = 0;
+        appendOnly = true;
         replaceFootprint = undefined;
         const db = analysis.internal?.db;
         let changedDocuments: number | undefined;
         let failed = true;
         try {
           changedDocuments = await mutateOwingPurge(db, mode, apply, count => count !== undefined &&
-            projectionPurgeMode(db!, { written: count - withdrawn, withdrawn }, replaceFootprint));
+            projectionPurgeMode({ written: count - withdrawn, withdrawn, appended: appendOnly }, replaceFootprint));
           failed = false;
           return changedDocuments;
         } finally {
@@ -1450,7 +1544,15 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       },
       generation: () => store.getCollectionGeneration(collection),
       upsert: async ({ path, content, createdAt, modifiedAt }) => {
+        const prior = priorDocument(path);
         const { changed: written } = await store.upsertDocument(collection, path, content, { createdAt, modifiedAt });
+        if (written && appendOnly) {
+          // Compare what QMD actually stored, not the input, so the check stays exact if QMD ever normalizes bodies.
+          const next = priorDocument(path);
+          appendOnly = typeof next?.doc === "string" && (prior === undefined || typeof prior.doc === "string") &&
+            keepsEveryTerm(prior as { doc: string; title: string; active: number } | undefined, { doc: next.doc, title: next.title });
+          if (appendOnly && prior && prior.hash !== next!.hash) explainedOrphans.add(prior.hash);
+        }
         return written;
       },
       retract: async (path) => {
@@ -1572,10 +1674,12 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     return abortable(result, signal);
   }
 
-  #clusterSummaryInPolicy(db: AnalysisStore["internal"]["db"], summary: MemoryClusterList["clusters"][number]): MemoryClusterList["clusters"][number] {
-    const sessions = this.#clusterSessionPolicy();
-    if (!sessions || !summary.preview) return summary;
-    const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
+  #clusterSummaryInPolicy(
+    holders: ReturnType<AnalysisStore["internal"]["db"]["prepare"]>,
+    sessions: ClusterSessionPolicy,
+    summary: MemoryClusterList["clusters"][number],
+  ): MemoryClusterList["clusters"][number] {
+    if (!summary.preview) return summary;
     const readable = holders.all<{ collection: string; path: string }>(summary.preview.hash)
       .some(row => row.collection !== sessions.collection || sessionPathAllowed(sessions, row.path));
     if (!readable) {
@@ -1589,13 +1693,18 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
   listClusters(limit?: number, offset?: number): Promise<MemoryClusterList> {
     return this.#enqueue(async () => {
       const db = (await this.#getAnalysisStore()).internal.db;
-      const list = readClusters(db, limit, offset);
-      if (!this.#sessions) return list;
-      return {
-        ...list,
-        clusters: list.clusters.map(cluster => this.#clusterSummaryInPolicy(db, cluster)),
-        ...(list.noise ? { noise: this.#clusterSummaryInPolicy(db, list.noise) } : {}),
-      };
+      this.#refreshSessionMetadata();
+      const sessions = this.#clusterSessionPolicy();
+      return readSnapshot(db, () => {
+        const list = readClusters(db, limit, offset);
+        if (!sessions) return list;
+        const holders = db.prepare("SELECT collection, path FROM documents WHERE hash = ? AND active = 1");
+        return {
+          ...list,
+          clusters: list.clusters.map(cluster => this.#clusterSummaryInPolicy(holders, sessions, cluster)),
+          ...(list.noise ? { noise: this.#clusterSummaryInPolicy(holders, sessions, list.noise) } : {}),
+        };
+      });
     }, "list_clusters");
   }
 
@@ -1682,35 +1791,97 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     });
   }
 
+  /**
+   * Hold one caller-scoped warm `cluster-read-worker` across a multi-cluster pass (e.g. Steward Crystals) instead of
+   * spawning and tearing down a fresh worker thread on every `fetchCluster` page. Scoped via `AsyncLocalStorage` and
+   * FIFO-serialized so concurrent callers (such as agent cluster tools) never collide on the leased worker.
+   */
+  async withClusterReader<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.#clusterReaderLease.getStore()) return fn();
+    const lease: {
+      reader?: ReturnType<typeof openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>>;
+      queue: Promise<unknown>;
+      closed: boolean;
+    } = { queue: Promise.resolve(), closed: false };
+    try {
+      return await this.#clusterReaderLease.run(lease, fn);
+    } finally {
+      lease.closed = true;
+      await lease.queue.catch(() => {});
+      const reader = lease.reader;
+      lease.reader = undefined;
+      if (reader) await reader.close();
+    }
+  }
+
   #applyClusterInspection(
     params: { sort?: MemoryClusterSort },
     inspected: ReturnType<typeof inspectCluster>,
   ): MemoryClusterDetail {
     const { detail, duplicates, locations } = inspected;
-    for (const location of locations) this.#getCuration().updateAnnotationLocation(location);
+    const ambiguousTasks: Parameters<CurationStore["addTask"]>[0][] = [];
     if (params.sort === "date_asc" || params.sort === "date_desc") {
       for (const member of detail.members ?? []) {
         if (member.eventTime !== null) continue;
         const safe = parseSafeVirtualPath(member.eventTimeSource, this.#sources);
         if (!safe) continue;
-        this.#getCuration().addTask({
+        ambiguousTasks.push({
           type: "ambiguous_event_time",
           corpus: safe.source.corpus,
           collection: safe.source.collection,
           path: safe.relativePath,
           reason: "cluster chronology has no reliable event time",
           contentFingerprint: member.contentFingerprint,
-          detail: "Inspect the document and relevant evidence; annotate a date only when one can be supported.",
+          detail: JSON.stringify({ from: member.startLine, to: member.endLine }),
         });
       }
     }
-    this.#addDuplicateTasks(duplicates);
+    const duplicateTasks: Parameters<CurationStore["addTask"]>[0][] = [];
+    for (const row of duplicates) {
+      const source = this.#sources.get(row.collection);
+      if (!source || source.kind === "sessions") continue;
+      duplicateTasks.push({
+        type: "exact_duplicate",
+        corpus: source.corpus,
+        collection: row.collection,
+        path: row.path,
+        reason: "exact chunk content repeats in this source document",
+        contentFingerprint: row.content_fingerprint,
+        detail: JSON.stringify({ from: row.startLine, to: row.endLine, occurrences: row.occurrence_count }),
+      });
+    }
+    if (locations.length || ambiguousTasks.length || duplicateTasks.length) {
+      const curation = this.#getCuration();
+      curation.inTransaction(() => {
+        for (const location of locations) curation.updateAnnotationLocation(location);
+        for (const task of ambiguousTasks) curation.addTask(task);
+        for (const task of duplicateTasks) curation.addTask(task);
+      });
+    }
     return detail;
   }
 
   async #readClusterOnWorker(request: ClusterRead) {
     // Always snapshot annotations via node:sqlite here; never open unblock-memory.sqlite with better-sqlite3 in the worker.
     const annotations = this.#getCuration().annotations();
+    const lease = this.#clusterReaderLease.getStore();
+    if (lease && !lease.closed) {
+      const run = async () => {
+        const active = lease.reader ??= openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>(
+          resolveWorkerSpec(new URL("./cluster-read-worker.ts", import.meta.url)),
+          { workerData: { dbPath: this.#dbPath }, tracker: this.#clusterWorkers, closeOnFence: true });
+        try {
+          return await active.request({ ...request, annotations });
+        } catch (error) {
+          if (lease.reader === active) lease.reader = undefined;
+          await active.close().catch(() => {});
+          throw error;
+        }
+      };
+      const result = lease.queue.then(run, run);
+      lease.queue = result.then(() => undefined, () => undefined);
+      return result;
+    }
     const reader = openWorkerReader<ClusterReadRequest, ReturnType<typeof inspectCluster>>(
       resolveWorkerSpec(new URL("./cluster-read-worker.ts", import.meta.url)),
       { workerData: { dbPath: this.#dbPath }, tracker: this.#clusterWorkers, closeOnFence: true });
@@ -1754,8 +1925,13 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     }
   }
 
+  recordMaintenanceTaskFailure(params: Parameters<CurationStore["recordTaskFailure"]>[0]) {
+    return this.#getCuration().recordTaskFailure(params);
+  }
+
   updateMaintenanceTask(params: {
     id: string;
+    onlyIfPending?: boolean;
     status: Exclude<MaintenanceStatus, "pending">;
     note?: string;
     annotation?: {
@@ -1772,23 +1948,6 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     this.#assertOpen();
     this.#curation ??= new CurationStore(this.#curationPath);
     return this.#curation;
-  }
-
-  #addDuplicateTasks(rows: ReturnType<typeof inspectCluster>["duplicates"]): void {
-    for (const row of rows) {
-      const source = this.#sources.get(row.collection);
-      if (!source || source.kind === "sessions") continue;
-      this.#getCuration().addTask({
-        type: "exact_duplicate",
-        corpus: source.corpus,
-        collection: row.collection,
-        path: row.path,
-        reason: "exact chunk content repeats in this source document",
-        contentFingerprint: row.content_fingerprint,
-        detail: `${row.occurrence_count} exact duplicate occurrence${row.occurrence_count === 1 ? "" : "s"}. ` +
-          "Review the source and propose cleanup only if repetition is accidental.",
-      });
-    }
   }
 
   async #getAnalysisStore(): Promise<AnalysisStore> {
@@ -1890,8 +2049,9 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       const hits = this.#vectorDbPath
         ? (await scanQueryVector(store as QMDStore, this.#vectorDbPath, query, limit, collections,
           { allowedPaths, signal: opts?.signal })).filter(hit => hit.score >= minScore)
-          .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref }) =>
-            ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref }))
+          .map(({ filepath: file, displayPath, body = "", chunkPos = 0, chunkLen = 0, score, ref, modifiedAt }) =>
+            ({ file, displayPath, body, bestChunk: body.slice(chunkPos, chunkPos + chunkLen), chunkPos, chunkLen, score, ref,
+              ...(modifiedAt ? { modifiedAt } : {}) }))
         : await store.vsearch(query, { collection: collections, limit, minScore, allowedPaths, expand: false });
       opts?.signal?.throwIfAborted();
       return this.#renderSearchHits(hits, store, opts);
@@ -2025,10 +2185,12 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
             existing.rrfScore += contribution;
             existing.topRank = Math.min(existing.topRank, rank);
             if (ref && ref.seq !== null && existing.hit.ref?.seq === null) existing.hit.ref = ref;
+            if (!existing.hit.modifiedAt && hit.modifiedAt) existing.hit.modifiedAt = hit.modifiedAt;
           } else {
             hits.set(key, {
               hit: { file: hit.file, body: hit.body, bestChunk: hit.bestChunk,
-                chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: 0, ref },
+                chunkPos: hit.bestChunkPos, chunkLen: hit.bestChunk.length, displayPath: hit.file, score: 0, ref,
+                ...(hit.modifiedAt ? { modifiedAt: hit.modifiedAt } : {}) },
               rrfScore: contribution,
               topRank: rank,
             });
@@ -2174,6 +2336,7 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
       ...(session ? { session } : {}),
       ...(corpus === "sessions" ? { [SESSION_HIT_HASH]: document.hash ?? projectionHash(document.body) } : {}),
       ...(messageTimestamp ? { messageTimestamp } : {}),
+      ...(hit.modifiedAt ? { modifiedAt: hit.modifiedAt } : {}),
       citation: `${hit.displayPath}#L${span.startLine}-L${span.endLine}`,
     };
     if (locator) {
@@ -2502,6 +2665,29 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     return this.#closePromise;
   }
 
+  /**
+   * Runs a deferred `appended` FTS optimize before the store closes. It only compacts (every term it covers is still
+   * indexed), so it is best effort and bounded by `shutdownFlushTimeoutMs`: it never fails `close()`, and one still
+   * running (or failed) stays durably owed for the next start. Resolves `false` only when it outlived the bound.
+   */
+  async #flushDeferredMaintenance(): Promise<boolean> {
+    const store = this.#store as Partial<MaintenanceStore> | undefined;
+    if (typeof store?.internal?.db?.prepare !== "function") return true;
+    const timeout = this.#maintenance.shutdownFlushTimeoutMs;
+    // Past the bound the worker stops holding the process open, and its busy wait never outlasts the bound itself.
+    const detach = new AbortController();
+    const flush = flushDeferredMaintenance(store as MaintenanceStore, this.#maintenance,
+      timeout ? { busyTimeoutMs: timeout, signal: detach.signal } : {}).then(() => true, () => true);
+    if (timeout === 0) return flush;
+    let timer: NodeJS.Timeout | undefined;
+    const bound = new Promise<boolean>(resolve => { timer = setTimeout(resolve, timeout, false); });
+    try {
+      const flushed = await Promise.race([flush, bound]);
+      if (!flushed) detach.abort();
+      return flushed;
+    } finally { clearTimeout(timer); }
+  }
+
   async #close(): Promise<void> {
     const errors: unknown[] = [];
     const cleanup = async (step: () => unknown) => {
@@ -2525,7 +2711,10 @@ export class QmdMemoryManager implements MemorySearchManagerContract {
     await Promise.all(this.#skillBatches);
     await cleanup(() => this.#retireSkillStore());
     const vectorDbPath = this.#vectorDbPath;
-    if (vectorDbPath) await cleanup(() => closeVectorReadWorker(vectorDbPath));
+    // A flush still running past its bound owns the vector-read FIFO: its fence already closed the reader.
+    const flushed = await this.#flushDeferredMaintenance();
+    if (vectorDbPath && flushed) await cleanup(() => closeVectorReadWorker(vectorDbPath));
+    else if (vectorDbPath) void closeVectorReadWorker(vectorDbPath).catch(() => undefined);
     await cleanup(() => this.#store?.close());
     this.#store = undefined;
     this.#storePromise = undefined;

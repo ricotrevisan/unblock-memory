@@ -7,7 +7,7 @@ import test, { type TestContext } from "node:test";
 import type { Worker } from "node:worker_threads";
 import { ExpectationsStore } from "../src/expectations-store.js";
 import { brightnessRecipeHash, computeBrightnessMap, computeBrightnessMapAsync, createBrightnessWorkerPool } from "../src/memory-brightness.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { grade, memoryHit, signalDatabase } from "./helpers/outcome-signals.js";
 import { writeRecallBatch, type RecallLedgerEvent } from "../src/recall-ledger.js";
 import { createWorkerTracker } from "../src/worker-threads.js";
 
@@ -70,27 +70,26 @@ test("ACT-R weights confirmed reads and delivered hits within the scoped window"
   assert.ok(all.get(old)!.normalized > all.get(unseen)!.normalized, "old > unseen after normalization");
 });
 
-test("outcome brightness uses scoped confidence-weighted outcomes, durable anchors, and explicitly linked surprise", t => {
-  const db = new DatabaseSync(":memory:");
+test("outcome brightness uses matching reads, audit signals, durable anchors and explicitly linked surprise", t => {
+  const db = signalDatabase();
   t.after(() => db.close());
-  const ledger = new OutcomeLedgerStore(db);
   const expectations = new ExpectationsStore(db);
   const helped = pathFor("helped"), hurt = pathFor("hurt"), ignored = pathFor("ignored"), anchored = pathFor("anchored");
   const surprised = pathFor("surprised"), neutral = pathFor("neutral");
-  const insert = ledger.db.prepare(`INSERT INTO memory_outcomes
-    (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-    VALUES (?,?,?,?,?,?,'turn','{}',?)`);
-  let index = 0;
-  const outcome = (path: string, verdict: string, confidence: number, at = nowMs, agent = agentId, kind = "memory_hit") =>
-    insert.run(String(++index), agent, kind, path, verdict, confidence, at);
-  outcome(helped, "helped", 0.8, nowMs - 30 * day);
-  for (let count = 0; count < 3; count++) {
-    outcome(hurt, "hurt", 1);
-    outcome(ignored, "ignored", 1);
+  memoryHit(db, "old", helped, nowMs - 30 * day, true);
+  for (let i = 0; i < 3; i++) {
+    memoryHit(db, "bad"+i, hurt, nowMs, false);
+    grade(db, "bad"+i, nowMs);
+    memoryHit(db, "unread"+i, ignored, nowMs, false);
   }
-  outcome(neutral, "helped", 1, nowMs - 120 * day);
-  outcome(neutral, "helped", 1, nowMs, "other");
-  outcome(neutral, "helped", 1, nowMs, agentId, "skill");
+  memoryHit(db, "expired", neutral, nowMs - 120 * day, true);
+  memoryHit(db, "other", neutral, nowMs, true, "other");
+  memoryHit(db, "read-ack", "read-ack", nowMs, true);
+  memoryHit(db, "ack", "ack", nowMs, false);
+  for (const id of ["ack","read-ack"]) grade(db,id,nowMs,id,"success");
+  const scoresWithoutAudit = computeBrightnessMap(db, { agentId, recipe: "outcome_v1", nowMs, subjects: [hurt,"read-ack"] });
+  assert.equal(scoresWithoutAudit.get(hurt)?.score,0);
+  assert.equal(scoresWithoutAudit.get("read-ack")?.score,0.8);
   db.exec("CREATE TABLE core_memories (agent_id TEXT, source_path TEXT, corpus TEXT) STRICT");
   const anchor = db.prepare("INSERT INTO core_memories VALUES (?,?,'memory')");
   anchor.run(agentId, anchored);
@@ -108,8 +107,8 @@ test("outcome brightness uses scoped confidence-weighted outcomes, durable ancho
     assert.equal(expectations.resolveExpectation({ id: expectation.id, agentId, status: "wrong", surpriseScore, resolvedAtMs: nowMs }), true);
   }
   const scores = computeBrightnessMap(db, { agentId, recipe: "outcome_v1", nowMs,
-    subjects: [helped, hurt, ignored, anchored, surprised, neutral] });
-  const expected = new Map([[helped, [0.8 * Math.exp(-1), 1]], [hurt, [-4.5, 3]], [ignored, [-0.36, 3]],
+    responseCohort: "current", subjects: [helped, hurt, ignored, anchored, surprised, neutral,"ack","read-ack"] });
+  const expected = new Map([[helped, [0.8 * Math.exp(-1), 1]], [hurt, [-4.05, 3]], [ignored, [0, 0]], ["ack",[0.8,1]], ["read-ack",[0.95,1]],
     [anchored, [0.35, 1]], [surprised, [0.28, 1]], [neutral, [0, 0]]] as const);
   for (const [subject, [score, samples]] of expected) {
     const actual = scores.get(subject)!;
@@ -120,9 +119,8 @@ test("outcome brightness uses scoped confidence-weighted outcomes, durable ancho
 });
 
 test("Flashbulb brightness retains both joyful and sad memories longer without rewarding hurt", t => {
-  const db = new DatabaseSync(":memory:");
+  const db = signalDatabase();
   t.after(() => db.close());
-  new OutcomeLedgerStore(db);
   const joyful = "qmd://sessions/slack/channel/2026-10-28--graduation.md";
   const sad = "qmd://sessions/slack/channel/2026-10-28--major-loss.md";
   const mundane = pathFor("ordinary");
@@ -130,30 +128,28 @@ test("Flashbulb brightness retains both joyful and sad memories longer without r
   db.exec(`CREATE TABLE inside_out (session_id TEXT, intensity REAL, joy REAL, sadness REAL, error TEXT) STRICT;
     INSERT INTO inside_out VALUES ('graduation', 2.4, 0.2, NULL, NULL), ('major-loss', NULL, NULL, 1, NULL),
       ('failed-recall', NULL, NULL, 1, NULL), ('ordinary', 3, 1, NULL, 'failed');`);
-  const insert = db.prepare(`INSERT INTO memory_outcomes
-    (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-    VALUES (?,?,'memory_hit',?,?,1,'turn','{}',?)`);
   const subjects = [joyful, sad, mundane, hurt];
-  for (const [i, path] of subjects.entries()) insert.run(`help-${i}`, agentId, path, "helped", nowMs);
-  insert.run("hurt", agentId, hurt, "hurt", nowMs);
+  for (const [i, path] of subjects.entries()) memoryHit(db, "help-"+i,path,nowMs,true);
+  memoryHit(db,"hurt",hurt,nowMs,false);
+  grade(db,"hurt",nowMs);
   db.exec("PRAGMA query_only=ON");
 
-  const options = { agentId, recipe: "emotion_v1" as const, subjects, nowMs };
+  const options = { agentId, recipe: "emotion_v1" as const, responseCohort: "current", subjects, nowMs };
   const recent = computeBrightnessMap(db, options);
   const later = computeBrightnessMap(db, { ...options, nowMs: nowMs + 60 * day });
   const near = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 1e-12, `${actual} != ${expected}`);
   // The unified salience reader discounts legacy (NULL-intensity) grades by its default legacyConfidence 0.85.
   const legacySad = 0.85;
   for (const [path, decayDays, bonus] of [[joyful, 102, 0.28], [sad, 30 * (1 + legacySad * 3), 0.35 * legacySad]] as const) {
-    near(recent.get(path)!.score, 1 + bonus);
-    near(later.get(path)!.score, Math.exp(-60 / decayDays) + bonus);
+    near(recent.get(path)!.score, 0.8 + bonus);
+    near(later.get(path)!.score, 0.8 * Math.exp(-60 / decayDays) + bonus);
     near(recent.get(path)!.emotionSalience!, bonus / 0.35);
     near(recent.get(path)!.emotionBonus!, bonus);
-    near(later.get(path)!.emotionBonus!, Math.exp(-60 / decayDays) - Math.exp(-60 / 30) + bonus);
+    near(later.get(path)!.emotionBonus!, 0.8 * Math.exp(-60 / decayDays) - 0.8 * Math.exp(-60 / 30) + bonus);
     assert.ok(recent.get(path)!.score - later.get(path)!.score < recent.get(mundane)!.score - later.get(mundane)!.score);
     assert.ok(later.get(path)!.normalized > later.get(mundane)!.normalized);
   }
-  near(later.get(mundane)!.score, Math.exp(-60 / 30));
+  near(later.get(mundane)!.score, 0.8 * Math.exp(-60 / 30));
   assert.equal(later.get(mundane)!.emotionSalience, undefined);
   assert.equal(later.get(mundane)!.emotionBonus, undefined);
   assert.ok(recent.get(hurt)!.score < 0);
@@ -162,7 +158,7 @@ test("Flashbulb brightness retains both joyful and sad memories longer without r
   assert.equal(prior.get(hurt)!.emotionBonus, undefined);
   near(later.get(hurt)!.emotionBonus!, later.get(hurt)!.score - prior.get(hurt)!.score);
   const tuned = computeBrightnessMap(db, { ...options, nowMs: nowMs + 60 * day, emotionDecayStretch: 1, emotionMaxBonus: 0 });
-  near(tuned.get(sad)!.score, Math.exp(-60 / (30 * (1 + legacySad))));
+  near(tuned.get(sad)!.score, 0.8 * Math.exp(-60 / (30 * (1 + legacySad))));
 });
 
 test("Flashbulb takes the strongest grounded day or legacy session score and tolerates either missing source", t => {
@@ -331,4 +327,42 @@ test("brightness pool resumes live lookups after close() followed by start()", a
   assert.deepEqual(await pool.lookup(path, options), expected);
   await pool.close();
   assert.equal(tracker.size, 0);
+});
+
+test("10k raw hits and audit rows: batch finalist lookup p95", t => {
+  using db = signalDatabase();
+  grade(db,"seed",nowMs,"seed","success");
+  db.exec("BEGIN");
+  for (let i = 0; i < 10_000; i++) memoryHit(db,"r"+i,"p"+i,nowMs,true);
+  db.exec(`INSERT INTO response_results(cohort,id,session_id,input_hash,episode_at,active,status,assessed_at,result)
+    SELECT 'current',run_id,session_id,'hash',created_at_ms,1,'ok',created_at_ms,(SELECT result FROM response_results WHERE id='seed')
+    FROM recall_queries; COMMIT; PRAGMA query_only=ON`);
+  const times: number[] = [];
+  const subjects = Array.from({ length: 12 }, (_, i) => "p" + (i * 761));
+  for (let i = 0; i < 25; i++) {
+    const start = performance.now();
+    const scores = computeBrightnessMap(db, { agentId, recipe: "outcome_v1", nowMs, subjects, responseCohort: "current" });
+    times.push(performance.now() - start);
+    for (const path of subjects) assert.equal(scores.get(path)?.score,0.95);
+  }
+  const p95 = times.sort((a,b) => a-b)[Math.ceil(times.length * 0.95)-1]!;
+  t.diagnostic(`10k-row brightness p95 ${p95.toFixed(2)} ms`);
+  assert.ok(p95 < 100, `p95 ${p95} ms`);
+});
+
+test("10k hits and reads on one path and session with and without read run IDs", t => {
+  using db = signalDatabase();
+  db.exec("BEGIN");
+  for (let i = 0; i < 10_000; i++) memoryHit(db, "run-" + i, "hot", nowMs - i * 1000, true);
+  db.exec(`UPDATE recall_queries SET session_id='shared';
+    UPDATE recall_reads SET session_id='shared'; COMMIT`);
+  for (const hasRun of [true, false]) {
+    if (!hasRun) db.exec("UPDATE recall_reads SET run_id=NULL");
+    const start = performance.now();
+    const score = computeBrightnessMap(db, { agentId, recipe: "outcome_v1", nowMs, subjects: ["hot"] }).get("hot");
+    const elapsed = performance.now() - start;
+    t.diagnostic(`10k concentrated Brightness ${hasRun ? "with" : "without"} read runId: ${elapsed.toFixed(2)} ms`);
+    assert.equal(score?.samples, 10_000);
+    assert.ok(elapsed < 1500, `concentrated lookup took ${elapsed} ms`);
+  }
 });

@@ -6,6 +6,17 @@ export type DecisionAccess = {
     model?: string;
     timeoutMs?: number;
 };
+export type ExtractionAccess = {
+    apiKey?: string;
+    /** Resolved extraction endpoint; `null` marks an unresolvable custom gate endpoint, `undefined` inherits from gate/default. */
+    endpoint?: string | null;
+    model?: string;
+    /**
+     * Explicit per-request extraction timeout. When provided on `extraction`, overrides the default
+     * `extractTimeoutMs` stage cap and expands extraction's planning deadline (still bounded by the turn `signal`).
+     */
+    timeoutMs?: number;
+};
 type Grounding = {
     returnedCount: number;
     matchedCount: number;
@@ -35,7 +46,7 @@ export type RecallPlan = {
         cause: unknown;
     };
     extractionFallback?: {
-        reason: "error" | "no_grounded_topics";
+        reason: "error" | "no_grounded_topics" | "missing_key";
         cause?: unknown;
     };
     grounding?: Grounding;
@@ -78,6 +89,8 @@ export declare function recallGate(params: DecisionAccess & {
  * a passing (or failed-open) gate awaits it. Fails open to deterministic queries; rethrows only turn cancellation.
  */
 export declare function planRecall(params: DecisionAccess & {
+    /** Optional separate extraction model/endpoint/key; defaults to the gate's access when omitted. */
+    extraction?: ExtractionAccess;
     conversation: QueryConversation;
     asOf: string;
     corpora: readonly string[];

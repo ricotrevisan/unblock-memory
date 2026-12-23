@@ -147,6 +147,9 @@
   "people": {
     "defaultWhispererMaxChars": 1200,
     "defaultTodosMaxOpen": 1000,
+    "todosAutoResolve": true,
+    "todosIncompleteIdentityExpireMinutes": 10080,
+    "todosSoftDeleteReviewExpireMinutes": 10080,
     "backgroundMaxWords": 70,
     "primerExcerptChars": 6000,
     "primerBatchSize": 4,
@@ -159,6 +162,8 @@
     "slackApiUrl": "https://slack.com/api/users.list",
     "slackTimeoutMs": 30000,
     "slackMaxEntriesPerRun": 200,
+    "slackAutoSyncIntervalMinutes": 1440,
+    "slackAutoSyncMaxEntriesPerRun": 0,
     "slackTokenMaxChars": 10000,
     "slackIdMaxChars": 200,
     "slackHandleMaxChars": 200,
@@ -169,7 +174,8 @@
     "learningReconcileRetryMs": 60000,
     "learningStartupRetryLimit": 8,
     "learningNightlyTimeoutSec": 2700,
-    "learningWeeklyTimeoutSec": 3600
+    "learningWeeklyTimeoutSec": 3600,
+    "primerCacheMaxRows": 2000
   },
   "responseAudit": {
     "deadlineMs": 120000,
@@ -194,7 +200,8 @@
     "defaultMaxEpisodes": 20,
     "maxSessionsPerPass": 0,
     "defaultIntervalMinutes": 60,
-    "episodeConcurrency": 1
+    "episodeConcurrency": 1,
+    "reviewRefreshLimit": 1000
   },
   "insideOut": {
     "retryFloorMs": 3600000,
@@ -215,11 +222,19 @@
     "readerBusyTimeoutMs": 1000,
     "watchDebounceMs": 250,
     "watchRetryMs": 1000,
-    "flushReserveTokensFloor": 20000
+    "flushReserveTokensFloor": 20000,
+    "readerCacheMaxEntries": 64
   },
   "manager": {
     "watchRetries": 1,
     "maxDuplicateGroups": 10
+  },
+  "qmdMaintenance": {
+    "supersededOptimizeIntervalMs": 600000,
+    "vacuumMinFreelistRatio": 0.25,
+    "vacuumCooldownMs": 86400000,
+    "incrementalVacuumPages": 256,
+    "shutdownFlushTimeoutMs": 5000
   },
   "analysis": {
     "memberExcerptMaxBytes": 2000,
@@ -238,7 +253,11 @@
   },
   "steward": {
     "maxActiveBackground": 1,
+    "maxPassMinutes": 0,
     "overnightDailyLogMaxSources": 3,
+    "outcomeMatchWindowMs": 1800000,
+    "overnightIncludeResponseExcerpts": false,
+    "overnightMaxExcerptChars": 1200,
     "outcomePublicationChunkSize": 200,
     "leaseMs": 300000,
     "shutdownGraceMs": 5000,
@@ -246,6 +265,7 @@
     "provider": {
       "stream": true,
       "maxTransientRetries": 2,
+      "maxConsecutiveFailures": 2,
       "retryBaseMs": 100,
       "maxSchemaRetries": 1,
       "maxResponseBytes": 16777216
@@ -273,7 +293,8 @@
     "leaseMs": 120000,
     "heartbeatMs": 20000,
     "maxConcurrentWorkers": 2,
-    "maxWakeDeferralMs": 30000
+    "maxWakeDeferralMs": 30000,
+    "unchangedBatchSize": 256
   },
   "startup": {
     "jitterMaxMs": 15000

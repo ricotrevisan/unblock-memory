@@ -88,11 +88,13 @@ export class ResponseReviews {
   }
   refresh(cohort: string, since: number) {
     const refresh = () => {
+      const limit = DEFAULTS.responseAudit.reviewRefreshLimit || -1;
+      // `+r.id` lets SQLite use `response_results_time(cohort, episode_at)` instead of walking all historical PK rows.
       const rows = this.db.prepare(`SELECT r.id,r.input_hash,r.result FROM response_results r
         LEFT JOIN response_review_versions v ON v.cohort=r.cohort AND v.episode_id=r.id
         WHERE r.cohort=? AND r.active=1 AND r.status='ok' AND r.episode_at>=?
-        AND (v.policy IS NULL OR v.policy!=? OR v.input_hash!=r.input_hash) ORDER BY r.id LIMIT 1000`)
-        .all(cohort, since, RESPONSE_REVIEW_POLICY);
+        AND (v.policy IS NULL OR v.policy!=? OR v.input_hash!=r.input_hash) ORDER BY +r.id LIMIT ?`)
+        .all(cohort, since, RESPONSE_REVIEW_POLICY, limit);
       for (const row of rows) this.sync(cohort, String(row.id), String(row.input_hash), JSON.parse(String(row.result)) as ResponseResult, Date.now());
       return rows.length;
     };

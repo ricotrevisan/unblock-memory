@@ -1202,6 +1202,32 @@ test("headless skipSave never saves or supersedes an observation and reports the
   assert.equal(store.getDerivedObservation(prior.id)!.status, "fresh", "the prior conclusion is NOT superseded before the caller commits");
 });
 
+test("headless skipSave shares admission but performs no durable job bookkeeping", async t => {
+  t.after(() => cancelAllDeepThoughtJobs());
+  const store = storeFixture(t).open();
+  const writes = [t.mock.method(store, "upsertJob"), t.mock.method(store, "markInterruptedJobs"), t.mock.method(store, "pruneExpiredJobs")];
+  const { runtime } = fakeRuntime();
+  let begin!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  const inner = scriptedRunner(GROUNDED);
+  const runner: RunRunner = { async run<T>(request: StewardRunRequest<T>): Promise<StewardRunResult<T>> {
+    begin();
+    await resume;
+    return inner.runner.run<T>(request);
+  } };
+  const background = deps(runtime, runner, { config: { ...CONFIG, maxConcurrent: 1 }, store, getCollectionGenerations: () => ({ memory: 1 }) });
+  const request = { cfg: {} as OpenClawConfig, agentId: "main", question: "When did the launch move?", audienceKey: "workspace", skipSave: true };
+  const first = runDeepThoughtInvestigation(background, request);
+  await started;
+  try { assert.equal((await runDeepThoughtInvestigation(background, request)).status, "busy"); }
+  finally { release(); }
+  assert.equal((await first).status, "complete");
+  assert.deepEqual(writes.map(call => call.mock.callCount()), [0, 0, 0]);
+  assert.equal((await runDeepThoughtInvestigation(background, { ...request, skipSave: false })).status, "complete");
+  assert.ok(writes.every(call => call.mock.callCount() > 0), "a durable run still recovers, prunes and persists");
+});
+
 test("a cached answer stops being served the moment the sessions.chatTypes policy fingerprint narrows", async t => {
   t.mock.method(globalThis, "fetch", async () => { throw new Error("no network in tests"); });
   const store = storeFixture(t).open();

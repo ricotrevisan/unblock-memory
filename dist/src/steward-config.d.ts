@@ -1,7 +1,9 @@
 import type { ChatType, DecisionModelPluginConfig } from "./config.js";
 import { type HostDecisionCredential } from "./decision-client.js";
 import type { ExpectationChatType } from "./expectations-store.js";
+import { MAINTENANCE_DEFAULTS } from "./steward-maintenance.js";
 import { SKILLS_DEFAULTS } from "./steward-skills.js";
+import { type SkillProposalKind } from "./skill-proposals-store.js";
 declare const efforts: readonly ["off", "minimal", "low", "medium", "high", "xhigh"];
 declare const peopleModes: readonly ["publish", "shadow"];
 declare const confidences: readonly ["high", "medium", "low"];
@@ -79,8 +81,14 @@ type StewardCaptainsLogConfig = {
     maxExistingLogChars: number;
     /** Model timeout in ms (`0` = unlimited). */
     timeoutMs: number;
-    /** Chat types excluded from workspace `memory/YYYY-MM-DD.md` distillation (default: `["direct"]`). */
+    /** Chat types excluded from Captain's Log distillation (default: `["direct"]`). */
     excludeChatTypes: ChatType[];
+    /**
+     * Audience chat types written to the shared workspace `memory/YYYY-MM-DD.md` file (default: `["workspace", "channel"]`;
+     * add `"group"` / `"direct"` on a 1:1 personal assistant to opt in). Entries outside this list still persist in the
+     * private `captains_log_entries` ledger under their strict `audience_key`.
+     */
+    dailyLogChatTypes: ExpectationChatType[];
     /** Cue emotionally salient human messages (Inside Out grades) to Steward and rank salient entries behind blockers. */
     includeEmotionalSalience: boolean;
     /** 0..1 salience score at which a graded message is cued as high-salience. */
@@ -90,7 +98,7 @@ type StewardCaptainsLogConfig = {
     /** 0..3 absolute intensity below which a person-relative spike never counts (a rare-but-trivial blip stays quiet). */
     minRelativeIntensity: number;
 };
-/** Deterministic (no model call) outcome scoring of memory hits, skills and person whispers into `memory_outcomes`. */
+/** @deprecated Accepted for rolling upgrades only. No settings in this section affect runtime. */
 type StewardOutcomeLedgerConfig = {
     enabled: boolean;
     intervalMinutes: number;
@@ -107,59 +115,41 @@ type StewardOutcomeLedgerConfig = {
     lateEvidenceRescanMs?: number;
 };
 /**
- * The Expectations pass (6th primitive). Deterministic Captain's Log blocker + people todo ingestion always runs, with
- * no model; session extraction and the due/resolution sweep additionally need the Steward runner.
+ * The Expectations pass (6th primitive). Deterministic people-todo sync and source-agnostic TTL expiry always run with
+ * no model; unified per-audience session extraction + judgment additionally needs the Steward runner.
  */
 type StewardExpectationsConfig = {
     enabled: boolean;
     intervalMinutes: number;
     /** Session window per run (`0` = all history). */
     lookbackMinutes: number;
-    /** Sweep open expectations due within this many minutes (overdue ones always qualify). */
+    /** Lead window stored in `triggerSpec.dueLeadMs` for due-soon expectation whispers. */
     dueLeadMinutes: number;
-    /** Sweep open expectations older than this, due date or not. */
-    sweepAfterMinutes: number;
     /** Maximum eligible sessions read per run (`0` = unlimited). */
     maxSessionsPerRun: number;
     /** Character budget per session transcript excerpt (`0` = unlimited). */
     maxCharsPerSession: number;
-    /** Open expectations judged per sweep (`0` = unlimited). */
-    maxSweepItems: number;
-    /** Open expectations judged per sweep model call (`0` = unlimited). */
-    sweepBatchSize: number;
-    /** Character budget of session evidence per sweep model call (`0` = unlimited). */
-    maxSweepEvidenceChars: number;
     /** Per model call timeout in ms (`0` = unlimited). */
     timeoutMs: number;
-    /** Chat types excluded from session extraction (default: `["direct"]`). Opted-in DMs stay in strict per-person audiences. */
+    /** Chat types excluded from session extraction/judgment (default: `["direct"]`). Opted-in DMs stay in strict per-person audiences. */
     excludeChatTypes: ChatType[];
-    /** Model-backed extraction of commitments/predictions/blockers/decision outcomes from sessions. */
+    /** Model-backed unified extraction and judgment of commitments/predictions/blockers/decision outcomes from sessions. */
     extract: boolean;
-    /**
-     * Session chat types whose conversations are evidence for sweeping `workspace` expectations (default `["channel"]`;
-     * a 1:1 assistant can add `"group"` / `"direct"`; `[]` = none).
-     */
-    workspaceSweepChatTypes: ChatType[];
-    /** Model-backed due/resolution sweep of open expectations. */
-    sweep: boolean;
-    /** Auto-expire mirrored Captain's Log blockers not re-captured within this many minutes (default 4320 = 72h; `0` = never). */
+    /** Auto-expire open non-manual blockers without fresh evidence within this many minutes (default 4320 = 72h; `0` = never). */
     blockerAutoExpireMinutes: number;
-    /**
-     * After each Captain's Log append, check open expectations in the exact same audience, filtered by
-     * `captainsLogResolveChatTypes`, with batched d1.2 `choice` calls (needs `decisionModel.enabled`).
-     */
-    captainsLogDecisionResolve: boolean;
-    /** Expectation chat types checked after Captain's Log (default: `["workspace", "channel"]`; add `"group"` / `"direct"` to opt in). */
-    captainsLogResolveChatTypes: ExpectationChatType[];
-    /** Minimum probability of the chosen `resolved` / `broken` option before it is applied (`0..1`). */
-    captainsLogResolveMinConfidence: number;
+    /** Auto-expire open undated non-blocker expectations without fresh evidence within this many minutes (default 20160 = 14d; `0` = never). */
+    undatedExpireMinutes: number;
+    /** Auto-expire open overdue expectations after `dueAt` and last evidence are both older than this many minutes (default 10080 = 7d; `0` = never). */
+    overdueGraceMinutes: number;
+    /** Expectation chat types eligible for d1.2 Signal Bus verification (default: `["workspace", "channel"]`; add `"group"` / `"direct"` to opt in). */
+    decisionResolveChatTypes: ExpectationChatType[];
+    /** Minimum probability of the chosen `resolved` / `broken` option before d1.2 Signal Bus verification applies it (`0..1`). */
+    decisionResolveMinConfidence: number;
     /** d1.2 request timeout in ms (`0` = no plugin-side limit; the decisions SDK still caps a request at 60 s). */
-    captainsLogResolveTimeoutMs: number;
-    /** Open expectations per d1.2 verdict call (Captain's Log and Signal Bus checks; `0` = all in one call). */
+    decisionResolveTimeoutMs: number;
+    /** Open expectations per d1.2 verdict call (OODA Signal Bus checks; `0` = all in one call). */
     decisionBatchSize: number;
-    /** Sweep evidence re-verification rounds before changed audiences are held (`0` = until stable). */
-    maxVerifyAttempts: number;
-    /** Mirror the agent's own blockers/commitments into expectations (OpenClaw default `true`; OODA default `false`: objectives own them). */
+    /** Track the agent's own commitments/blockers in expectations (OpenClaw default `true`; OODA default `false`: objectives own them). */
     mirrorSelfWork: boolean;
     /** Under OODA with `host.signals`: verify open expectations against Signal Bus signals and emit `expectation.resolved`. */
     signalBridge: boolean;
@@ -213,6 +203,8 @@ type StewardOvernightConfig = {
     quietHoursEndHour?: number;
     voltaireEnabled: boolean;
     postmortemsEnabled: boolean;
+    includeResponseExcerpts: boolean;
+    maxExcerptChars: number;
     preAnswerEnabled: boolean;
     /** Recall history window (`0` = unlimited). */
     lookbackDays: number;
@@ -242,19 +234,27 @@ type StewardOvernightConfig = {
     dailyLogCorpora: string[];
     /** Distinct citation sources listed per daily-log note (`0` = unlimited). */
     dailyLogMaxSources: number;
+    /** Minimum minutes before re-investigating an observation when corpus generations advance (`0` = unlimited). */
+    minReinvestigateMinutes: number;
     /** Per model call and per investigation timeout in ms (`0` = unlimited). */
     timeoutMs: number;
 };
 /**
  * Self-writing skills (`steward-skills.ts`): replay-validated description updates, grounded pitfall patches and
- * crystal-mined new skills, all written as `pending` rows in `skill_proposals`. Review-only: the Steward never writes a
- * live `SKILL.md`; only `memory-steward skill-apply` does, on an operator-approved proposal. Every field mirrors
- * `SKILLS_DEFAULTS`; `0` = unlimited for caps, budgets and timeouts.
+ * crystal-mined new skills, with optional zero-human-review background auto-apply (capturing `base_content` rollback
+ * snapshots before writing any live `SKILL.md`). Every field mirrors `SKILLS_DEFAULTS`; `0` = unlimited for caps,
+ * budgets and timeouts.
  */
 type StewardSkillsConfig = {
     enabled: boolean;
 } & {
-    -readonly [K in keyof typeof SKILLS_DEFAULTS]: (typeof SKILLS_DEFAULTS)[K] extends readonly string[] ? string[] : (typeof SKILLS_DEFAULTS)[K] extends boolean ? boolean : number;
+    -readonly [K in keyof typeof SKILLS_DEFAULTS]: K extends "autoApplyKinds" ? SkillProposalKind[] : (typeof SKILLS_DEFAULTS)[K] extends readonly string[] ? string[] : (typeof SKILLS_DEFAULTS)[K] extends boolean ? boolean : number;
+};
+/** Autonomous background consumer for `maintenance_tasks` + incremental `quality_audit` (`steward-maintenance.ts`). */
+type StewardMaintenanceConfig = {
+    enabled: boolean;
+} & {
+    -readonly [K in keyof typeof MAINTENANCE_DEFAULTS]: (typeof MAINTENANCE_DEFAULTS)[K] extends boolean ? boolean : number;
 };
 export type StewardConfig = {
     enabled: boolean;
@@ -264,6 +264,8 @@ export type StewardConfig = {
     apiKey?: string;
     apiKeyFile?: string;
     maxActiveBackground: number;
+    /** Cooperative wall-clock budget per background pass in minutes (`0` = unlimited). Checked between audience calls. */
+    maxPassMinutes: number;
     shutdownGraceMs: number;
     work: {
         maxStrikes: number;
@@ -271,6 +273,7 @@ export type StewardConfig = {
     provider: {
         stream: boolean;
         maxTransientRetries: number;
+        maxConsecutiveFailures: number;
         retryBaseMs: number;
         maxSchemaRetries: number;
         maxResponseBytes: number;
@@ -283,6 +286,7 @@ export type StewardConfig = {
     crystals: StewardCrystalsConfig;
     overnight: StewardOvernightConfig;
     skills: StewardSkillsConfig;
+    maintenance: StewardMaintenanceConfig;
 };
 export declare function resolveStewardConfig(value: unknown): StewardConfig;
 /**

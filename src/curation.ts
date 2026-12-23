@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { immediateTransaction, openMemoryDatabase } from "./memory-database.js";
+import { immediateTransaction, inTransaction, openMemoryDatabase } from "./memory-database.js";
 import type { QualityJudgment } from "./decision-ranking.js";
 
 const TEMPORAL_BASES = ["path", "frontmatter", "session", "agent_verified"] as const;
@@ -36,6 +36,7 @@ export type MaintenanceTask = {
   contentFingerprint: string;
   detail: string | null;
   resolutionNote: string | null;
+  failedAttempts: number;
   status: MaintenanceStatus;
   createdAt: string;
   updatedAt: string;
@@ -65,6 +66,7 @@ type TaskRow = {
   content_fingerprint: string;
   detail: string | null;
   resolution_note: string | null;
+  failed_attempts: number;
   status: MaintenanceStatus;
   created_at: string;
   updated_at: string;
@@ -104,6 +106,7 @@ function task(row: TaskRow): MaintenanceTask {
     contentFingerprint: row.content_fingerprint,
     detail: row.detail,
     resolutionNote: row.resolution_note,
+    failedAttempts: row.failed_attempts,
     status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -178,6 +181,13 @@ export class CurationStore {
         DROP TABLE maintenance_tasks;
         ALTER TABLE maintenance_tasks_quality RENAME TO maintenance_tasks;`);
     }
+    const columns = new Set(this.#db.prepare("PRAGMA table_info(maintenance_tasks)").all().map(row => row.name));
+    if (!columns.has("failed_attempts")) {
+      this.#db.exec("ALTER TABLE maintenance_tasks ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.has("failure_input_revision")) {
+      this.#db.exec("ALTER TABLE maintenance_tasks ADD COLUMN failure_input_revision TEXT");
+    }
     this.#db.exec(`
       CREATE INDEX IF NOT EXISTS maintenance_tasks_status_created
         ON maintenance_tasks(status, created_at);
@@ -196,6 +206,10 @@ export class CurationStore {
   cacheQualityJudgment(key: string, judgment: QualityJudgment): void {
     this.#db.prepare("INSERT OR REPLACE INTO quality_judgments(cache_key, noise, evidence) VALUES (?, ?, ?)")
       .run(key, judgment.noise, judgment.evidence);
+  }
+
+  inTransaction<T>(fn: () => T): T {
+    return inTransaction(this.#db, fn);
   }
 
   annotations(): TemporalAnnotation[] {
@@ -257,12 +271,37 @@ export class CurationStore {
       ORDER BY CASE WHEN type = 'quality_review' AND json_valid(detail) THEN
         CASE WHEN json_extract(detail, '$.evidence') >= 0.8 AND
           (json_extract(detail, '$.noise') >= 0.8 OR reason = 'possible_double_encoded_message') THEN 0 ELSE 1 END
-        ELSE 1 END, created_at, id
+        ELSE 1 END, failed_attempts ASC, created_at, id
       LIMIT ? OFFSET ?
     `).all(status, limit, offset).map((row) => task(row as TaskRow));
   }
 
+  recordTaskFailure(params: {
+    id: string;
+    inputRevision: string;
+    maxAttempts: number;
+    note: string;
+  }): { failedAttempts: number; deferred: boolean } | undefined {
+    return immediateTransaction(this.#db, () => {
+      const row = this.#db.prepare(`
+        SELECT failed_attempts, failure_input_revision FROM maintenance_tasks WHERE id = ? AND status = 'pending'
+      `).get(params.id);
+      if (!row) return undefined;
+      const failedAttempts = row.failure_input_revision === params.inputRevision ? Number(row.failed_attempts) + 1 : 1;
+      const deferred = params.maxAttempts > 0 && failedAttempts >= params.maxAttempts;
+      const note = deferred ? `auto-deferred after ${failedAttempts} deterministic model failures: ${params.note}` : null;
+      this.#db.prepare(`
+        UPDATE maintenance_tasks
+        SET failed_attempts = ?, failure_input_revision = ?, status = ?,
+            resolution_note = COALESCE(?, resolution_note), updated_at = ?
+        WHERE id = ? AND status = 'pending'
+      `).run(failedAttempts, params.inputRevision, deferred ? "deferred" : "pending", note, new Date().toISOString(), params.id);
+      return { failedAttempts, deferred };
+    });
+  }
+
   updateTask(params: {
+    onlyIfPending?: boolean;
     id: string;
     status: Exclude<MaintenanceStatus, "pending">;
     note?: string;
@@ -271,9 +310,7 @@ export class CurationStore {
     return immediateTransaction(this.#db, () => {
       const row = this.#db.prepare("SELECT * FROM maintenance_tasks WHERE id = ?")
         .get(params.id) as TaskRow | undefined;
-      if (!row) {
-        return undefined;
-      }
+      if (!row || (params.onlyIfPending && row.status !== "pending")) return undefined;
       const now = new Date().toISOString();
       if (row.type === "quality_review" && params.status === "resolved" && !params.note?.trim()) {
         throw new Error("resolving a quality review requires a note describing source/index verification");

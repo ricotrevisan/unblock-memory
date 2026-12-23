@@ -131,6 +131,7 @@ export type SkillRoutingRecord = SkillEventContext & {
     mode: "direct" | "search" | "fallback";
     candidateCount: number;
     emitted: readonly string[];
+    fresh?: readonly string[];
     scores: readonly {
         path: string;
         name: string;

@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { isSqliteBusy } from "./sqlite-busy.js";
 export { isSqliteBusy };
+export declare const HEARTBEAT_BUSY_TIMEOUT_MS = 100;
 export type WorkMode = "run" | "item";
 export type WorkStatus = "pending" | "running" | "staged" | "completed" | "quarantined";
 export type WorkClaim = {
@@ -83,7 +84,9 @@ export declare class WorkStore {
         ignoreDueAt?: boolean;
         expectedInputRevision?: string;
         expectedRecipeHash?: string;
-    }): WorkClaim | undefined;
+    }): (WorkClaim & {
+        readonly strikes: number;
+    }) | undefined;
     /** Extend a live lease. Fenced by `attempt` only: a clock jump past `lease_until` never fails a healthy renew. */
     renew(claim: WorkClaim, leaseMs: number, now?: number, options?: {
         busyTimeoutMs?: number;
@@ -107,10 +110,12 @@ export declare class WorkStore {
         preserveDueAt?: boolean;
         usageJson?: string | null;
         keepArtifact?: boolean;
+        strikes?: number;
         now?: number;
     }, domainFn: (db: DatabaseSync) => T): T;
     /**
-     * Release a failed attempt. `addStrike: false` (default) is graceful/transient: requeue with 0 strikes.
+     * Release a failed attempt. `addStrike: false` (default) is graceful/transient: requeue without adding a strike
+     * (preserving any prior strikes so alternating transient/deterministic errors still accumulate toward quarantine).
      * `addStrike: true` marks a deterministic bad item; `mode='item'` rows quarantine at `maxStrikes`.
      */
     fail(claim: WorkClaim, options: {
@@ -132,6 +137,8 @@ export declare class WorkStore {
     requeue(kind: string, scope: string, dueAt?: number, now?: number): boolean;
     get(kind: string, scope: string): WorkItem | undefined;
     list(kind?: string): WorkItem[];
+    /** Indexed range scan over PK `(kind, scope)` for scopes sharing `prefix` (no LIKE wildcard traps). */
+    listByScopePrefix(kind: string, prefix: string): WorkItem[];
 }
 export type WorkHeartbeat = {
     stop(): void;

@@ -6,8 +6,9 @@ import { detectSentimentDrift, type SentimentDriftMetric, type SentimentDriftOpt
 import { ExpectationsStore } from "./expectations-store.js";
 import { isHttpsOrLoopbackUrl } from "./guards.js";
 import { summarizeCrystals } from "./memory-crystals.js";
-import { readTableColumns, tableExists } from "./memory-database.js";
-import { summarizeOutcomeMetrics } from "./outcome-ledger.js";
+import { tableExists } from "./memory-database.js";
+import { summarizeOutcomeSignals } from "./outcome-signals.js";
+import { RETIRED_WORK_KINDS, retiredWork } from "./steward-pass.js";
 import {
   FALLBACK_TOOLS, summarizeFallbackSearchMetrics, TURN_SOURCES, WHISPERER_STATES,
   type FallbackSearchCounts,
@@ -81,12 +82,13 @@ type SnapshotOptions = {
   maxAliasLength?: number;
   /** Local selection key when it differs from the reporting alias. Never exported. */
   sourceAgentId?: string;
+  responseCohort?: string;
   nowMs?: number;
   drift?: Omit<SentimentDriftOptions, "now">;
 };
 
 type Source = DatabaseSync | string;
-type OutcomeSummary = ReturnType<typeof summarizeOutcomeMetrics>;
+type OutcomeSummary = ReturnType<typeof summarizeOutcomeSignals>;
 
 function read<T>(source: Source, fn: (db?: DatabaseSync) => T): T {
   if (typeof source !== "string") return fn(source);
@@ -122,30 +124,18 @@ function outcomeMetrics(row: Omit<OutcomeSummary, "byRecipe">): OutcomeMetrics {
   };
 }
 
-function readOutcomes(db: DatabaseSync | undefined, agentId: string, sinceMs: number, untilMs: number): NodeTelemetrySnapshot["outcomes"] {
-  if (!db || !tableExists(db, "memory_outcomes")) return { ...emptyOutcome(), byRecipe: {} };
-  db.exec("SAVEPOINT fleet_outcomes");
-  try {
-    const summary = summarizeOutcomeMetrics(db, { agentId, sinceMs, untilMs });
-    // Match the ledger's populations in the same read snapshot; outcome counts are not valid weights.
-    const rows = db.prepare(`SELECT recipe_hash,
-      count(*) FILTER (WHERE subject_kind='memory_hit' AND json_extract(signals_json,'$.delivered')=1) AS delivered,
-      count(*) FILTER (WHERE subject_kind='skill') AS skills,
-      count(DISTINCT coalesce(json_extract(signals_json,'$.turnId'),evidence_turn_id)) AS turns
-      FROM memory_outcomes WHERE agent_id=? AND measured_at>=? AND measured_at<? GROUP BY recipe_hash`).all(agentId, sinceMs, untilMs);
-    return {
-      ...outcomeMetrics(summary),
-      byRecipe: Object.fromEntries(rows.map(row => {
-        const raw = String(row.recipe_hash);
-        return [recipeLabel(raw), {
-          ...outcomeMetrics(summary.byRecipe[raw]),
-          denominators: { deliveredMemoryHits: Number(row.delivered), suggestedSkills: Number(row.skills), turns: Number(row.turns) },
-        }];
-      })),
-    };
-  } finally {
-    db.exec("RELEASE fleet_outcomes");
-  }
+function readOutcomes(db: DatabaseSync | undefined, agentId: string, sinceMs: number, untilMs: number, cohort?: string): NodeTelemetrySnapshot["outcomes"] {
+  if (!db) return { ...emptyOutcome(), byRecipe: {} };
+  const summary = summarizeOutcomeSignals(db, { agentId, sinceMs, untilMs, nowMs: untilMs, cohort });
+  // Keep the exact v1 wire contract during rolling upgrades.
+  return {
+    ...outcomeMetrics(summary),
+    byRecipe: Object.fromEntries(Object.entries(summary.byRecipe).map(([raw, row]) => {
+      const { whispers, skills, audit } = row.signals;
+      return [recipeLabel(raw), { ...outcomeMetrics(row),
+        denominators: { deliveredMemoryHits: whispers.proactive.delivered, suggestedSkills: skills.mature, turns: audit.audited } }];
+    })),
+  };
 }
 
 /** Same safe-recipe rule as outcomes: arbitrary operator labels are hashed before they leave the node. */
@@ -156,10 +146,6 @@ function readFallbackSearch(db: DatabaseSync | undefined, agentId: string, since
 
 /** Pending proposals through the store's own reader (`skill-proposals-store.ts`); a missing table reads as none. */
 const pendingProposals = (db: DatabaseSync, agentId: string) => listSkillProposals(db, { agentId, status: "pending" });
-
-function hasColumns(columns: ReadonlySet<string>, names: readonly string[]): boolean {
-  return names.every(name => columns.has(name));
-}
 
 function flaggedDrift(db: DatabaseSync | undefined, drift: SnapshotOptions["drift"], now: number) {
   return db ? detectSentimentDrift(db, { ...drift, now }).filter(report => report.flagged) : [];
@@ -187,12 +173,12 @@ export function buildNodeTelemetrySnapshot(source: Source, options: SnapshotOpti
     }
     // work_items and sentiment evidence have no agent_id; these counts describe the supplied node DB.
     const quarantined = db && tableExists(db, "work_items")
-      ? db.prepare("SELECT count(*) n FROM work_items WHERE status='quarantined'").get()?.n : 0;
+      ? db.prepare("SELECT count(*) n FROM work_items WHERE status='quarantined' AND kind NOT IN (SELECT value FROM json_each(?))").get(JSON.stringify(RETIRED_WORK_KINDS))?.n : 0;
     const sinceMs = sinceHours ? now - Math.round(sinceHours * HOUR_MS) : Number.MIN_SAFE_INTEGER;
     const fallbackSearch = readFallbackSearch(db, agentId, sinceMs, now);
     return {
       ...ids, sinceHours,
-      outcomes: readOutcomes(db, agentId, sinceMs, now),
+      outcomes: readOutcomes(db, agentId, sinceMs, now, options.responseCohort),
       crystals: { stm: crystal?.activeByTier.stm ?? 0, ltm: crystal?.activeByTier.ltm ?? 0, coreMemories: crystal?.coreMemoriesCount ?? 0 },
       expectations: {
         open: expectation?.byStatus.open ?? 0, kept: expectation?.byStatus.kept ?? 0,
@@ -208,15 +194,8 @@ export function buildNodeTelemetrySnapshot(source: Source, options: SnapshotOpti
 }
 
 function openBlockers(db: DatabaseSync, agentId: string, limit: number): NodeBriefSnapshot["blockers"] {
-  const columns = readTableColumns(db, "captains_log_entries");
-  if (!columns.size) return [];
-  // Same open-blocker selection/order as listOpenBlockers, without loading its TypeBox-backed steward pass.
-  const salience = hasColumns(columns, ["salience_signals_json", "salience_score"])
-    ? "CASE WHEN json_extract(salience_signals_json,'$.highSalience')=1 THEN salience_score END DESC NULLS LAST," : "";
-  return db.prepare(`SELECT topic,summary,captured_at_ms FROM captains_log_entries
-    WHERE agent_id=? AND blocked=1 AND resolved_at_ms IS NULL
-    ORDER BY ${salience} captured_at_ms DESC,section_hash,ordinal LIMIT ?`).all(agentId, limit)
-    .map(row => ({ topic: String(row.topic), summary: String(row.summary), capturedAtMs: Number(row.captured_at_ms) }));
+  return ExpectationsStore.list(db, { agentId, status: "open", kind: "blocker", limit })
+    .map(item => ({ topic: item.summary, summary: item.expectedState, capturedAtMs: item.lastEvidenceAtMs ?? item.createdAtMs }));
 }
 
 /** Private operator channel. Never use these rows as metrics labels or telemetry fields. */
@@ -237,7 +216,7 @@ export function buildNodeBriefSnapshot(source: Source, options: SnapshotOptions 
       sentimentDrift: [], skillProposals: [], quarantinedWorkItems: [],
     };
     if (!db) return brief;
-    brief.blockers = openBlockers(db, agentId, sqlLimit);
+    brief.blockers = openBlockers(db, agentId, limit);
     if (tableExists(db, "expectations")) {
       const due = db.prepare(`SELECT kind,summary,due_at_ms FROM expectations
         WHERE agent_id=? AND status='open' AND due_at_ms>=? AND due_at_ms<=?
@@ -258,7 +237,7 @@ export function buildNodeBriefSnapshot(source: Source, options: SnapshotOptions 
     brief.skillProposals = limit ? proposals.slice(0, limit) : proposals;
     if (tableExists(db, "work_items")) {
       brief.quarantinedWorkItems = db.prepare(`SELECT kind,scope,strikes,last_error FROM work_items WHERE status='quarantined'
-        ORDER BY strikes DESC,kind,scope LIMIT ?`).all(sqlLimit).map(row => ({
+        AND kind NOT IN (SELECT value FROM json_each(?)) ORDER BY strikes DESC,kind,scope LIMIT ?`).all(JSON.stringify(RETIRED_WORK_KINDS), sqlLimit).map(row => ({
         kind: String(row.kind), scope: String(row.scope), strikes: Number(row.strikes),
         lastError: typeof row.last_error === "string" ? row.last_error : null,
       }));
@@ -347,9 +326,9 @@ const label = (value: string) => value.replaceAll("\\", "\\\\").replaceAll("\n",
 
 // Snapshot gauges: sliding windows and row retention can reduce even the *_total values.
 const METRIC_HELP = {
-  whisper_used_rate: "Share of delivered memory hits used.",
-  skill_open_rate: "Share of suggested skills opened with an attributed outcome.",
-  shortfalls_per_100_turns: "Reported shortfalls per 100 measured turns.",
+  whisper_used_rate: "Share of proactive delivered hits explicitly read.",
+  skill_open_rate: "Share of mature fresh skill routes opened in their run.",
+  shortfalls_per_100_turns: "Reported shortfall episodes per 100 valid audited episodes.",
   outcomes_total: "Outcomes in the collection window.",
   crystals_active: "Active memory crystals.",
   core_memories_total: "Stored core memories.",
@@ -432,6 +411,7 @@ const percent = (rate: number | null) => rate === null ? "—" : `${(rate * 100)
 const tally = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
 export function renderFleetMorningBrief(briefs: readonly NodeBriefSnapshot[], telemetry?: readonly NodeTelemetrySnapshot[]): string {
+  briefs = briefs.map(b => ({ ...b, quarantinedWorkItems: b.quarantinedWorkItems.filter(item => !retiredWork(item.kind)) }));
   const count = (key: "blockers" | "overdueExpectations" | "sentimentDrift" | "quarantinedWorkItems" | "skillProposals") =>
     briefs.reduce((sum, brief) => sum + brief[key].length, 0);
   const node = (brief: NodeBriefSnapshot) => `${inline(brief.nodeId)} / ${inline(brief.agentId)}`;

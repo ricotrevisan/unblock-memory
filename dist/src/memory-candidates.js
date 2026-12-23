@@ -61,7 +61,7 @@ async function discoverWorkerCandidates(store, dbPath, query, limit, collections
         throw new Error("discovery query must not be blank");
     const hits = await scanQueryVector(store, dbPath, query, limit, collections, options);
     const seen = new Set();
-    return hits.flatMap(({ filepath: file, body = "", chunkPos: pos, chunkLen: len, ref, score }, rank) => {
+    return hits.flatMap(({ filepath: file, body = "", chunkPos: pos, chunkLen: len, ref, score, modifiedAt }, rank) => {
         if (pos === undefined || len === undefined || pos < 0 || len <= 0 || pos + len > body.length)
             return [];
         const bestChunk = body.slice(pos, pos + len);
@@ -69,7 +69,8 @@ async function discoverWorkerCandidates(store, dbPath, query, limit, collections
         if (!bestChunk.trim() || bestChunk.length > MAX_QMD_LANE_QUERY_CHARS || seen.has(key))
             return [];
         seen.add(key);
-        return [{ file, body, bestChunk, bestChunkPos: pos, ref, score, rank, method: "vector" }];
+        return [{ file, body, bestChunk, bestChunkPos: pos, ref, score, rank, method: "vector",
+                ...(modifiedAt ? { modifiedAt } : {}) }];
     });
 }
 /** Discover the top passages for one lane before fusing lane rankings; each carries only its own lane's rank. */
@@ -82,10 +83,10 @@ export async function discoverLaneCandidates(qmd, query, collection, lane, optio
             signal: options.signal,
             // Preserve keyword chunk tie-breaking against this lane's own query.
             intent: query, allowedPaths: options.allowedPaths, trace: options.trace });
-    return hits.map(({ method, rank, score, file, body, bestChunk, bestChunkPos, ref }) => {
+    return hits.map(({ method, rank, score, file, body, bestChunk, bestChunkPos, ref, modifiedAt }) => {
         const retrieval = {
             [method]: { score, rank: rank + 1 },
         };
-        return { file, body, bestChunk, bestChunkPos, ...(ref ? { ref } : {}), ...retrieval };
+        return { file, body, bestChunk, bestChunkPos, ...(ref ? { ref } : {}), ...(modifiedAt ? { modifiedAt } : {}), ...retrieval };
     });
 }

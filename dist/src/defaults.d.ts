@@ -154,6 +154,9 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     people: {
         defaultWhispererMaxChars: number;
         defaultTodosMaxOpen: number;
+        todosAutoResolve: boolean;
+        todosIncompleteIdentityExpireMinutes: number;
+        todosSoftDeleteReviewExpireMinutes: number;
         backgroundMaxWords: number;
         primerExcerptChars: number;
         primerBatchSize: number;
@@ -166,6 +169,8 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         slackApiUrl: string;
         slackTimeoutMs: number;
         slackMaxEntriesPerRun: number;
+        slackAutoSyncIntervalMinutes: number;
+        slackAutoSyncMaxEntriesPerRun: number;
         slackTokenMaxChars: number;
         slackIdMaxChars: number;
         slackHandleMaxChars: number;
@@ -177,6 +182,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         learningStartupRetryLimit: number;
         learningNightlyTimeoutSec: number;
         learningWeeklyTimeoutSec: number;
+        primerCacheMaxRows: number;
     };
     responseAudit: {
         deadlineMs: number;
@@ -202,6 +208,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         maxSessionsPerPass: number;
         defaultIntervalMinutes: number;
         episodeConcurrency: number;
+        reviewRefreshLimit: number;
     };
     insideOut: {
         retryFloorMs: number;
@@ -223,10 +230,18 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         watchDebounceMs: number;
         watchRetryMs: number;
         flushReserveTokensFloor: number;
+        readerCacheMaxEntries: number;
     };
     manager: {
         watchRetries: number;
         maxDuplicateGroups: number;
+    };
+    qmdMaintenance: {
+        supersededOptimizeIntervalMs: number;
+        vacuumMinFreelistRatio: number;
+        vacuumCooldownMs: number;
+        incrementalVacuumPages: number;
+        shutdownFlushTimeoutMs: number;
     };
     analysis: {
         memberExcerptMaxBytes: number;
@@ -245,7 +260,11 @@ export declare const DEFAULTS: ReadonlyDefaults<{
     };
     steward: {
         maxActiveBackground: number;
+        maxPassMinutes: number;
         overnightDailyLogMaxSources: number;
+        outcomeMatchWindowMs: number;
+        overnightIncludeResponseExcerpts: boolean;
+        overnightMaxExcerptChars: number;
         outcomePublicationChunkSize: number;
         leaseMs: number;
         shutdownGraceMs: number;
@@ -255,6 +274,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         provider: {
             stream: boolean;
             maxTransientRetries: number;
+            maxConsecutiveFailures: number;
             retryBaseMs: number;
             maxSchemaRetries: number;
             maxResponseBytes: number;
@@ -283,6 +303,7 @@ export declare const DEFAULTS: ReadonlyDefaults<{
         heartbeatMs: number;
         maxConcurrentWorkers: number;
         maxWakeDeferralMs: number;
+        unchangedBatchSize: number;
     };
     startup: {
         jitterMaxMs: number;

@@ -6,24 +6,26 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
-import type { QMDStore } from "@unblocklabs/qmd";
 import { resolveConfig } from "../src/config.js";
+import { DeepThoughtStore } from "../src/deep-thought-store.js";
 import { overnightLocalParts } from "../src/steward-overnight.js";
-import { listExpectations } from "../src/expectations-store.js";
 import { syncFleetCommons, type FleetCommonsEntry } from "../src/fleet-commons.js";
 import { createFleetOrganismHub } from "../src/fleet-organism-hub.js";
 import { MemoryCrystalsStore } from "../src/memory-crystals.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
-import { OUTCOME_LEDGER_KIND } from "../src/outcome-ledger.js";
-import { writeRecallBatch, type RecallLedgerEvent } from "../src/recall-ledger.js";
+import { grade, openedSkill } from "./helpers/outcome-signals.js";
+import { PeopleStore } from "../src/people-database.js";
+import { openRecallLedger, writeRecallBatch, type RecallLedgerEvent } from "../src/recall-ledger.js";
 import { listSkillProposals, sha256, upsertSkillProposal, type SkillProposalInput } from "../src/skill-proposals-store.js";
 import { resolveStewardConfig } from "../src/steward-config.js";
-import { type CaptainsLogDecide } from "../src/steward-expectations.js";
+import { EXPECTATIONS_KIND } from "../src/steward-expectations.js";
 import { createStewardRunner, type StewardCompleteRequest, type StewardCompleteResult, type StewardRunner } from "../src/steward-runner.js";
+import { configuredResponseCohort, responseCohort } from "../src/response-audit.js";
+import { ResponseAuditStore } from "../src/response-store.js";
 import { type StewardMemoryAccess } from "../src/steward-runtime.js";
 import { registerStewardRuntime } from "../src/openclaw-steward-runtime.js";
 import { WorkStore } from "../src/work-store.js";
 import { createAgentDatabase, insertSession } from "./helpers/session-database.js";
+import { disableAllStewards } from "./helpers/steward-config.js";
 import { purgeCapable } from "./helpers/purge-capable.js";
 
 const HOUR = 3_600_000;
@@ -64,7 +66,7 @@ function harness(t: TestContext, steward: unknown = {}, overrides: (root: string
   let runnerRequests = 0;
   const runtimeOptions = {
     config: resolveStewardConfig(steward),
-    // No model credential: model-backed passes skip, the deterministic Outcome Ledger must still run.
+    // No model credential: model-backed passes skip, deterministic work can still run.
     createRunner: () => { runnerRequests += 1; return undefined; },
     dbPathForAgent: () => dbPath,
     listAgents: () => ["main"],
@@ -106,22 +108,26 @@ function deliveredMemory(at: number, runId: string): RecallLedgerEvent[] {
   ];
 }
 
-test("the default-on Outcome Ledger runs without a model runner and gates on its own interval", async t => {
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false } });
-  assert.equal(h.runtime.enabled, true, "the ledger alone enables the background loop");
+test("retired ledger never schedules, cleans idle work once, and leaves live leases intact", async t => {
+  const h = harness(t, disableAllStewards({ outcomeLedger: { enabled: true } }));
+  assert.equal(h.runtime.enabled, false);
   writeRecallBatch(h.dbPath, deliveredMemory(Date.now() - 2 * HOUR, "turn-1"));
-
-  await h.runtime.tick();
-  assert.ok(h.runnerRequests() > 0);
-  const first = h.runtime.lastOutcomeLedgerResults().get("main");
-  assert.equal(first?.status, "ok", JSON.stringify(first));
-  assert.equal(first.status === "ok" && first.measured, 1);
-  await h.runtime.tick();
-  assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "not_due");
-  assert.deepEqual(h.warnings, []);
   const check = new WorkStore(h.dbPath);
   t.after(() => check.close());
-  assert.equal(check.get(OUTCOME_LEDGER_KIND, "main")?.owner, null, "the pass released its lease");
+  const kind = "outcome_ledger";
+  for (const scope of ["idle","expired","live"]) {
+    const now = Date.now() - (scope === "expired" ? HOUR : 0);
+    check.enqueue({ kind, scope, mode:"run", now });
+    if (scope !== "idle") assert.ok(check.claim({ kind,scope,mode:"run",owner:"old",leaseMs:60_000,now }));
+  }
+  await h.runtime.tick();
+  assert.deepEqual(check.list(kind).map(item => item.scope),["live"]);
+  check.enqueue({ kind,scope:"later",mode:"run" });
+  await h.runtime.tick();
+  assert.ok(check.get(kind,"later"));
+  assert.deepEqual(h.warnings, []);
+  assert.deepEqual(await h.run("run","--kind",kind),{ status:"retired",kind });
+  await assert.rejects(h.run("run","--kind",kind,"--dry-run","true"),/Dry run/);
 
   const all = await h.run("outcomes", "--agent", "main");
   assert.equal(all.totalOutcomes, 1);
@@ -133,24 +139,23 @@ test("the default-on Outcome Ledger runs without a model runner and gates on its
   assert.equal((await h.run("outcomes", "--recipe", "other")).totalOutcomes, 0);
 
   const status = await h.run("status");
-  assert.equal(status.outcomeLedger, true);
-  assert.deepEqual((status.counts as Record<string, unknown>)[OUTCOME_LEDGER_KIND], { pending: 1 });
+  assert.equal(status.outcomeLedger, false);
+  assert.deepEqual((status.counts as Record<string, unknown>)[kind], undefined);
 
-  const requeued = await h.run("requeue", "--kind", OUTCOME_LEDGER_KIND, "--scope", "main");
-  assert.equal(requeued.status, "requeued");
+  const requeued = await h.run("requeue", "--kind", kind, "--scope", "main");
+  assert.equal(requeued.status, "retired");
 });
 
 test("blockers lists open [BLOCKED] entries and validates its limit; disabling the ledger skips it", async t => {
   const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
     expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false },
-    skills: { enabled: false } });
+    skills: { enabled: false }, maintenance: { enabled: false } });
   assert.equal(h.runtime.enabled, false);
   assert.deepEqual(await h.run("blockers", "--agent", "main"), { agentId: "main", count: 0, blockers: [] });
   await assert.rejects(h.run("blockers", "--limit", "-1"), /--limit/u);
   await assert.rejects(h.run("outcomes", "--since-hours", "0"), /--since-hours/u);
   await assert.rejects(h.run("blockers", "--agent", "ghost"), /Unknown steward agent/u);
   await h.runtime.tick();
-  assert.equal(h.runtime.lastOutcomeLedgerResults().size, 0);
   assert.equal((await h.run("status")).outcomeLedger, false);
 });
 
@@ -191,7 +196,7 @@ function seedBlocker(dbPath: string, id = "cl-1", topic = "Shopify quota", audie
 }
 
 test("the default-on Expectations pass runs in tick() without a runner, on its own interval, with a read-only CLI and --run", async t => {
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false } });
+  const h = harness(t, disableAllStewards({ expectations: { enabled: true } }));
   assert.equal(h.runtime.enabled, true, "Expectations alone enables the background loop");
   // Read-only before any work: the CLI never creates the database.
   const empty = await h.run("expectations", "--agent", "main");
@@ -199,13 +204,25 @@ test("the default-on Expectations pass runs in tick() without a runner, on its o
   assert.equal((empty.summary as { total: number }).total, 0);
   assert.equal(existsSync(h.dbPath), false, "reporting must not create the database");
 
-  seedBlocker(h.dbPath);
+  // Seed a people todo via WorkStore so the plugin memory database marker and work_items table are initialized.
+  {
+    const store = new WorkStore(h.dbPath);
+    try {
+      store.db.exec(`CREATE TABLE IF NOT EXISTS people_todos (
+        id TEXT PRIMARY KEY, deduplication_key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, context_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('open', 'resolved', 'overflow')),
+        occurrence_count INTEGER NOT NULL DEFAULT 1 CHECK (occurrence_count > 0), first_seen_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+        resolved_at TEXT, resolution_note TEXT) STRICT;
+        CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, status TEXT NOT NULL, injection_enabled INTEGER NOT NULL) STRICT;
+        INSERT OR IGNORE INTO people VALUES ('person-1', 'active', 1);
+        INSERT INTO people_todos VALUES ('todo-1', 'k-todo-1', 'missing_dossier', '{"personId":"person-1","summary":"Confirm Dana"}', 'open', 1, 'x', 'x', NULL, NULL);`);
+    } finally { store.close(); }
+  }
   await h.runtime.tick();
   assert.ok(h.runnerRequests() > 0, "the runner was requested once and was unavailable");
   const result = h.runtime.lastExpectationsResults().get("main");
   assert.equal(result?.status, "deterministic_only", JSON.stringify(result));
-  assert.equal(result?.deterministic?.captainsLog.upserted, 1);
-  assert.equal(h.runtime.lastOutcomeLedgerResults().size, 0);
+  assert.equal(result?.deterministic?.peopleTodos.upserted, 1);
   assert.deepEqual(h.warnings, []);
   await h.runtime.tick();
   assert.equal(h.runtime.lastExpectationsResults().get("main")?.status, "not_due", "gated on its own interval");
@@ -213,7 +230,7 @@ test("the default-on Expectations pass runs in tick() without a runner, on its o
   const listed = await h.run("expectations", "--agent", "main", "--status", "open");
   assert.equal(listed.status, "open");
   assert.deepEqual((listed.expectations as { kind: string; summary: string }[]).map(({ kind, summary }) => [kind, summary]),
-    [["blocker", "Shopify quota"]]);
+    [["todo", "Confirm Dana"]]);
   assert.deepEqual((await h.run("expectations", "--status", "kept")).expectations, []);
   assert.equal(((await h.run("expectations", "--limit", "1")).expectations as unknown[]).length, 1);
   await assert.rejects(h.run("expectations", "--status", "closed"), /--status/u);
@@ -227,10 +244,13 @@ test("the default-on Expectations pass runs in tick() without a runner, on its o
   // --run triggers one pass now (requeue first: the scheduled item is not due yet).
   assert.equal((await h.run("expectations", "--run", "true")).status, "not_due");
   assert.equal((await h.run("requeue", "--kind", "expectations", "--scope", "main")).status, "requeued");
-  seedBlocker(h.dbPath, "cl-2");
+  {
+    using db = new DatabaseSync(h.dbPath);
+    db.exec(`INSERT INTO people_todos VALUES ('todo-2', 'k-todo-2', 'missing_dossier', '{"personId":"person-1","summary":"Confirm Lee"}', 'open', 1, 'x', 'x', NULL, NULL);`);
+  }
   const ran = await h.run("expectations", "--run", "true");
   assert.equal(ran.status, "deterministic_only", JSON.stringify(ran));
-  assert.equal((ran.deterministic as { captainsLog: { upserted: number } }).captainsLog.upserted, 1);
+  assert.equal((ran.deterministic as { peopleTodos: { upserted: number } }).peopleTodos.upserted, 1);
 });
 
 test("disabling steward.expectations skips the pass; status reports it off", async t => {
@@ -238,7 +258,6 @@ test("disabling steward.expectations skips the pass; status reports it off", asy
   seedBlocker(h.dbPath);
   await h.runtime.tick();
   assert.equal(h.runtime.lastExpectationsResults().size, 0);
-  assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "ok");
   assert.equal((await h.run("status")).expectations, false);
   assert.deepEqual((await h.run("expectations")).expectations, [], "the read-only view still works with the pass off");
 });
@@ -250,27 +269,19 @@ test("recipe hashes stamped on recall and skill exposures flow through the backg
   const [memory, read] = deliveredMemory(at, "turn-a");
   writeRecallBatch(h.dbPath, [
     { ...memory!, record: { ...(memory!.record as object), recipeHash: "mem-b" } } as RecallLedgerEvent, read!,
-    { kind: "skill_routing", record: { agentId: "main", eventKey: "route-1", sessionId: "session", runId: "turn-s", createdAtMs: at,
-      recipeHash: "skill-b", mode: "direct", candidateCount: 1, scores: [], emitted: ["/skills/deploy/SKILL.md"], outcome: "emitted" } },
+    { kind: "skill_routing", record: { agentId: "main", eventKey: "route-1", sessionId: "skill-session", runId: "turn-s", createdAtMs: at,
+      recipeHash: "skill-b", mode: "direct", candidateCount: 1, scores: [], fresh: ["/skills/deploy/SKILL.md"], emitted: ["/skills/deploy/SKILL.md"], outcome: "emitted" } },
   ]);
   await h.runtime.tick();
-  assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "ok");
   const outcomes = await h.run("outcomes", "--agent", "main");
   assert.deepEqual(Object.keys(outcomes.byRecipe as object).sort(), ["mem-b", "skill-b"]);
   assert.equal((await h.run("outcomes", "--recipe", "mem-b")).whisperUsedRate, 1);
 });
 
-/* ═════════════════════════ Post-Captain's-Log d1.2 check ═════════════════════════ */
+/* ═════════════════════════ Decoupled Captain's Log + Expectations ═════════════════════════ */
 
-type ClEntry = { topic: string; summary: string; blocked?: boolean; sessionRefs: string[] };
-
-/**
- * A live-shaped agent: #fipl-customer-alerts carries Greg's approval, the memory database holds Fred's open [BLOCKED]
- * entry, and the Steward runner answers Captain's Log with `entries` (extraction / sweep calls return nothing).
- */
-function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLogDecide | undefined, steward: Record<string, unknown> = {},
-  extra: Partial<RuntimeOptions> = {}) {
-  const h = harness(t, { peopleShadow: { enabled: false }, outcomeLedger: { enabled: false }, ...steward }, root => {
+test("Captain's Log persists entries with pending flags cleared, never mirrors into expectations, and blockers CLI reads expectations", async t => {
+  const h = harness(t, { peopleShadow: { enabled: false }, outcomeLedger: { enabled: false } }, root => {
     const workspaceDir = join(root, "workspace");
     mkdirSync(workspaceDir);
     const agentPath = join(root, "openclaw-agent.sqlite");
@@ -278,7 +289,7 @@ function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLo
     try {
       insertSession(agent, { sessionId: "fipl", chatType: "channel" });
       agent.prepare("UPDATE conversations SET label='#fipl-customer-alerts' WHERE conversation_id='conversation-fipl'").run();
-      const event = { type: "message", message: { role: "user", content: [{ type: "text", text: "Greg: approved Fred's order, ship it." }] } };
+      const event = { type: "message", message: { role: "user", content: [{ type: "text", text: "Greg: approved Fred's order." }] } };
       agent.prepare("INSERT INTO transcript_events VALUES ('fipl', 1, ?, ?)").run(JSON.stringify(event), Date.now() - 60_000);
       agent.prepare("INSERT INTO session_transcript_active_events VALUES ('fipl', 0, 1, 0)").run();
     } finally { agent.close(); }
@@ -286,8 +297,9 @@ function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLo
     const runner = createStewardRunner({ config, resolveApiKey: async () => "test-provider-credential", fetch: async (_url, init) => {
       const request: { input: [{ content: string }] } = JSON.parse(String(init?.body));
       const prompt = JSON.parse(request.input[0].content) as Record<string, unknown>;
-      const value = "existingDailyLog" in prompt ? { shouldAppend: true, entries }
-        : "expectations" in prompt ? { judgments: [] } : { expectations: [] };
+      const value = "existingDailyLog" in prompt
+        ? { shouldAppend: true, entries: [{ topic: "Acme quota", summary: "Acme sync blocked", blocked: true, sessionRefs: ["s1"] }] }
+        : { expectations: [{ kind: "blocker", summary: "Canonical blocker", expectedState: "Unblocked", sessionRefs: ["s1"] }] };
       return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(value) }] }] });
     } });
     return {
@@ -295,179 +307,26 @@ function closeLoopHarness(t: TestContext, entries: ClEntry[], decide: CaptainsLo
       pluginConfig: resolveConfig({}),
       transcriptDbForAgent: () => agentPath,
       workspaceDirForAgent: () => workspaceDir,
-      ...(decide ? { captainsLogDecide: decide } : {}),
-      ...extra,
     };
   });
-  seedBlocker(h.dbPath, "fred-1", "Fred order approval", "channel:slack:workspace:native-fipl");
-  const rows = () => {
-    const store = new WorkStore(h.dbPath);
-    try { return listExpectations(store.db, { agentId: "main" }); } finally { store.close(); }
-  };
-  return { ...h, rows };
-}
-
-const APPROVAL: ClEntry = { topic: "Fred order approved", summary: "Greg approved Fred's FIPL order in #fipl-customer-alerts.", sessionRefs: ["s1"] };
-
-test("Captain's Log crash recovery mirrors blockers even without a new append", async t => {
-  const h = closeLoopHarness(t, [{ topic: "Acme quota", summary: "Acme sync blocked on the Shopify quota", blocked: true,
-    sessionRefs: ["s1"] }], async () => assert.fail("no fresh entries to judge"));
-  using db = new DatabaseSync(h.dbPath);
-  db.exec(`CREATE TRIGGER fail_final_watermark BEFORE UPDATE OF stage ON work_items
-    WHEN NEW.kind='captains_log' AND NEW.stage='watermark' AND json_extract(NEW.artifact_json,'$.lastCapturedAtMs')>0
-    BEGIN SELECT RAISE(ABORT,'post-append failure'); END`);
-  assert.equal((await h.run("captains-log")).status, "failed");
-  assert.ok(!h.rows().some(row => row.summary === "Acme quota"));
-  db.exec("DROP TRIGGER fail_final_watermark; UPDATE work_items SET due_at=0 WHERE kind='captains_log'");
-  const recovered = await h.run("captains-log");
-  assert.equal(recovered.status, "empty");
-  assert.ok(Array.isArray(recovered.recoveredEntryIds) && recovered.recoveredEntryIds.length === 1);
-  assert.equal(h.rows().find(row => row.summary === "Acme quota")?.status, "open");
-});
-
-test("tick(): right after Captain's Log appends, d1.2 closes the resolved blocker, then the new blockers are mirrored", async t => {
-  const calls: string[][] = [];
-  const decide: CaptainsLogDecide = async (state, questions) => {
-    calls.push(Object.values(state.openExpectations).map(item => item.summary));
-    return { answers: Object.fromEntries(Object.keys(questions).map(ref => {
-      const fred = state.openExpectations[ref]!.summary === "Fred order approval";
-      const choice = fred ? "resolved" as const : "still_open" as const;
-      return [ref, { type: "choice" as const, choice, confidence: 0.95,
-        probabilities: { still_open: fred ? 0.03 : 0.95, resolved: fred ? 0.95 : 0.03, broken: 0.02 } }];
-    })) };
-  };
-  const h = closeLoopHarness(t, [APPROVAL, { topic: "Acme quota", summary: "Acme sync blocked on the Shopify quota", blocked: true, sessionRefs: ["s1"] }], decide);
+  assert.equal(EXPECTATIONS_KIND, "expectations");
   await h.runtime.tick();
   assert.deepEqual(h.warnings, []);
   const appended = h.runtime.lastCaptainsLogResults().get("main");
   assert.equal(appended?.status, "appended", JSON.stringify(appended));
-  assert.ok(appended?.status === "appended" && appended.entries.every(entry => /^[a-f0-9]{64}$/u.test(entry.id)));
-  assert.ok(readFileSync(appended.filePath, "utf8").includes("Fred order approved"));
-  assert.deepEqual(h.runtime.lastCaptainsLogResolutions().get("main"), { checked: 1, resolved: 1 });
-  assert.deepEqual(calls, [["Fred order approval"]], "the fresh Acme blocker is not judged against its own capture");
-  const byTopic = new Map(h.rows().map(row => [row.summary, row]));
-  assert.equal(byTopic.get("Fred order approval")?.status, "kept");
-  assert.equal(byTopic.get("Acme quota")?.status, "open", "the new blocker is mirrored right after the append");
-  const blockers = await h.run("blockers");
-  assert.deepEqual((blockers.blockers as { topic: string }[]).map(entry => entry.topic), ["Acme quota"], "Fred's ledger entry closed");
-});
-
-test("a d1.2 failure only warns; Captain's Log still appends and mirrors, and disabled settings or a dry run never call d1.2", async t => {
-  let calls = 0;
-  const failing: CaptainsLogDecide = async () => { calls++; throw new Error("d1.2 unavailable"); };
-  const h = closeLoopHarness(t, [APPROVAL, { topic: "Acme quota", summary: "Acme sync blocked", blocked: true, sessionRefs: ["s1"] }], failing);
-  const warn = console.warn;
-  const warnings: string[] = [];
-  console.warn = (line: unknown) => { warnings.push(String(line)); };
-  try {
-    const preview = await h.run("captains-log", "--dry-run", "true");
-    assert.equal(preview.status, "preview");
-    assert.equal(calls, 0, "a dry run never appends, resolves or mirrors");
-    assert.equal((await h.run("expectations", "--run", "true")).status, "completed", "mirrors Fred's blocker first");
-    const result = await h.run("captains-log");
-    assert.equal(result.status, "appended", JSON.stringify(result));
-    assert.equal(result.expectationsResolution, undefined);
-  } finally { console.warn = warn; }
-  assert.equal(calls, 1);
-  assert.ok(warnings.some(line => /captains-log expectations check \(main\): Error: d1\.2 unavailable/u.test(line)), JSON.stringify(warnings));
-  const byTopic = new Map(h.rows().map(row => [row.summary, row.status]));
-  assert.equal(byTopic.get("Fred order approval"), "open", "nothing was closed");
-  assert.equal(byTopic.get("Acme quota"), "open", "new blockers are still mirrored");
-
-  const off = closeLoopHarness(t, [APPROVAL], failing, { expectations: { captainsLogDecisionResolve: false } });
-  await off.runtime.tick();
-  assert.equal(off.runtime.lastCaptainsLogResults().get("main")?.status, "appended");
-  assert.equal(calls, 1, "captainsLogDecisionResolve=false never calls d1.2");
-  assert.deepEqual(off.warnings, []);
-});
-
-test("a restarted Steward drains the committed Captain's Log outbox without sending another audience's entries or expectations", async t => {
-  const calls: string[][] = [];
-  const h = closeLoopHarness(t, [APPROVAL, { topic: "Fresh quota", summary: "Waiting for a quota increase", blocked: true, sessionRefs: ["s1"] }],
-    async state => {
-      calls.push(Object.values(state.openExpectations).map(item => item.summary));
-      if (calls.length === 1) throw new Error("decision interrupted");
-      return { answers: { e1: { type: "choice", choice: "resolved", confidence: 1,
-        probabilities: { resolved: 1, still_open: 0, broken: 0 } } } };
-    });
-  seedBlocker(h.dbPath, "other-scope", "OTHER_ACCOUNT Fred order approval", "channel:slack:other-account:native-fipl");
-  await h.run("expectations", "--run", "true");
   using db = new DatabaseSync(h.dbPath);
-  db.exec(`CREATE TRIGGER interrupted_mirror BEFORE INSERT ON expectations WHEN NEW.summary='Fresh quota'
-    BEGIN SELECT RAISE(ABORT,'mirror interrupted'); END`);
-  assert.equal((await h.run("captains-log")).status, "appended");
-  assert.equal(h.rows().find(row => row.summary === "Fresh quota"), undefined);
-  db.exec("DROP TRIGGER interrupted_mirror");
-  const restarted = await h.restart();
-  t.after(() => restarted.stop());
-  await restarted.tick();
-  assert.equal(restarted.lastCaptainsLogResults().get("main")?.status, "not_due", "the append does not have to run again");
-  assert.deepEqual(calls, [["Fred order approval"], ["Fred order approval"]]);
-  const rows = new Map(h.rows().map(row => [row.summary, row]));
-  assert.equal(rows.get("Fred order approval")?.status, "kept");
-  assert.equal(rows.get("OTHER_ACCOUNT Fred order approval")?.status, "open");
-  assert.equal(rows.get("Fresh quota")?.audienceKey, "channel:slack:workspace:native-fipl");
-});
-
-test("a CLI drainer cannot dispatch or consume a retry while the Gateway owns the outbox attempt", async t => {
-  let entered!: () => void, release!: () => void;
-  const started = new Promise<void>(resolve => { entered = resolve; });
-  const held = new Promise<void>(resolve => { release = resolve; });
-  let calls = 0;
-  const h = closeLoopHarness(t, [APPROVAL], async () => {
-    if (++calls === 1) { entered(); await held; }
-    throw new Error("temporary provider failure");
-  });
-  const tick = h.runtime.tick();
-  try {
-    await started;
-    assert.equal((await h.run("captains-log")).status, "not_due");
-    assert.equal(calls, 1);
-  } finally {
-    release();
-    await tick;
-  }
-  using db = new DatabaseSync(h.dbPath);
-  assert.equal(db.prepare("SELECT follow_up_pending FROM captains_log_entries WHERE topic=?").get(APPROVAL.topic)?.follow_up_pending, 2);
-});
-
-test("the follow-up outbox bounds poison retries, drops stale decisions, and clears disabled follow-ups", async t => {
-  let calls = 0;
-  const poison: CaptainsLogDecide = async () => { calls++; throw new Error("poison receipt"); };
-  const h = closeLoopHarness(t, [APPROVAL], poison, { expectations: { blockerAutoExpireMinutes: 180 } });
-  await h.runtime.tick();
-  using db = new DatabaseSync(h.dbPath);
-  const pending = () => db.prepare("SELECT follow_up_pending FROM captains_log_entries WHERE topic=?").get(APPROVAL.topic)?.follow_up_pending;
-  assert.equal(calls, 1);
-  for (let i = 0; i < 4; i++) await h.runtime.tick();
-  assert.equal(calls, 3);
-  assert.equal(pending(), 0);
-
-  db.prepare("UPDATE captains_log_entries SET follow_up_pending=1,captured_at_ms=? WHERE topic=?")
-    .run(Date.now() - 24 * HOUR, APPROVAL.topic);
-  db.prepare("UPDATE expectations SET created_at_ms=? WHERE summary='Fred order approval'").run(Date.now() - 48 * HOUR);
-  await h.runtime.tick();
-  assert.equal(pending(), 0);
-  assert.equal(calls, 3, "stale decisions are acknowledged without inference");
-
-  const off = closeLoopHarness(t, [{ ...APPROVAL, blocked: true }], poison, { expectations: { enabled: false } });
-  await off.runtime.tick();
-  using disabled = new DatabaseSync(off.dbPath);
-  const flags = disabled.prepare("SELECT follow_up_pending, mirror_pending FROM captains_log_entries WHERE topic=?").get(APPROVAL.topic);
+  const flags = db.prepare("SELECT follow_up_pending, mirror_pending FROM captains_log_entries WHERE topic='Acme quota'").get();
   assert.deepEqual({ ...flags }, { follow_up_pending: 0, mirror_pending: 0 });
-  disabled.prepare("UPDATE captains_log_entries SET follow_up_pending=1,mirror_pending=1 WHERE topic=?").run(APPROVAL.topic);
-  const cleanup = harness(t, { ...OTHER_PASSES_OFF, outcomeLedger: { enabled: true } }, () => ({ dbPathForAgent: () => off.dbPath }));
-  await cleanup.runtime.tick();
-  const remaining = disabled.prepare("SELECT follow_up_pending, mirror_pending FROM captains_log_entries WHERE topic=?").get(APPROVAL.topic);
-  assert.deepEqual({ ...remaining }, { follow_up_pending: 0, mirror_pending: 0 }, "disabled capture does not leave old receipts pending");
-  assert.equal(calls, 3);
+  const blockers = await h.run("blockers");
+  assert.deepEqual((blockers.blockers as { summary: string }[]).map(entry => entry.summary), ["Canonical blocker"],
+    "blockers CLI reads canonical open blocker expectations, not Captain's Log");
 });
 
 test("a slow due pass on one agent does not hold a different agent's pass behind it", async t => {
   let release!: () => void, began!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   const started = new Promise<void>(resolve => { began = resolve; });
-  const h = harness(t, { ...OTHER_PASSES_OFF, maxActiveBackground: 2, outcomeLedger: { enabled: true },
+  const h = harness(t, { ...OTHER_PASSES_OFF, maxActiveBackground: 2,
     expectations: { enabled: true, sweep: false } }, root => {
     const path = (agent: string) => join(root, `${agent}-agent.sqlite`);
     const db = createAgentDatabase(path("main"));
@@ -490,7 +349,10 @@ test("a slow due pass on one agent does not hold a different agent's pass behind
   const tick = h.runtime.tick();
   try {
     await started;
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "ok");
+    for (let i = 0; i < 100 && !h.runtime.lastExpectationsResults().has("other"); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(h.runtime.lastExpectationsResults().has("other"));
     assert.equal(h.runtime.lastExpectationsResults().get("main"), undefined);
   } finally { release(); await tick; }
 });
@@ -498,24 +360,24 @@ test("a slow due pass on one agent does not hold a different agent's pass behind
 test("Gateway wakes an agent at its persisted due time between the regular discovery ticks", async t => {
   const start = Date.now(), due = start + 2 * 60_000;
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: start });
-  const h = harness(t, { ...OTHER_PASSES_OFF, outcomeLedger: { enabled: true, intervalMinutes: 60 }, skills: { enabled: false } },
+  const h = harness(t, { ...OTHER_PASSES_OFF, expectations: { enabled: true, intervalMinutes: 60 }, skills: { enabled: false } },
     root => ({
       startupJitterMaxMs: 0, listAgents: () => ["main", "other"],
       dbPathForAgent: agent => join(root, `${agent}-memory.sqlite`),
     }));
   const other = new WorkStore(join(h.root, "other-memory.sqlite"));
-  try { other.enqueue({ kind: OUTCOME_LEDGER_KIND, scope: "other", mode: "run", recipeHash: "default", dueAt: due, now: start }); }
+  try { other.enqueue({ kind: EXPECTATIONS_KIND, scope: "other", mode: "run", dueAt: due, now: start }); }
   finally { other.close(); }
   try {
     h.handlers.get("gateway_start")!();
     await h.runtime.tick(); // Wait for the startup sweep before advancing the clock.
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("main")?.status, "ok");
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "not_due");
+    assert.equal(h.runtime.lastExpectationsResults().get("main")?.status, "deterministic_only");
+    assert.equal(h.runtime.lastExpectationsResults().get("other")?.status, "not_due");
     t.mock.timers.tick(due - start);
-    for (let i = 0; i < 10 && h.runtime.lastOutcomeLedgerResults().get("other")?.status !== "ok"; i++) {
+    for (let i = 0; i < 10 && h.runtime.lastExpectationsResults().get("other")?.status !== "deterministic_only"; i++) {
       await new Promise(resolve => setImmediate(resolve));
     }
-    assert.equal(h.runtime.lastOutcomeLedgerResults().get("other")?.status, "ok");
+    assert.equal(h.runtime.lastExpectationsResults().get("other")?.status, "deterministic_only");
   } finally { await h.runtime.stop(); }
 });
 
@@ -543,16 +405,16 @@ test("Gateway retries a declined Overnight pass at the start of quiet hours, not
 test("Gateway discovers a CLI requeue on its next discovery tick even for a long-interval pass", async t => {
   const start = Date.now();
   t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: start });
-  const h = harness(t, { ...OTHER_PASSES_OFF, skills: { enabled: false }, outcomeLedger: { enabled: true, intervalMinutes: 360 } },
+  const h = harness(t, { ...OTHER_PASSES_OFF, skills: { enabled: false }, expectations: { enabled: true, intervalMinutes: 360 } },
     () => ({ startupJitterMaxMs: 0 }));
   try {
     h.handlers.get("gateway_start")!();
     await h.runtime.tick();
     using db = new DatabaseSync(h.dbPath, { readOnly: true });
-    const dueAt = () => db.prepare("SELECT due_at FROM work_items WHERE kind=? AND scope='main'").get(OUTCOME_LEDGER_KIND)?.due_at;
+    const dueAt = () => db.prepare("SELECT due_at FROM work_items WHERE kind=? AND scope='main'").get(EXPECTATIONS_KIND)?.due_at;
     assert.equal(dueAt(), start + 6 * HOUR);
     t.mock.timers.tick(1);
-    assert.equal((await h.run("requeue", "--kind", OUTCOME_LEDGER_KIND, "--scope", "main")).status, "requeued");
+    assert.equal((await h.run("requeue", "--kind", EXPECTATIONS_KIND, "--scope", "main")).status, "requeued");
     assert.equal(dueAt(), start + 1);
     t.mock.timers.tick(HOUR - 1);
     for (let i = 0; i < 10 && dueAt() === start + 1; i++) await new Promise(resolve => setImmediate(resolve));
@@ -592,8 +454,7 @@ function seedCrystal(dbPath: string, id: string, tier: "stm" | "ltm" = "stm") {
 
 test("memory-steward crystals is read-only (never creating a database) and --run triggers one Crystals pass now", async t => {
   const fake = fakeMemory();
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, overnight: { enabled: false } }, () => ({ memory: () => fake.memory }));
+  const h = harness(t, disableAllStewards({ crystals: { enabled: true } }), () => ({ memory: () => fake.memory }));
   assert.equal(h.runtime.enabled, true, "the default-on Crystals pass alone enables the background loop");
   const empty = await h.run("crystals", "--agent", "main");
   assert.deepEqual(empty.crystals, []);
@@ -640,8 +501,7 @@ test("memory-steward crystals is read-only (never creating a database) and --run
 });
 
 test("memory-steward crystals --run reports an unavailable memory index; the tick skips Crystals without one", async t => {
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, overnight: { enabled: false } });
+  const h = harness(t, disableAllStewards({ crystals: { enabled: true } }));
   const exitCode = process.exitCode;
   t.after(() => { process.exitCode = exitCode; });
   assert.deepEqual(await h.run("crystals", "--run", "true"), { status: "unavailable", reason: "memory index unavailable for this agent" });
@@ -660,8 +520,9 @@ function crystalsGateHarness(t: TestContext, options: Pick<RuntimeOptions, "plug
       x: 0, y: 0, representativeRank: index + 1, sourceModifiedAt: at, eventTime: at, eventTimeBasis: "path" as const,
       eventTimeSource: path, sourcePaths: [path], sourceCollections: ["memory"], chunkPos: 0, chunkLen: text.length };
   });
+  // Return an unrelated served model ID (not a dated snapshot) to prove the gate disables strict model matching.
   const fetch = t.mock.method(globalThis, "fetch", async (..._params: Parameters<typeof globalThis.fetch>) =>
-    Response.json({ model: "liquid/d1.2-ultra", answers: { worthy: { type: "noul", noul: 0.2 } } }));
+    Response.json({ model: "liquid/d1.2-ultra-mini", answers: { worthy: { type: "noul", noul: 0.2 } } }));
   let synthesized = 0;
   const runner: Pick<StewardRunner, "complete"> = {
     async complete() { synthesized++; throw new Error("a gated cluster must not reach synthesis"); },
@@ -721,9 +582,10 @@ test("memory-steward overnight is read-only (never creating a database) and --ru
   const hourNow = new Date().getHours();
   // A quiet window that excludes the current hour: the scheduled pass must wait, an operator --run must not.
   const quiet = { quietHoursStartHour: (hourNow + 2) % 24, quietHoursEndHour: (hourNow + 3) % 24 };
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, crystals: { enabled: false }, overnight: quiet },
-  () => ({ createRunner: () => runnerAvailable ? postmortemRunner(calls) : undefined }));
+  const pluginConfig = resolveConfig({ responseAudit: { enabled: true, senderIds: ["sender"] } });
+  const cohort = configuredResponseCohort(pluginConfig)!;
+  const h = harness(t, disableAllStewards({ overnight: { enabled: true, ...quiet } }),
+  () => ({ pluginConfig, createRunner: () => runnerAvailable ? postmortemRunner(calls) : undefined }));
   const exitCode = process.exitCode;
   t.after(() => { process.exitCode = exitCode; });
   const empty = await h.run("overnight", "--agent", "main");
@@ -735,11 +597,9 @@ test("memory-steward overnight is read-only (never creating a database) and --ru
   assert.equal(existsSync(h.dbPath), false);
 
   runnerAvailable = true;
-  const ledger = new OutcomeLedgerStore(h.dbPath);
-  try {
-    ledger.db.prepare(`INSERT INTO memory_outcomes (id,agent_id,subject_kind,subject_id,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-      VALUES ('o-hurt','main','memory_hit','qmd://memory/old.md','hurt',0.9,'turn-1','{}',?)`).run(Date.now() - HOUR);
-  } finally { ledger.close(); }
+  new ResponseAuditStore(h.dbPath).close();
+  using db = new DatabaseSync(h.dbPath);
+  grade(db,"o-hurt",Date.now()-HOUR,"session","correction",true,cohort);
   assert.equal(((await h.run("overnight")).summary as { pendingHurtOutcomes?: number }).pendingHurtOutcomes, 1);
 
   await h.runtime.tick();
@@ -754,7 +614,7 @@ test("memory-steward overnight is read-only (never creating a database) and --ru
   const report = await h.run("overnight", "--limit", "5");
   assert.equal((report.summary as { postmortems: number }).postmortems, 1);
   assert.deepEqual((report.postmortems as { outcomeId: string; rootCause: string }[]).map(({ outcomeId, rootCause }) => [outcomeId, rootCause]),
-    [["o-hurt", "stale_memory"]]);
+    [[`episode:${cohort}:o-hurt`, "stale_memory"]]);
   assert.equal((await h.run("overnight", "--run", "true")).status, "empty", "--run ignores the schedule; the hurt turn is diagnosed once");
   assert.equal((await h.run("status")).overnight, true);
   assert.deepEqual(h.warnings, []);
@@ -764,8 +624,7 @@ test("background ticks open the memory manager only when Crystals or Overnight i
   const calls: string[] = [];
   const fake = fakeMemory();
   const memory: StewardMemoryAccess = { ...fake.memory, deepThought: () => undefined };
-  const h = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false } }, () => ({ memory: () => memory, createRunner: () => postmortemRunner(calls) }));
+  const h = harness(t, disableAllStewards({ crystals: { enabled: true }, overnight: { enabled: true } }), () => ({ memory: () => memory, createRunner: () => postmortemRunner(calls) }));
   await h.runtime.tick();
   assert.equal(h.runtime.lastCrystalsResults().get("main")?.status, "ok");
   assert.equal(h.runtime.lastOvernightResults().get("main")?.status, "empty");
@@ -779,9 +638,8 @@ test("background ticks open the memory manager only when Crystals or Overnight i
   const hourNow = new Date().getHours();
   const quietFake = fakeMemory();
   const quietMemory: StewardMemoryAccess = { ...quietFake.memory, deepThought: () => undefined };
-  const quiet = harness(t, { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-    expectations: { enabled: false }, crystals: { enabled: false },
-    overnight: { quietHoursStartHour: (hourNow + 2) % 24, quietHoursEndHour: (hourNow + 3) % 24 } },
+  const quiet = harness(t, disableAllStewards({
+    overnight: { enabled: true, quietHoursStartHour: (hourNow + 2) % 24, quietHoursEndHour: (hourNow + 3) % 24 } }),
   () => ({ memory: () => quietMemory, createRunner: () => postmortemRunner(calls) }));
   await quiet.runtime.tick();
   assert.equal(quiet.runtime.lastOvernightResults().get("main")?.status, "outside_quiet_hours");
@@ -790,8 +648,7 @@ test("background ticks open the memory manager only when Crystals or Overnight i
 
 /* ═════════════════════════ Step 4: self-writing skills + Fleet Organism ═════════════════════════ */
 
-const OTHER_PASSES_OFF = { peopleShadow: { enabled: false }, captainsLog: { enabled: false }, outcomeLedger: { enabled: false },
-  expectations: { enabled: false }, crystals: { enabled: false }, overnight: { enabled: false } };
+const OTHER_PASSES_OFF = disableAllStewards({ skills: { enabled: true } });
 const LIVE_SKILL = "---\nname: deploy\ndescription: Deploy things.\n---\n\n# Deploy\n\n1. Ship it.\n";
 
 /** A workspace with one live `skills/deploy/SKILL.md`, and the plugin config whose `skills` corpus roots it. */
@@ -1230,33 +1087,278 @@ test("the Skills replay resolves its decision key via the host credential; a mis
   assert.deepEqual(missing.endpoints, [], "a set apiKeyFile is fail-closed");
 });
 
-test("the post-Captain's-Log expectation check resolves its d1.2 key via the host credential, fail-closed on a missing key file", async t => {
-  withoutAmbientCodexKey(t);
-  const tokens: string[] = [];
-  t.mock.method(globalThis, "fetch", async (...[, init]: Parameters<typeof globalThis.fetch>) => {
-    tokens.push(new Headers(init?.headers).get("authorization") ?? "");
-    const { questions } = JSON.parse(String(init?.body)) as { questions: Record<string, unknown> };
-    return Response.json({ model: "liquid/d1.2-ultra", answers: Object.fromEntries(Object.keys(questions).map(ref => [ref, {
-      type: "choice", choice: "still_open", confidence: 1, probabilities: { still_open: 1, resolved: 0, broken: 0 } }])) });
+test("people_shadow auto-syncs stale Slack is_bot identities before running people learning", async t => {
+  const syncedAccounts: string[] = [];
+  const pluginConfig = resolveConfig({
+    people: { enabled: true, whisperer: { enabled: true }, slackDirectory: { autoSyncIntervalMinutes: 1440, autoSyncMaxEntriesPerRun: 0 } },
   });
-  const host = hostLookup();
-  const hosted = closeLoopHarness(t, [APPROVAL], undefined, {}, { hostCredential: host.hostCredential });
-  await hosted.runtime.tick();
-  assert.equal(hosted.runtime.lastCaptainsLogResults().get("main")?.status, "appended");
-  assert.deepEqual(hosted.runtime.lastCaptainsLogResolutions().get("main"), { checked: 1, resolved: 0 });
-  assert.deepEqual([...new Set(tokens)], ["Bearer host-provider-key"]);
-  assert.deepEqual(host.endpoints, [resolveConfig({}).decisionModel.endpoint]);
-  assert.deepEqual(hosted.warnings, []);
+  const runner: Pick<StewardRunner, "complete"> = { complete: async () => { throw new Error("unexpected model call"); } };
+  const h = harness(t, { ...OTHER_PASSES_OFF, peopleShadow: { enabled: true, mode: "publish" }, skills: { enabled: false } }, () => ({
+    pluginConfig,
+    createRunner: () => runner,
+    slackDirectory: () => ({
+      async listUsers({ accountId, onPage }) {
+        syncedAccounts.push(accountId);
+        const page = [{ id: "U_STALE", name: "Morgan", isBot: false, isDeactivated: false }];
+        if (onPage) { await onPage(page); return { entries: [], nextCursor: null }; }
+        return { entries: page, nextCursor: null };
+      },
+    }),
+  }));
+  const seed = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  seed.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_STALE", displayName: "Morgan" });
+  assert.equal(seed.findIdentity("slack", "default", "U_STALE")?.isBot, null);
+  seed.close();
 
-  tokens.length = 0;
-  const missing = hostLookup();
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "steward-missing-key-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const closed = closeLoopHarness(t, [APPROVAL], undefined, {}, { hostCredential: missing.hostCredential,
-    pluginConfig: resolveConfig({ decisionModel: { apiKeyFile: join(root, "absent.key") } }) });
-  await closed.runtime.tick();
-  assert.equal(closed.runtime.lastCaptainsLogResults().get("main")?.status, "appended");
-  assert.deepEqual(closed.runtime.lastCaptainsLogResolutions().get("main"), { checked: 0, resolved: 0, skipped: "no_credential" });
-  assert.deepEqual(tokens, []);
-  assert.deepEqual(missing.endpoints, [], "a set apiKeyFile is fail-closed");
+  await h.runtime.runNow("main", new AbortController().signal, "people_shadow");
+  assert.deepEqual(syncedAccounts, ["default"]);
+  const check = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  const updated = check.findIdentity("slack", "default", "U_STALE");
+  assert.equal(updated?.isBot, false, "is_bot is backfilled automatically during people_shadow");
+  assert.ok(updated?.lastSyncedAt, "last_synced_at is stamped");
+  check.close();
+
+  // Second run within the 24h cooldown does not re-hit Slack.
+  await h.runtime.runNow("main", new AbortController().signal, "people_shadow");
+  assert.deepEqual(syncedAccounts, ["default"]);
+  assert.deepEqual(h.warnings, []);
+});
+
+test("scheduled tick() auto-syncs stale Slack is_bot identities even when createRunner returns undefined", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 1, 0, 0, 0) });
+  const syncedAccounts: string[] = [];
+  const pluginConfig = resolveConfig({
+    people: {
+      enabled: true,
+      whisperer: { enabled: true },
+      todos: { autoResolve: false },
+      slackDirectory: { autoSyncIntervalMinutes: 1440, autoSyncMaxEntriesPerRun: 0 },
+    },
+  });
+  const h = harness(t, disableAllStewards({ peopleShadow: { enabled: true, mode: "publish", intervalMinutes: 60 } }), () => ({
+    pluginConfig,
+    createRunner: () => undefined,
+    slackDirectory: () => ({
+      async listUsers({ accountId, onPage }) {
+        syncedAccounts.push(accountId);
+        const page = [{ id: "U_NO_RUNNER", name: "Taylor", isBot: true, isDeactivated: false }];
+        if (onPage) { await onPage(page); return { entries: [], nextCursor: null }; }
+        return { entries: page, nextCursor: null };
+      },
+    }),
+  }));
+  const seed = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  seed.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_NO_RUNNER", displayName: "Taylor" });
+  seed.close();
+
+  await h.runtime.tick();
+  assert.deepEqual(syncedAccounts, ["default"]);
+  const check = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  assert.equal(check.findIdentity("slack", "default", "U_NO_RUNNER")?.isBot, true);
+  check.close();
+
+  // Add a newly stale identity before the 23h tick so `last_synced_at` freshness alone would trigger sync;
+  // only the 24h attempt cooldown suppresses re-sync at 23h, and at 25h it runs again without a runner.
+  const addStale = new PeopleStore(h.dbPath, { maxOpenTodos: 10, maxBlurbChars: 1200 });
+  addStale.upsertIdentity({ provider: "slack", accountScope: "default", externalId: "U_STALE_2", displayName: "Casey" });
+  addStale.close();
+
+  // At 23h: past the 60m people_shadow interval (so tick() dispatches the pass), still inside the 24h Slack cooldown.
+  t.mock.timers.tick(23 * HOUR);
+  await h.runtime.tick();
+  assert.deepEqual(syncedAccounts, ["default"], "24h Slack auto-sync cooldown suppresses re-sync at 23h even with a new stale row");
+
+  // At 25h: cooldown expired, scheduled tick() without a runner re-syncs Slack.
+  t.mock.timers.tick(2 * HOUR);
+  await h.runtime.tick();
+  assert.deepEqual(syncedAccounts, ["default", "default"], "Slack auto-sync runs again once the 24h cooldown expires");
+  assert.deepEqual(h.warnings, []);
+});
+
+test("overnightInvestigate adapter propagates deep_thought runner usage into the Overnight pass result", async t => {
+  const fake = fakeMemory();
+  let outage = true;
+  const h = harness(t, disableAllStewards({
+    overnight: { enabled: true, postmortemsEnabled: false, preAnswerEnabled: false, voltaireEnabled: true, minReinvestigateMinutes: 0 },
+  }), () => {
+    const dtConfig = resolveStewardConfig({ enabled: true, deepThought: { enabled: true } });
+    const call = (name: string, id: string, args: unknown) => ({ type: "function_call", status: "completed", call_id: id, name,
+      arguments: JSON.stringify(args) });
+    const replies = [
+      { status: "completed", output: [call("search_memory", "c1", { bm25Query: "shipping SLA", vectorQuery: "What is our shipping SLA?" })],
+        usage: { input_tokens: 120, output_tokens: 15 } },
+      { status: "completed", output: [call("submit_result", "c2", { status: "complete", answer: "Shipping SLA is 24 hours.",
+        confidence: "high", citations: [{ source: "qmd://memory/sla.md", quote: "Shipping SLA is 24 hours." }], openQuestions: [] })],
+        usage: { input_tokens: 201, output_tokens: 30 } },
+    ];
+    const dtRunner = createStewardRunner({
+      config: dtConfig,
+      resolveApiKey: async () => "test-token",
+      fetch: async () => outage ? Response.json({ error: { code: "server_is_overloaded", message: "busy" } }, { status: 503 })
+        : Response.json(replies.shift()),
+    });
+    const memory: StewardMemoryAccess = {
+      ...fake.memory,
+      async getMemorySearchManager(params) {
+        const { manager } = await fake.memory.getMemorySearchManager(params);
+        return { manager: { ...manager!, async getCollectionGenerations() { return { memory: 2 }; }, corpusForCollection: c => c } };
+      },
+      deepThought() {
+        return {
+          runner: dtRunner,
+          config: dtConfig.deepThought,
+          decisionModel: resolveConfig({}).decisionModel,
+          getCollectionGenerations: async () => ({ memory: 2 }),
+          runtime: {
+            searchableCorpora: () => ["memory"],
+            async getMemorySearchManager() {
+              return {
+                manager: {
+                  async searchCandidates() {
+                    return [{ path: "qmd://memory/sla.md", startLine: 1, endLine: 2, score: 0.9, vectorScore: 0.9, textScore: 4.2,
+                      snippet: "Shipping SLA is 24 hours.", source: "memory", corpus: "memory" }];
+                  },
+                  async readFile() { return { status: "ok", text: "Shipping SLA is 24 hours.\n", path: "sla.md", from: 1, lines: 1 }; },
+                },
+              } as never;
+            },
+          },
+        };
+      },
+    };
+    return {
+      memory: () => memory,
+      createRunner: () => ({
+        async complete<T>(): Promise<StewardCompleteResult<T>> {
+          return { ok: true, backend: "responses_api", usage: { requests: 1, inputTokens: 100, outputTokens: 20 },
+            data: { shifted: false, shiftType: "none", summary: "Unchanged.", confidence: "high", keyEvidence: [] } as T };
+        },
+      }),
+    };
+  });
+  // Seed a prior derived observation at generation 1 so Voltaire re-investigates at generation 2 via real overnightInvestigate().
+  const dtStore = new DeepThoughtStore(h.dbPath);
+  dtStore.saveDerivedObservation({
+    agentId: "main",
+    question: "What is our shipping SLA?",
+    audienceKey: "workspace",
+    corpora: ["memory"],
+    answer: "Shipping SLA is 24 hours.",
+    confidence: "high",
+    citations: [{ source: "qmd://memory/sla.md", lines: "1-2", quote: "Shipping SLA is 24 hours." }],
+    openQuestions: [],
+    collectionGenerations: { memory: 1 },
+    nowMs: Date.now() - 2 * HOUR,
+  });
+  dtStore.close();
+
+  const failed = await h.run("overnight", "--run", "true");
+  assert.deepEqual(failed.errors, ["voltaire:transient_provider"]);
+  outage = false;
+  const ran = await h.run("overnight", "--run", "true");
+  assert.equal((ran.voltaire as { investigated: number }).investigated, 1);
+  // Identical conclusion skips the diff call; all usage comes strictly from overnightInvestigate() -> StewardRunner.
+  assert.deepEqual(ran.usage, { requests: 2, inputTokens: 321, outputTokens: 45 });
+});
+
+test("an index startup failure schedules Overnight retry without consuming the due window", async t => {
+  const exitCode = process.exitCode;
+  t.after(() => { process.exitCode = exitCode; });
+  let opens = 0;
+  const h = harness(t, disableAllStewards({ overnight: { enabled: true, intervalMinutes: 720, voltaireEnabled: true } }), () => ({
+    createRunner: () => postmortemRunner([]),
+    memory: () => ({ deepThought: () => undefined, async getMemorySearchManager() {
+      if (++opens === 1) throw new Error("busy");
+      return { manager: null, error: "busy" };
+    } }),
+  }));
+  const before = Date.now();
+  await h.runtime.tick();
+  const result = h.runtime.lastOvernightResults().get("main")!;
+  assert.partialDeepStrictEqual(result, { status: "failed", reason: "index_unavailable" });
+  assert.ok(result.nextDueAt! >= before + HOUR / 4 && result.nextDueAt! <= Date.now() + HOUR / 4);
+  await h.runtime.tick();
+  assert.equal(opens, 1);
+  const manual = await h.run("overnight", "--run", "true");
+  assert.partialDeepStrictEqual(manual, { status: "failed", reason: "index_unavailable" });
+  assert.ok(Number(manual.nextDueAt) >= before + HOUR / 2 && Number(manual.nextDueAt) <= Date.now() + HOUR / 2);
+  assert.equal(opens, 2);
+  for (const hours of [1, 2, 4, 8, 12, 12]) {
+    const retry = await h.run("overnight", "--run", "true");
+    assert.ok(Number(retry.nextDueAt) >= before + hours * HOUR && Number(retry.nextDueAt) <= Date.now() + hours * HOUR);
+  }
+});
+
+test("an unconfigured index is a normal empty Overnight pass on the tick and CLI", async t => {
+  const h = harness(t, disableAllStewards({ overnight: { enabled: true, intervalMinutes: 720, voltaireEnabled: true } }), () => ({
+    createRunner: () => postmortemRunner([]),
+    memory: () => ({ deepThought: () => undefined, async getMemorySearchManager() { return { manager: null }; } }),
+  }));
+  const before = Date.now();
+  await h.runtime.tick();
+  for (const result of [h.runtime.lastOvernightResults().get("main")!, await h.run("overnight", "--run", "true")]) {
+    assert.partialDeepStrictEqual(result, { status: "empty", errors: [] });
+    assert.ok(Number(result.nextDueAt) >= before + 12 * HOUR);
+  }
+});
+
+test("manual skills --run leaves an eligible pending patch for scheduled auto-apply", async t => {
+  let ws!: ReturnType<typeof skillsWorkspace>;
+  const h = harness(t, disableAllStewards({ skills: { enabled: true, autoApplyEnabled: true, minPitfallEvidence: 1 } }), root => {
+    ws = skillsWorkspace(root, { responseAudit: { enabled: true, senderIds: ["sender"] } });
+    return { pluginConfig: ws.pluginConfig, workspaceDirForAgent: () => ws.workspace, createRunner: () => postmortemRunner([]),
+      memory: () => ({ async getMemorySearchManager() { return { manager: null }; }, async skillCatalog() { return []; } }) };
+  });
+  const cohort = configuredResponseCohort(ws.pluginConfig);
+  assert.ok(cohort);
+  using db = openRecallLedger(h.dbPath);
+  const at = Date.now() - HOUR;
+  openedSkill(db, ws.live, "turn", at);
+  grade(db, "1", at, "turn", "correction", false, cohort);
+  const content = LIVE_SKILL + "\n## Pitfalls\n\n- Check flags.\n";
+  seedProposals(h.dbPath, { ...descriptionUpdate(ws.live), kind: "pitfall_patch", proposedDescription: null,
+    proposedContent: content, evidence: { evidenceIds: [`incident:${cohort}:1`] } });
+  assert.equal((await h.run("skills", "--run", "true")).status, "ok");
+  assert.equal(readFileSync(ws.live, "utf8"), LIVE_SKILL);
+  assert.equal(((await h.run("skills", "--status", "pending")).proposals as unknown[]).length, 1);
+  await h.runtime.runNow("main", new AbortController().signal, "steward_skills");
+  assert.equal(readFileSync(ws.live, "utf8"), LIVE_SKILL, "OODA operator runs are draft-only too");
+  await h.run("requeue", "--kind", "steward_skills", "--scope", "main");
+  await h.runtime.tick();
+  assert.equal(h.runtime.lastSkillsResults().get("main")?.autoApplied, 1);
+  assert.equal(readFileSync(ws.live, "utf8"), content);
+  await h.runtime.tick();
+  assert.equal(h.runtime.lastSkillsResults().get("main")?.status, "not_due");
+});
+
+test("only enabled Response Audit attaches a matching historical episode to scheduled outcomes", async t => {
+  for (const enabled of [false, true]) {
+    const pluginConfig = resolveConfig({ responseAudit: { enabled, senderIds: ["sender"] } });
+    const h = harness(t, disableAllStewards({ outcomeLedger: { enabled: true } }), () => ({ pluginConfig }));
+    const at = Date.now() - 2 * HOUR;
+    writeRecallBatch(h.dbPath, deliveredMemory(at, "run"));
+    new ResponseAuditStore(h.dbPath).close();
+    using db = new DatabaseSync(h.dbPath);
+    const cohort = responseCohort(pluginConfig.responseAudit, pluginConfig.decisionModel.model, pluginConfig.decisionModel.endpoint);
+    grade(db,"audit",at+20,"session","correction",false,cohort);
+    const report = await h.run("outcomes");
+    assert.equal(report.shortfallsPer100Turns, enabled ? 100 : null);
+    assert.equal((report.byVerdict as { hurt:number }).hurt, Number(enabled));
+  }
+});
+
+test("generic CLI run releases its manager even on failure and never borrows for the retired ledger", async t => {
+  const fake = fakeMemory();
+  let accesses = 0;
+  const h = harness(t, disableAllStewards({ crystals: { enabled: true } }), () => ({
+    memory: () => { accesses++; return fake.memory; },
+  }));
+  assert.equal((await h.run("run", "--kind", "outcome_ledger")).status, "retired");
+  assert.equal(accesses, 0);
+  assert.equal((await h.run("run", "--kind", "memory_crystals")).status, "ok");
+  assert.equal(fake.calls.managers, 1);
+  assert.deepEqual(fake.calls.released, ["main"]);
+  fake.memory.getMemorySearchManager = async () => { throw new Error("index failure"); };
+  await assert.rejects(h.run("run", "--kind", "memory_crystals"), /index failure/);
+  assert.deepEqual(fake.calls.released, ["main", "main"]);
 });

@@ -2,6 +2,7 @@ import type { UnblockMemoryConfig } from "./config.js";
 import type { ResolvedSource } from "./sources.js";
 import { type HostDecisionCredential } from "./decision-client.js";
 import type { WorkerTracker } from "./worker-threads.js";
+export declare function configuredResponseCohort(pluginConfig?: Pick<UnblockMemoryConfig, "responseAudit" | "decisionModel">): string | undefined;
 export declare function responseCohort(config: UnblockMemoryConfig["responseAudit"], model?: string, endpoint?: string): string;
 export type ResponseAuditOptions = {
     agentId: string;

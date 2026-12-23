@@ -1697,3 +1697,118 @@ test("an unchanged complete session skips the checkpoint write; policy, backfill
     store.release(owner);
   } finally { store.close(); }
 });
+
+test("runExtraction routes proposal extraction and validation to separate models, endpoints, and credentials", async t => {
+  const f = await fixture(t);
+  const splitConfig = {
+    ...config(),
+    decisionModel: {
+      enabled: true,
+      endpoint: "https://decisions.example.test/v1/decisions",
+      model: "openai/gpt-6-luna-decisions",
+      apiKey: "validator-key",
+      timeoutMs: 4000,
+    },
+    extractionModel: {
+      endpoint: "https://extract.example.test/v1/extractions",
+      model: "liquid/d1.2-ultra",
+      apiKey: "extractor-key",
+      timeoutMs: 1234,
+    },
+  };
+  let extractArgs: Record<string, unknown> | undefined;
+  let validateArgs: Record<string, unknown> | undefined;
+  const run = await runExtraction({
+    agentId: "main",
+    agentName: "Bill",
+    storePath: f.storePath,
+    config: splitConfig,
+    since: 0,
+    signal: signal(),
+    sessions: () => [session],
+    readPage: async (_id, _name, _s, cursor) => cursor === "c1" ? page("c1", []) : page("c1"),
+    extract: async params => {
+      extractArgs = { apiKey: params.apiKey, endpoint: params.endpoint, model: params.model, timeoutMs: params.timeoutMs };
+      return [proposal];
+    },
+    validate: async params => {
+      validateArgs = { apiKey: params.apiKey, endpoint: params.endpoint, model: params.model };
+      return acceptAll(params);
+    },
+  });
+  assert.equal(run.status, "completed");
+  assert.deepEqual(extractArgs, {
+    apiKey: "extractor-key",
+    endpoint: "https://extract.example.test/v1/extractions",
+    model: "liquid/d1.2-ultra",
+    timeoutMs: undefined,
+  });
+  assert.deepEqual(validateArgs, {
+    apiKey: "validator-key",
+    endpoint: "https://decisions.example.test/v1/decisions",
+    model: "openai/gpt-6-luna-decisions",
+  });
+
+  // Missing extraction key with no existing store fails unavailable and does not create the store file.
+  const f2 = await fixture(t);
+  const noExtKey = await runExtraction({
+    agentId: "main",
+    agentName: "Bill",
+    storePath: f2.storePath,
+    config: {
+      ...splitConfig,
+      extractionModel: { endpoint: "https://extract.example.test/v1/extractions", model: "liquid/d1.2-ultra" },
+    },
+    since: 0,
+    signal: signal(),
+    sessions: () => [session],
+    readPage: async (_id, _name, _s, cursor) => cursor === "c1" ? page("c1", []) : page("c1"),
+  });
+  assert.deepEqual(noExtKey, { status: "unavailable", reason: "Extraction model API key not configured" });
+  assert.equal(existsSync(f2.storePath), false);
+});
+
+test("swapping decisionModel.model or extractionModel.model resumes existing extraction checkpoints without replay", async t => {
+  const f = await fixture(t);
+  const initialCfg = config();
+  const initialFp = extractionPolicyFingerprint({
+    version: EXTRACTION_VERSION,
+    ...initialCfg.extraction,
+    extractorModel: DEFAULTS.decisionModel.model,
+    validatorModel: DEFAULTS.decisionModel.model,
+  });
+  const store = new ExtractionStore(f.storePath), owner = store.claim(false, 0)!;
+  store.checkpoint(session, owner, 0, initialFp);
+  store.commit({
+    session, expected: null, cursor: "c1", context: [],
+    accepted: [{ proposal, observedAt: 1000, judgment: {} }],
+    owner, version: EXTRACTION_VERSION, policyFingerprint: initialFp,
+  });
+  store.release(owner); store.close();
+
+  const cursors: (string | null)[] = [];
+  const next = { ...messages[0]!, id: "m2", timestamp: 2000, text: "I live in Brooklyn." };
+  const swappedCfg = {
+    ...initialCfg,
+    decisionModel: { ...initialCfg.decisionModel, model: "openai/gpt-6-luna-decisions" },
+    extractionModel: { endpoint: "https://codex.unblocklabs.ai/v1/extractions", model: "liquid/d1.2" },
+  };
+  const result = await runExtraction({
+    config: swappedCfg,
+    storePath: f.storePath,
+    agentId: "main",
+    agentName: "Bill",
+    sessions: () => [session],
+    signal: signal(),
+    validate: acceptAll,
+    readPage: async (_id, _name, _s, cursor) => {
+      cursors.push(cursor);
+      return cursor === "c2" ? page("c2", []) : page("c2", [next]);
+    },
+    extract: async () => [{ text: "Bek lives in Brooklyn.", replaces: null, evidence: [{ messageId: "m2", quote: next.text }] }],
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(result.accepted, 1);
+  assert.equal(cursors[0], "c1", "resumes from existing checkpoint after swapping models");
+  assert.ok(!cursors.includes(null), "never rewinds or replays history on model swap");
+});

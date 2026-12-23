@@ -85,6 +85,18 @@ function isSupersededAnalysis(existing, incoming) {
         return true;
     return existing.basis === incoming.basis && existing.status === "complete" && incoming.status !== "complete";
 }
+// A review timestamp can change without changing the assertion ID. Keep the first snapshot for each ID.
+function appendNewAssertions(existing, incoming) {
+    const seen = new Set(existing.map(a => a.id));
+    const merged = [...existing];
+    for (const assertion of incoming) {
+        if (seen.has(assertion.id))
+            continue;
+        seen.add(assertion.id);
+        merged.push(assertion);
+    }
+    return merged;
+}
 /**
  * Re-inventory of a stored run: union of sessions, roster session ids and assertions, keeping the original
  * `createdAt`; sessions no longer readable become source gaps. Drops `refreshedAt` (stamped only on change).
@@ -104,7 +116,7 @@ function mergeManifests(prior, manifest) {
             const old = priorRosterById.get(person.personId);
             return [person.personId, { ...person, sessionIds: [...new Set([...(old?.sessionIds ?? []), ...person.sessionIds])] }];
         })).values()];
-    const assertions = [...new Map([...prior.assertions, ...manifest.assertions].map(a => [a.id, a])).values()];
+    const assertions = appendNewAssertions(prior.assertions, manifest.assertions);
     const { refreshedAt: _incomingRefresh, ...incoming } = manifest;
     return {
         ...incoming,
@@ -238,31 +250,39 @@ export class PeopleLearningStore {
     constructor(path, agentId) {
         this.agentId = agentId;
         this.#db = openMemoryDatabase(path);
-        this.#db.exec(`CREATE TABLE IF NOT EXISTS people_learning_owner (
-        singleton INTEGER PRIMARY KEY CHECK(singleton=1), agent_id TEXT NOT NULL
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS people_learning_runs (
-        id TEXT PRIMARY KEY, manifest TEXT NOT NULL, receipt TEXT, status TEXT NOT NULL, coverage TEXT NOT NULL,
-        reopened_revision TEXT
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS people_learning_receipts (
-        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, receipt TEXT NOT NULL, coverage TEXT NOT NULL, created_at TEXT NOT NULL
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS people_learning_inventories (
-        id TEXT PRIMARY KEY, run_id TEXT NOT NULL, manifest TEXT NOT NULL, captured_at TEXT NOT NULL
-      ) STRICT;
-      CREATE TABLE IF NOT EXISTS people_learning_analysis (
-        run_id TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT NOT NULL, checked_at TEXT NOT NULL
-      ) STRICT;`);
-        const columns = this.#db.prepare("PRAGMA table_info(people_learning_runs)").all();
-        if (!columns.some(col => col.name === "reopened_revision")) {
-            this.#db.exec("ALTER TABLE people_learning_runs ADD COLUMN reopened_revision TEXT");
+        try {
+            this.#db.exec(`CREATE TABLE IF NOT EXISTS people_learning_owner (
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1), agent_id TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS people_learning_runs (
+          id TEXT PRIMARY KEY, manifest TEXT NOT NULL, receipt TEXT, status TEXT NOT NULL, coverage TEXT NOT NULL,
+          reopened_revision TEXT
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS people_learning_receipts (
+          id TEXT PRIMARY KEY, run_id TEXT NOT NULL, receipt TEXT NOT NULL, coverage TEXT NOT NULL, created_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS people_learning_inventories (
+          id TEXT PRIMARY KEY, run_id TEXT NOT NULL, manifest TEXT NOT NULL, captured_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS people_learning_analysis (
+          run_id TEXT PRIMARY KEY, status TEXT NOT NULL, result TEXT NOT NULL, checked_at TEXT NOT NULL
+        ) STRICT;`);
+            const hasReopened = () => this.#db.prepare("PRAGMA table_info(people_learning_runs)").all()
+                .some(col => col.name === "reopened_revision");
+            if (!hasReopened()) {
+                immediateTransaction(this.#db, () => {
+                    if (!hasReopened())
+                        this.#db.exec("ALTER TABLE people_learning_runs ADD COLUMN reopened_revision TEXT");
+                });
+            }
+            this.#db.prepare("INSERT OR IGNORE INTO people_learning_owner VALUES (1,?)").run(agentId);
+            const owner = this.#db.prepare("SELECT agent_id FROM people_learning_owner").get();
+            if (owner && owner.agent_id !== agentId)
+                throw new Error("People learning state belongs to another agent");
         }
-        this.#db.prepare("INSERT OR IGNORE INTO people_learning_owner VALUES (1,?)").run(agentId);
-        const owner = this.#db.prepare("SELECT agent_id FROM people_learning_owner").get();
-        if (owner && owner.agent_id !== agentId) {
+        catch (error) {
             this.#db.close();
-            throw new Error("People learning state belongs to another agent");
+            throw error;
         }
     }
     close() { this.#db.close(); }
@@ -541,8 +561,8 @@ export class PeopleLearningStore {
         if (!options.collectAssertions)
             return undefined;
         const discovered = options.collectAssertions(run.manifest);
-        const mergedAssertions = [...new Map([...run.manifest.assertions, ...discovered].map(a => [a.id, a])).values()];
-        if (jsonHash(mergedAssertions) === jsonHash(run.manifest.assertions))
+        const mergedAssertions = appendNewAssertions(run.manifest.assertions, discovered);
+        if (mergedAssertions.length === run.manifest.assertions.length)
             return undefined;
         const nextManifest = {
             ...run.manifest,

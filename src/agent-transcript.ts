@@ -72,6 +72,8 @@ export type TranscriptReadLimits = {
   maxEvents?: number; maxBytes?: number; minSeq?: number; maxSeq?: number;
   /** Per-event bound on stored compressed and declared decoded bytes. */
   maxCompressedEventBytes?: number;
+  /** Internal Steward-only role pushdown when `maxEvents`/`maxBytes` are unlimited and `message_role` is present. */
+  stewardSeenSeq?: number;
 };
 export type TranscriptWindowLimits = TranscriptReadLimits & {
   /** Zero-based host active positions, independent of durable event sequence. */
@@ -215,10 +217,10 @@ export class AgentTranscriptReader {
    */
   forEachActiveEvent(sessionId: string, visit: (row: AgentTranscriptRow) => boolean | void, limits: TranscriptReadLimits = {}):
     { kind: "ready" } | TranscriptUnavailable {
-    const { maxEvents, maxBytes, minSeq, maxSeq, maxCompressedEventBytes } = limits;
+    const { maxEvents, maxBytes, minSeq, maxSeq, maxCompressedEventBytes, stewardSeenSeq } = limits;
     // Whole-transcript consumers hash this row shape to identify unchanged content.
     return this.forEachWindowEvent(sessionId, ({ seq, eventJson, createdAt }) => visit({ seq, eventJson, createdAt }),
-      { maxEvents, maxBytes, minSeq, maxSeq, maxCompressedEventBytes });
+      { maxEvents, maxBytes, minSeq, maxSeq, maxCompressedEventBytes, stewardSeenSeq });
   }
 
   forEachWindowEvent(sessionId: string, visit: (row: TranscriptWindowRow) => boolean | void, limits: TranscriptWindowLimits = {}):
@@ -244,12 +246,19 @@ export class AgentTranscriptReader {
     const take = limits.takeActiveEvents || -1;
     const order = limits.newestFirst ? "a.active_position DESC" : "a.active_position";
     const anchor = limits.anchorPosition;
-    const roleFilter = limits.messagesOnly && this.#messageRole ? " AND e.message_role IN ('user','assistant')" : "";
+    const useStewardFilter = limits.stewardSeenSeq !== undefined && this.#messageRole
+      && !Number.isFinite(maxEvents) && !Number.isFinite(maxBytes);
+    const roleFilter = limits.messagesOnly && this.#messageRole
+      ? " AND e.message_role IN ('user','assistant')"
+      : useStewardFilter
+        ? " AND (e.message_role IS NULL OR (a.event_seq <= ? AND e.message_role = 'user') OR (a.event_seq > ? AND e.message_role IN ('user','assistant')))"
+        : "";
+    const roleParams = useStewardFilter ? [limits.stewardSeenSeq!, limits.stewardSeenSeq!] : [];
     const ordered = `${ACTIVE_EVENTS_FROM} ${where}${roleFilter} ORDER BY ${order} LIMIT ?`;
     // Never put JSON or zstd blobs in the anchor's distance sorter.
     const nearest = `SELECT a.event_seq seq,a.active_position activePosition FROM session_transcript_active_events a
       ${where} ORDER BY abs(a.active_position-?),a.active_position LIMIT ?`;
-    const bind = anchor === undefined ? [...params, take] : [...params, anchor, take];
+    const bind = anchor === undefined ? [...params, ...roleParams, take] : [...params, anchor, take];
     const payload = `e.event_json eventJson,e.created_at createdAt
       ${this.#compressed ? ",e.event_zstd compressed,e.event_utf8_bytes rawBytes" : ""}`;
     if (Number.isFinite(maxEvents) || Number.isFinite(maxBytes)) {

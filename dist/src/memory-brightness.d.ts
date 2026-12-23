@@ -26,6 +26,7 @@ export declare function memorySubjectId(_corpus: string, path: string): string;
 /** Missing or unavailable evidence is neutral. Never initialize or migrate a ledger on the search path. */
 export declare function computeBrightnessMap(dbOrPath: DatabaseSync | string, options: Pick<BrightnessConfig, "recipe"> & Partial<Pick<BrightnessConfig, "decayRate" | "lookbackDays" | "emotionDecayStretch" | "emotionMaxBonus">> & {
     agentId: string;
+    responseCohort?: string;
     subjects: readonly string[];
     nowMs?: number;
     /** Prior intensity grades a person needs before relative intensity counts (`insideOut.baselineMinInteractions`). */

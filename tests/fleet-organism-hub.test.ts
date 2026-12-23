@@ -14,7 +14,7 @@ import {
   aggregateAbLeaderboard, buildNodeBriefSnapshot, buildNodeTelemetrySnapshot, isFleetAlias, pushNodeSnapshot,
   renderFleetMorningBrief, type NodeTelemetrySnapshot,
 } from "../src/fleet-organism.js";
-import { OutcomeLedgerStore } from "../src/outcome-ledger.js";
+import { memoryHit, signalDatabase } from "./helpers/outcome-signals.js";
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 10, 27);
@@ -22,13 +22,9 @@ const IDS = { nodeId: "charizard", agentId: "main", nowMs: NOW };
 
 /** A real snapshot with one measured `actr_v1` outcome, built through the ledger and the snapshot reader. */
 function measured(overrides: { nodeId?: string; nowMs?: number; sinceHours?: number } = {}): NodeTelemetrySnapshot {
-  const db = new DatabaseSync(":memory:");
+  const db = signalDatabase();
   try {
-    new OutcomeLedgerStore(db).close();
-    const at = (overrides.nowMs ?? NOW) - 100;
-    db.prepare(`INSERT INTO memory_outcomes
-      (id,agent_id,subject_kind,subject_id,recipe_hash,verdict,confidence,evidence_turn_id,signals_json,measured_at)
-      VALUES ('one','main','memory_hit','subject','actr_v1','helped',1,'turn','{"delivered":true}',?)`).run(at);
+    memoryHit(db, "one", "subject", (overrides.nowMs ?? NOW) - 100, true, "main", "actr_v1");
     return buildNodeTelemetrySnapshot(db, { ...IDS, ...overrides });
   } finally {
     db.close();
@@ -410,4 +406,18 @@ test("hub accepts snapshots with and without fallbackSearch, strictly validates 
   const leaderboard = await (await hub.get("/api/v1/ab-leaderboard")).json() as { recipeHash: string; interactiveFallbackPer100Turns: number | null }[];
   assert.deepEqual(leaderboard.map(row => [row.recipeHash, row.interactiveFallbackPer100Turns]).sort(),
     [["actr_v1", null], ["brightness:actr_v1", 25]], "(1 + 9) / (10 + 30) interactive turns");
+});
+
+test("Release 1 sends only legacy telemetry keys and the upgraded hub accepts bounded signal counts", async t => {
+  const hub = await startHub(t, { ingestToken: "node", now: () => NOW });
+  const wire = measured();
+  assert.deepEqual(Object.keys(wire).sort(), ["schemaVersion","nodeId","agentId","collectedAtMs","sinceHours","outcomes",
+    "crystals","expectations","derivedObservations","skillProposals","sentimentDriftFlaggedCount","quarantinedWorkItems","fallbackSearch"].sort());
+  assert.deepEqual(Object.keys(wire.outcomes).sort(), ["total","helped","ignored","hurt","whisperUsedRate","skillOpenRate","shortfallsPer100Turns","byRecipe"].sort());
+  const post = (body: unknown) => hub.post("/api/v1/telemetry",body,"node");
+  assert.equal((await post(wire)).status,200);
+  const outcomeSignals = { whispers: { proactive: { delivered: 1, read: 1 }, manual: { delivered: 0, read: 0 } },
+    skills: { mature: 0, opened: 0 }, audit: { audited: 0, shortfalls: 0, bound: 0 } };
+  assert.equal((await post({ ...wire, outcomeSignals })).status,200);
+  assert.equal((await post({ ...wire, outcomeSignals: { ...outcomeSignals, text: "private" } })).status,400);
 });

@@ -1,5 +1,6 @@
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
+import { type HostDecisionCredential } from "./decision-client.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { type MemoryCandidateManager } from "./memory-search.js";
@@ -53,11 +54,14 @@ type CrystalWhisperOptions = {
 };
 /** Optional: re-order usefulness-qualified finalists by Brightness evidence (never on the `off` recipe). */
 type BrightnessWhisperOptions = BrightnessConfig & {
+    responseCohort?: string;
     dbPathForAgent: (agentId: string) => string;
     baselineMinInteractions?: number;
 };
 export type MemoryWhispererOptions = {
     syntheticInput?: SyntheticInputFilterConfig;
+    extractionModel?: UnblockMemoryConfig["extractionModel"];
+    hostCredential?: HostDecisionCredential;
     derivedObservations?: DerivedObservationWhisperOptions;
     crystals?: CrystalWhisperOptions;
     brightness?: BrightnessWhisperOptions;
@@ -85,7 +89,9 @@ type RecallLedgerSink = {
 export declare function warnIfMemoryWhispererCredentialMissing(params: {
     config: Pick<UnblockMemoryConfig["memoryWhisperer"], "enabled">;
     decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "apiKey" | "apiKeyFile">;
+    extractionModel?: UnblockMemoryConfig["extractionModel"];
     resolve: () => Promise<string | undefined>;
+    resolveExtraction?: () => Promise<string | undefined>;
     warn: (message: string) => void;
     hostProviders?: boolean;
 }): Promise<boolean>;

@@ -22,7 +22,7 @@ const peopleConfig: UnblockMemoryConfig["people"] = {
   learning: { enabled: false },
   enabled: true,
   whisperer: { enabled: true, maxChars: 1200, siblingChatTypes: ["direct"] },
-  todos: { maxOpen: 10 },
+  todos: { maxOpen: 10, autoResolve: true, incompleteIdentityExpireMinutes: 10080, softDeleteReviewExpireMinutes: 10080 },
 };
 
 type Tool = {

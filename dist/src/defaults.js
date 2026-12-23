@@ -13,6 +13,7 @@ const probabilities = new Set([
     "defaultMinProbability", "minClaimSupport", "minRedundancy", "minClusterConfidence",
     "defaultMinNoise", "triageNoiseThreshold", "triageEvidenceHigh", "triageEvidenceLow",
     "primerUncertainFloor", "scoreHigh", "scoreLow", "gateMinScore", "corpusMinScore", "planningTurnShare",
+    "vacuumMinFreelistRatio",
 ]);
 const deprecatedKeys = {
     extraction: {
@@ -52,26 +53,29 @@ const unlimited = new Set([
     "skillWhisperer.maxRedactionChars", "myTurn.maxTrackedSessions", "myTurn.maxRunsPerSession",
     "safetyWhisperer.maxTrackedSessions", "safetyWhisperer.maxRunsPerSession", "safetyWhisperer.defaultHistoryMessages",
     "review.maxCitations", "review.maxCitationPathChars",
-    "steward.maxActiveBackground", "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs",
-    "steward.overnightDailyLogMaxSources", "steward.work.maxStrikes",
-    "steward.provider.maxTransientRetries", "steward.provider.maxSchemaRetries", "steward.provider.maxResponseBytes",
+    "steward.maxActiveBackground", "steward.maxPassMinutes", "steward.skillApply.lockWaitMs", "steward.skillApply.lockStaleMs",
+    "steward.overnightDailyLogMaxSources", "steward.overnightMaxExcerptChars", "steward.work.maxStrikes",
+    "steward.provider.maxTransientRetries", "steward.provider.maxConsecutiveFailures", "steward.provider.maxSchemaRetries", "steward.provider.maxResponseBytes",
     "manager.watchRetries", "manager.maxDuplicateGroups",
     "extraction.intervalMinutes", "extraction.historyMessages", "extraction.maxBatches",
     "extraction.maxProposals", "extraction.maxFactChars", "extraction.maxQuoteChars", "extraction.maxEvidencePerProposal",
     "extraction.validatorConcurrency",
     "responseAudit.defaultHistoryMessages", "responseAudit.defaultLookbackDays", "responseAudit.defaultMaxEpisodes",
-    "responseAudit.defaultIntervalMinutes", "responseAudit.maxSessionsPerPass", "responseAudit.episodeConcurrency",
+    "responseAudit.defaultIntervalMinutes", "responseAudit.maxSessionsPerPass", "responseAudit.episodeConcurrency", "responseAudit.reviewRefreshLimit",
     "responseAudit.maxSessionEvents", "responseAudit.maxSessionBytes", "responseAudit.maxEpisodeChars",
     "responseAudit.maxFollowupChars", "responseAudit.maxFollowupMessages", "responseAudit.maxFeedbackMessages",
     "responseAudit.memoryCandidateMaxDocChars", "responseAudit.memoryCandidateLimit",
     "insideOut.defaultMaxInteractions", "insideOut.gradeConcurrency",
     "people.defaultWhispererMaxChars", "people.defaultTodosMaxOpen", "people.dossierMaxBytes", "people.slackMaxEntriesPerRun",
+    "people.slackAutoSyncIntervalMinutes", "people.slackAutoSyncMaxEntriesPerRun",
+    "people.todosIncompleteIdentityExpireMinutes", "people.todosSoftDeleteReviewExpireMinutes", "people.primerCacheMaxRows",
     "recallLedger.defaultRetentionDays", "recallLedger.maxQueueSize", "recallLedger.maxBusyRetries",
     // `0` = unlimited preview / never-expiring turn context / unlimited turn contexts (lazy cleanup, not a timer).
     "recallLedger.defaultFallbackPreviewMaxChars", "recallLedger.defaultTurnContextTtlMs", "recallLedger.defaultMaxTurnContexts",
     "transcripts.maxEvents", "transcripts.maxBytes", "transcripts.maxCompressedEventBytes",
     "syntheticInput.headerScanChars", "loggie.maxSpeakerLabelChars",
-    "sessionSync.maxAgeDays", "sessionSync.maxConcurrentWorkers",
+    "sessionSync.maxAgeDays", "sessionSync.maxConcurrentWorkers", "sessionSync.unchangedBatchSize",
+    "sqlite.readerCacheMaxEntries",
     "fleetOrganism.maxAliasLength",
 ]);
 const unlimitedSections = ["steward.peopleShadow.", "eventsTools."];
@@ -103,6 +107,13 @@ const ranges = {
     "sessionSync.maxWakeDeferralMs": [0, TIMER],
     "startup.jitterMaxMs": [0, TIMER],
     "sqlite.hotPathBusyTimeoutMs": [0, TIMER],
+    // Compared against wall-clock deltas (never armed as timers): `0` = immediate / no cooldown.
+    "qmdMaintenance.supersededOptimizeIntervalMs": [0, COUNT],
+    "qmdMaintenance.vacuumCooldownMs": [0, COUNT],
+    // `0` = return every free page.
+    "qmdMaintenance.incrementalVacuumPages": [0, COUNT],
+    // `0` = wait for the deferred FTS optimize to finish.
+    "qmdMaintenance.shutdownFlushTimeoutMs": [0, TIMER],
 };
 function readJson(path) {
     try {

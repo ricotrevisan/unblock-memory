@@ -2,6 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULTS } from "../src/defaults.js";
 import {
+  effectiveExtraction,
+  extractWithModel,
+  resolveExtractionCredential,
+  sharesDecisionCredential,
+} from "../src/decision-client.js";
+import { listField } from "@unblocklabs/decisions";
+import {
   conversationText, groundAnchors, planningBudgetMs, planRecall, recallGate, sliceHeadSafe, topicQueries,
 } from "../src/memory-query-v2.js";
 import { fallbackQueries } from "../src/query-generator.js";
@@ -133,7 +140,11 @@ test("grounded extraction yields one query pair per verbatim topic and discards 
   const requests = mockModel(t, {
     gate: () => noul({ need_recall: 0.9 }),
     extract: body => {
-      assert.equal(body.state, conversationText(conversation), "extraction state is the plain transcript");
+      assert.equal(body.state, [
+        "User: Sarah sent invoice INV-2207 yesterday.",
+        "Assistant: Noted. Pearl's disk alert also fired on pearlperelel.",
+        "Current request: Check Sarah's invoice and Pearl's disk",
+      ].join("\n"), "extraction state is the plain transcript");
       const fields = body.fields as { topics: { type: string; items: string; instructions: string } };
       assert.equal(fields.topics.type, "list");
       assert.equal(fields.topics.items, "text");
@@ -301,4 +312,186 @@ test("bounded topic pairs are deduplicated before the maxTopics cap", () => {
   assert.deepEqual(topics.map(topic => topic.lex), [prefix, "Sarah", "Pearl"]);
   assert.deepEqual(topicQueries(["Sarah", "Pearl", "Olympus", "Rust"], "Now", 0).map(topic => topic.lex),
     ["Sarah", "Pearl", "Olympus", "Rust"]);
+});
+
+test("planRecall routes gate and topic extraction to separate endpoints, models, and credentials", async t => {
+  const seen: { url: string; auth: string; model: string }[] = [];
+  t.mock.method(globalThis, "fetch", async (...[url, init]: Parameters<typeof fetch>) => {
+    const body = JSON.parse(String(init?.body)) as { model: string };
+    seen.push({ url: String(url), auth: new Headers(init?.headers).get("authorization") ?? "", model: body.model });
+    if (String(url).endsWith("/v1/extractions")) {
+      return Response.json({ model: body.model, answers: { topics: { type: "list", value: ["Sarah"] } } });
+    }
+    return Response.json({ model: body.model, answers: { need_recall: { type: "noul", noul: 0.9 } } });
+  });
+
+  const plan = await planRecall({
+    apiKey: "dec-key",
+    endpoint: "https://decisions.example.test/v1/decisions",
+    model: "openai/gpt-6-luna-decisions",
+    timeoutMs: 400,
+    extraction: {
+      apiKey: "ext-key",
+      endpoint: "https://extract.example.test/v1/extractions",
+      model: "liquid/d1.2-ultra",
+      timeoutMs: 400,
+    },
+    conversation,
+    asOf,
+    corpora: ["memory"],
+    signal: signal(),
+  });
+  assert.equal(plan.shouldRecall, true);
+  assert.deepEqual(plan.anchors, ["Sarah"]);
+  assert.deepEqual(seen.find(r => r.url.endsWith("/v1/decisions")), {
+    url: "https://decisions.example.test/v1/decisions",
+    auth: "Bearer dec-key",
+    model: "openai/gpt-6-luna-decisions",
+  });
+  assert.deepEqual(seen.find(r => r.url.endsWith("/v1/extractions")), {
+    url: "https://extract.example.test/v1/extractions",
+    auth: "Bearer ext-key",
+    model: "liquid/d1.2-ultra",
+  });
+
+  // Missing extraction key degrades to deterministic fallback while the gate still runs.
+  seen.length = 0;
+  const fallback = await planRecall({
+    ...access,
+    extraction: { apiKey: undefined, endpoint: "https://extract.example.test/v1/extractions", model: "liquid/d1.2-ultra" },
+    conversation,
+    asOf,
+    corpora: ["memory"],
+    signal: signal(),
+  });
+  assert.equal(fallback.shouldRecall, true);
+  assert.equal(fallback.queryFallback, true);
+  assert.equal(fallback.extractionFallback?.reason, "missing_key");
+  assert.equal(seen.length, 1);
+  assert.match(seen[0]!.url, /\/v1\/decisions$/u);
+});
+
+test("extractWithModel rejects null endpoint without fetching and isolates cross-origin credentials", async t => {
+  const fetchSpy = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected fetch"); });
+  await assert.rejects(
+    extractWithModel({ apiKey: "typesafe-key", endpoint: null, model: "jev-1.13.0", signal: signal() },
+      "text", { topics: listField({ items: "text" }) }),
+    err => err instanceof Error && /Extraction endpoint is not configured/u.test(err.message),
+  );
+  assert.equal(fetchSpy.mock.callCount(), 0);
+
+  const decisionModel = { enabled: true, endpoint: "https://decisions.example.test/v1/decisions", model: "openai/gpt-6-luna-decisions", apiKey: "dec-inline", timeoutMs: 4000 };
+  assert.equal(sharesDecisionCredential(decisionModel, { model: "liquid/d1.2-ultra" }), true);
+  assert.equal(await resolveExtractionCredential(decisionModel, { model: "liquid/d1.2-ultra" }), "dec-inline");
+
+  const crossOrigin = { endpoint: "https://extract.example.test/v1/extractions", model: "liquid/d1.2-ultra" };
+  assert.equal(sharesDecisionCredential(decisionModel, crossOrigin), false);
+  assert.equal(await resolveExtractionCredential(decisionModel, crossOrigin), undefined);
+  let queriedEndpoint: string | undefined;
+  assert.equal(
+    await resolveExtractionCredential(decisionModel, crossOrigin, ep => { queriedEndpoint = ep; return "host-ext-key"; }),
+    "host-ext-key",
+  );
+  assert.equal(queriedEndpoint, "https://extract.example.test/v1/extractions");
+
+  const missingFile = { endpoint: "https://decisions.example.test/v1/extractions", apiKeyFile: "/nonexistent/ext-key.env" };
+  assert.equal(await resolveExtractionCredential(decisionModel, missingFile, () => "host-ext-key"), undefined);
+  assert.equal(effectiveExtraction({ ...decisionModel, endpoint: "https://api.typesafe.ai/v1/systemone" }).endpoint, undefined);
+});
+
+test("planRecall defaults extraction endpoint when omitted, rejects non-derivable gate paths, and honors explicit extraction.timeoutMs", async t => {
+  const seen: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    seen.push(url);
+    const body = JSON.parse(String(init?.body)) as { model?: string; fields?: Record<string, unknown> };
+    if (body.fields) {
+      return Response.json({
+        model: body.model ?? "liquid/d1.2-ultra",
+        answers: { topics: { type: "list", value: ["Sarah"], p_null: 0 } },
+      });
+    }
+    return Response.json({ model: body.model ?? "liquid/d1.2-ultra", answers: { need_recall: { type: "noul", noul: 0.9 } } });
+  });
+
+  // Omitted endpoint falls back to default Codex /v1/decisions and /v1/extractions.
+  const defaulted = await planRecall({
+    apiKey: "default-key",
+    conversation,
+    asOf,
+    corpora: ["memory"],
+    signal: signal(),
+  });
+  assert.equal(defaulted.shouldRecall, true);
+  assert.equal(defaulted.queryFallback, false);
+  assert.deepEqual(defaulted.anchors, ["Sarah"]);
+  assert.ok(seen.some(u => u.endsWith("/v1/decisions")));
+  assert.ok(seen.some(u => u.endsWith("/v1/extractions")));
+
+  // Custom non-/decisions gate endpoint with no extraction override must NOT POST extraction to the gate URL.
+  seen.length = 0;
+  const customGate = await planRecall({
+    apiKey: "custom-key",
+    endpoint: "https://proxy.example.test/custom-decisions",
+    conversation,
+    asOf,
+    corpora: ["memory"],
+    signal: signal(),
+  });
+  assert.equal(customGate.shouldRecall, true);
+  assert.equal(customGate.queryFallback, true);
+  assert.equal(customGate.extractionFallback?.reason, "error");
+  assert.deepEqual(seen, ["https://proxy.example.test/custom-decisions"]);
+});
+
+test("planRecall lets explicit extraction.timeoutMs override extractTimeoutMs and planningTimeoutMs", async t => {
+  t.mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body)) as { model?: string; fields?: Record<string, unknown> };
+    if (body.fields) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, 110);
+        init?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(init.signal!.reason); }, { once: true });
+      });
+      return Response.json({
+        model: body.model ?? "liquid/d1.2-ultra",
+        answers: { topics: { type: "list", value: ["Sarah"], p_null: 0 } },
+      });
+    }
+    return Response.json({ model: body.model ?? "liquid/d1.2-ultra", answers: { need_recall: { type: "noul", noul: 0.9 } } });
+  });
+
+  // Without explicit extraction.timeoutMs, extractTimeoutMs=40 aborts the 110ms extraction.
+  const clamped = await planRecall({
+    ...access,
+    extractTimeoutMs: 40,
+    planningTimeoutMs: 40,
+    conversation,
+    asOf,
+    corpora: ["memory"],
+    signal: signal(),
+  });
+  assert.equal(clamped.shouldRecall, true);
+  assert.equal(clamped.queryFallback, true);
+  assert.equal(clamped.extractionFallback?.reason, "error");
+  assert.ok(clamped.extractionFallback?.cause instanceof Error);
+
+  // With explicit extraction.timeoutMs=350, extraction overrides the 40ms stage/planning caps and completes.
+  const expanded = await planRecall({
+    ...access,
+    extractTimeoutMs: 40,
+    planningTimeoutMs: 40,
+    extraction: {
+      apiKey: access.apiKey,
+      endpoint: "https://decisions.example/v1/extractions",
+      model: "liquid/d1.2-ultra",
+      timeoutMs: 350,
+    },
+    conversation,
+    asOf,
+    corpora: ["memory"],
+    signal: signal(),
+  });
+  assert.equal(expanded.shouldRecall, true);
+  assert.equal(expanded.queryFallback, false);
+  assert.deepEqual(expanded.anchors, ["Sarah"]);
 });

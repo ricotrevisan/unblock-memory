@@ -2,6 +2,7 @@ import { DEFAULTS } from "./defaults.js";
 import { emitFleetEvent } from "./fleet-events.js";
 import { FallbackSearchTracker } from "./fallback-search.js";
 import { nonBlank } from "./guards.js";
+import { configuredResponseCohort } from "./response-audit.js";
 import { brightnessRecipeHash } from "./memory-brightness.js";
 import { RecallLedgerWriter } from "./recall-ledger.js";
 import { queryUserText } from "./response-text.js";
@@ -63,10 +64,12 @@ export function createRecallTelemetry(options) {
 }
 /** Build shared `registerMemoryWhisperer` options for OpenClaw and OODA hosts, preserving host-specific audience hooks. */
 export function buildMemoryWhispererOptions(options) {
-    const { config, dbPathForAgent, getCollectionGenerations, telemetry: { trackCrystals, writer, brightness }, derivedAudienceKey, crystalAudience } = options;
+    const { config, dbPathForAgent, getCollectionGenerations, telemetry: { trackCrystals, writer, brightness }, derivedAudienceKey, crystalAudience, hostCredential } = options;
     const whisperer = config.memoryWhisperer;
     return {
         syntheticInput: config.syntheticInput,
+        ...(config.extractionModel ? { extractionModel: config.extractionModel } : {}),
+        ...(hostCredential ? { hostCredential } : {}),
         ...(whisperer.derivedObservations ? {
             derivedObservations: {
                 dbPathForAgent,
@@ -95,6 +98,7 @@ export function buildMemoryWhispererOptions(options) {
         ...(brightness ? {
             brightness: {
                 ...brightness,
+                responseCohort: configuredResponseCohort(config),
                 dbPathForAgent,
                 baselineMinInteractions: config.insideOut.baselineMinInteractions,
             },
@@ -102,7 +106,7 @@ export function buildMemoryWhispererOptions(options) {
         ...(whisperer.recipeHash ? { recipeHash: whisperer.recipeHash } : {}),
     };
 }
-/** Canonical skill paths only (what `skill_open_events` / `memory_outcomes` record), first entry per canonical file. */
+/** Canonical skill paths only (what `skill_open_events` records), first entry per canonical file. */
 export async function canonicalSkillCatalog(runtime, params) {
     const canonical = new Map();
     for (const entry of await runtime.listSkills(params)) {
@@ -111,4 +115,24 @@ export async function canonicalSkillCatalog(runtime, params) {
             canonical.set(path, { ...entry, path });
     }
     return [...canonical.values()];
+}
+/** Expand the repo-wide `0 = unlimited` convention for session expansion tokens before handing corpora to the runtime. */
+export function normalizeRuntimeCorpora(corpora) {
+    return corpora.map(corpus => corpus.kind === "sessions" && corpus.maxExpandedTokens === 0
+        ? { ...corpus, maxExpandedTokens: Infinity } : corpus);
+}
+/** Expand `0 = inherit host deadline` and `0 = unlimited hints` consistently across OpenClaw and OODA hosts. */
+export function normalizeWhispererBudgets(config, whispererDeadlineMs) {
+    const whisperer = config.memoryWhisperer;
+    return {
+        memory: {
+            ...whisperer,
+            maxHints: whisperer.maxHints || Infinity,
+            timeoutMs: whisperer.timeoutMs || whispererDeadlineMs,
+            minJudgeBudgetMs: whisperer.timeoutMs === 0 ? 0 : whisperer.minJudgeBudgetMs,
+        },
+        safetyConfig: config.safetyWhisperer.timeoutMs === 0
+            ? { ...config, safetyWhisperer: { ...config.safetyWhisperer, timeoutMs: whispererDeadlineMs } }
+            : config,
+    };
 }

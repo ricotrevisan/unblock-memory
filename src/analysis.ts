@@ -72,6 +72,8 @@ type MemoryAnalysisMember = {
   /** UTF-16 offset/length of this chunk inside the indexed document (`content.doc`). */
   chunkPos: number;
   chunkLen: number;
+  startLine?: number;
+  endLine?: number;
   /** EVERY distinct active `documents.collection` holding this hash (uncapped): the ACL input. */
   sourceCollections: string[];
 };
@@ -218,6 +220,13 @@ export function ensureMemoryAnalysisSchema(db: AnalysisDatabase): void {
 
     CREATE INDEX IF NOT EXISTS idx_memory_analysis_memberships_cluster
       ON memory_analysis_memberships(run_id, cluster_id, representative_rank);
+
+    CREATE INDEX IF NOT EXISTS idx_memory_analysis_memberships_rep_order
+      ON memory_analysis_memberships(
+        run_id, cluster_id,
+        CASE WHEN representative_rank IS NULL THEN 1 ELSE 0 END,
+        representative_rank, probability DESC, outlier_score, hash, seq
+      );
 
     CREATE TABLE IF NOT EXISTS memory_analysis_duplicate_occurrences (
       run_id TEXT NOT NULL,
@@ -571,7 +580,7 @@ const MEMBERSHIP_KEYS = `SELECT m.run_id, m.hash, m.seq, m.cluster_id, m.probabi
  * Run one page read (count, key selection, hydration, aliases) on a single SQLite read snapshot, so a concurrent
  * recluster/sync commit can never mix orderings or counts across its queries. Joins an outer transaction as-is.
  */
-function readSnapshot<T>(db: AnalysisDatabase, read: () => T): T {
+export function readSnapshot<T>(db: AnalysisDatabase, read: () => T): T {
   const handle = db as { inTransaction?: boolean; isTransaction?: boolean };
   if (handle.inTransaction ?? handle.isTransaction) return read();
   db.exec("BEGIN DEFERRED");
@@ -655,6 +664,7 @@ function members(
       text,
       sourcePaths: aliases,
       ...(options.includeAllSourcePaths ? { allSourcePaths: sourcePaths(paths ??= prepareSourcePaths(db), row.hash, Infinity) } : {}),
+      ...(sort.startsWith("date_") && row.event_time === null ? chunkLines(row.doc, row.pos, row.chunk_len) : {}),
       chunkPos: row.pos,
       chunkLen: row.chunk_len,
       sourceCollections: (collections ??= prepareSourceCollections(db))
@@ -706,11 +716,20 @@ function buildPage(offset: number, returned: number, total: number): AnalysisPag
 
 function prepareClusterPreviewStatement(db: AnalysisDatabase, clusterId: number) {
   return db.prepare(`
-    SELECT m.hash, m.seq, m.probability, m.pos, m.chunk_len, m.doc
-    FROM memory_analysis_available_memberships m
-    WHERE m.run_id = ? AND m.cluster_id = ?
-    ORDER BY ${representativeOrder(clusterId)}
-    LIMIT 1
+    WITH best AS (
+      SELECT m.hash, m.seq, m.probability
+      FROM memory_analysis_memberships m
+      WHERE m.run_id = ? AND m.cluster_id = ?
+        AND EXISTS (SELECT 1 FROM documents d WHERE d.hash = m.hash AND d.active = 1)
+        AND EXISTS (SELECT 1 FROM content_vectors cv WHERE cv.hash = m.hash AND cv.seq = m.seq)
+        AND EXISTS (SELECT 1 FROM content c WHERE c.hash = m.hash)
+      ORDER BY ${representativeOrder(clusterId)}
+      LIMIT 1
+    )
+    SELECT b.hash, b.seq, b.probability, cv.pos, cv.chunk_len, c.doc
+    FROM best b
+    JOIN content_vectors cv ON cv.hash = b.hash AND cv.seq = b.seq
+    JOIN content c ON c.hash = b.hash
   `);
 }
 
@@ -802,19 +821,24 @@ function readClustersSnapshot(
   }
   const { limit, offset } = normalizePage(requestedLimit, requestedOffset);
   const rows = db.prepare(`
+    WITH page AS MATERIALIZED (
+      SELECT run_id, cluster_id, size, mean_probability
+      FROM memory_analysis_clusters
+      WHERE run_id = ?
+      ORDER BY size DESC, cluster_id
+      LIMIT ? OFFSET ?
+    )
     SELECT
-      c.cluster_id,
-      c.size,
+      p.cluster_id,
+      p.size,
       (
         SELECT COUNT(*)
         FROM memory_analysis_available_memberships available
-        WHERE available.run_id = c.run_id AND available.cluster_id = c.cluster_id
+        WHERE available.run_id = p.run_id AND available.cluster_id = p.cluster_id
       ) AS available_size,
-      c.mean_probability
-    FROM memory_analysis_clusters c
-    WHERE c.run_id = ?
-    ORDER BY c.size DESC, c.cluster_id
-    LIMIT ? OFFSET ?
+      p.mean_probability
+    FROM page p
+    ORDER BY p.size DESC, p.cluster_id
   `).all<ClusterRow>(run.id, limit, offset);
   const total = db.prepare("SELECT COUNT(*) AS total FROM memory_analysis_clusters WHERE run_id = ?").get<{ total: number }>(run.id)?.total ?? 0;
   let remainingBytes = DEFAULTS.analysis.totalExcerptMaxBytes;
@@ -1006,6 +1030,11 @@ function loadTemporalAnnotations(db: AnalysisDatabase, annotations: TemporalAnno
   return locations;
 }
 
+function chunkLines(doc: string, pos: number, length: number) {
+  const startLine = doc.slice(0, pos).split("\n").length;
+  return { startLine, endLine: startLine + doc.slice(pos, pos + length).split("\n").length - 1 };
+}
+
 function duplicateGroups(
   db: AnalysisDatabase,
   runId: string,
@@ -1013,27 +1042,43 @@ function duplicateGroups(
   sessionCollections: readonly string[], maxDuplicateGroups: number,
 ) {
   if (members.length === 0) return [];
-  const pageMatch = members.map(() =>
-    "(duplicates.canonical_hash = ? AND duplicates.canonical_seq = ?) OR " +
-    "(duplicates.duplicate_hash = ? AND duplicates.duplicate_seq = ?)").join(" OR ");
-  const pageParams = members.flatMap((member) => [member.hash, member.seq, member.hash, member.seq]);
+  const pageJson = JSON.stringify(members.map((member) => [member.hash, member.seq]));
   const excludeSessions = sessionCollections.length > 0
     ? `duplicate_document.collection NOT IN (${sessionCollections.map(() => "?").join(", ")})`
     : "1 = 1";
-  return db.prepare(`
+  const groups = db.prepare(`
+    WITH page(hash, seq) AS MATERIALIZED (
+      SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+      FROM json_each(?)
+    ),
+    matched_ids AS (
+      SELECT d.rowid AS rid
+      FROM page p
+      CROSS JOIN memory_analysis_duplicate_occurrences d
+      WHERE d.run_id = ? AND d.canonical_hash = p.hash AND d.canonical_seq = p.seq
+      UNION
+      SELECT d.rowid AS rid
+      FROM page p
+      CROSS JOIN memory_analysis_duplicate_occurrences d
+      WHERE d.run_id = ? AND d.duplicate_hash = p.hash AND d.duplicate_seq = p.seq
+    )
     SELECT
       duplicate_document.collection,
       duplicate_document.path,
       duplicates.content_fingerprint,
+      duplicates.duplicate_hash AS hash, MIN(duplicates.duplicate_seq) AS seq,
       COUNT(*) AS occurrence_count
-    FROM memory_analysis_duplicate_occurrences duplicates
-    JOIN (SELECT DISTINCT hash FROM documents WHERE active = 1) canonical_document
-      ON canonical_document.hash = duplicates.canonical_hash
+    FROM matched_ids m
+    JOIN memory_analysis_duplicate_occurrences duplicates
+      ON duplicates.rowid = m.rid
     JOIN documents duplicate_document
       ON duplicate_document.hash = duplicates.duplicate_hash
      AND duplicate_document.active = 1
-    WHERE duplicates.run_id = ?
-      AND (${pageMatch})
+    WHERE EXISTS (
+      SELECT 1 FROM documents canonical_document
+      WHERE canonical_document.hash = duplicates.canonical_hash
+        AND canonical_document.active = 1
+    )
       AND ${excludeSessions}
     GROUP BY duplicate_document.collection, duplicate_document.path,
              duplicates.content_fingerprint
@@ -1045,7 +1090,16 @@ function duplicateGroups(
     path: string;
     content_fingerprint: string;
     occurrence_count: number;
-  }>(runId, ...pageParams, ...sessionCollections);
+    hash: string;
+    seq: number;
+  }>(pageJson, runId, runId, ...sessionCollections);
+  // Hydrate only the first repeated chunk of each admitted group, using QMD's UTF-16 offsets.
+  const chunk = db.prepare(`SELECT c.doc, v.pos, v.chunk_len FROM content_vectors v
+    JOIN content c ON c.hash=v.hash WHERE v.hash=? AND v.seq=?`);
+  return groups.map(({ hash, seq, ...group }) => {
+    const row = chunk.get<{ doc: string; pos: number; chunk_len: number }>(hash, seq);
+    return { ...group, ...(row ? chunkLines(row.doc, row.pos, row.chunk_len) : {}) };
+  });
 }
 
 export type ClusterRead = {

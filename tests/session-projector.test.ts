@@ -331,3 +331,20 @@ test("Loggie dedup compares detached text, so a lone surrogate never defeats it"
     events: [event(1), event(2), event(3)] })!;
   assert.equal(projected.match(/partial/gu)?.length, 1);
 });
+
+test("assistant analysis channel and openclawDisplayContent overrides never fall back to raw content", () => {
+  const wrap = (createdAt: number, message: Record<string, unknown>) =>
+    ({ createdAt, eventJson: JSON.stringify({ type: "message", message }) });
+  const projected = projectSession({
+    sessionId: "s", chatType: "channel", startedAt: 0, agentName: "A", timezone: "UTC",
+    events: [
+      wrap(1, { role: "assistant", channel: "analysis", content: "hidden chain of thought" }),
+      wrap(2, { role: "assistant", content: "raw draft 1", openclawDisplayContent: "  visible string  " }),
+      wrap(3, { role: "assistant", content: "raw draft 2", openclawDisplayContent: "" }),
+      wrap(4, { role: "assistant", content: "raw draft 3", openclawDisplayContent: [] }),
+      wrap(5, { role: "assistant", content: "raw draft 4", openclawDisplayContent: null }),
+    ],
+  })!;
+  assert.match(projected, /visible string/);
+  assert.doesNotMatch(projected, /hidden chain of thought|raw draft/);
+});

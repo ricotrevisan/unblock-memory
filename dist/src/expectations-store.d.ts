@@ -38,7 +38,7 @@ export declare function directAudienceKey(provider: unknown, accountId: unknown,
  * contexts carry a lowercased conversation id). Fails closed with `undefined` when any part is missing.
  */
 export declare function conversationAudienceKey(chatType: "channel" | "group", provider: unknown, accountId: unknown, nativeChannelId: unknown): string | undefined;
-export declare const EXPECTATIONS_SCHEMA = "CREATE TABLE IF NOT EXISTS expectations (\n  id TEXT PRIMARY KEY,\n  agent_id TEXT NOT NULL,\n  dedup_key TEXT NOT NULL,\n  kind TEXT NOT NULL CHECK(kind IN ('commitment', 'prediction', 'blocker', 'decision_outcome', 'todo')),\n  source_kind TEXT NOT NULL CHECK(source_kind IN ('captains_log', 'people_todo', 'session_steward', 'manual')),\n  source_ref TEXT NOT NULL,\n  audience_key TEXT NOT NULL,\n  chat_type TEXT NOT NULL CHECK(chat_type IN ('channel', 'group', 'direct', 'workspace')),\n  subject_person_id TEXT,\n  subject_label TEXT,\n  channel TEXT,\n  summary TEXT NOT NULL,\n  expected_state TEXT NOT NULL,\n  due_at_ms INTEGER,\n  trigger_spec_json TEXT NOT NULL CHECK(json_valid(trigger_spec_json)),\n  evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),\n  status TEXT NOT NULL CHECK(status IN ('open', 'kept', 'broken', 'right', 'wrong', 'expired', 'dismissed')),\n  surprise_score REAL CHECK(surprise_score IS NULL OR (surprise_score >= 0.0 AND surprise_score <= 1.0)),\n  resolution_note TEXT,\n  resolution_evidence_json TEXT CHECK(resolution_evidence_json IS NULL OR json_valid(resolution_evidence_json)),\n  created_at_ms INTEGER NOT NULL,\n  updated_at_ms INTEGER NOT NULL,\n  resolved_at_ms INTEGER,\n  revision INTEGER NOT NULL DEFAULT 0,\n  UNIQUE(agent_id, dedup_key)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_status_due ON expectations(agent_id, status, due_at_ms);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_audience ON expectations(agent_id, status, audience_key);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_channel ON expectations(agent_id, status, channel);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_person ON expectations(agent_id, status, subject_person_id);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_resolved_source ON expectations(agent_id, json_extract(evidence_json, '$.sourcePath'))\n  WHERE status != 'open';";
+export declare const EXPECTATIONS_SCHEMA = "CREATE TABLE IF NOT EXISTS expectations (\n  id TEXT PRIMARY KEY,\n  agent_id TEXT NOT NULL,\n  dedup_key TEXT NOT NULL,\n  kind TEXT NOT NULL CHECK(kind IN ('commitment', 'prediction', 'blocker', 'decision_outcome', 'todo')),\n  source_kind TEXT NOT NULL CHECK(source_kind IN ('captains_log', 'people_todo', 'session_steward', 'manual')),\n  source_ref TEXT NOT NULL,\n  audience_key TEXT NOT NULL,\n  chat_type TEXT NOT NULL CHECK(chat_type IN ('channel', 'group', 'direct', 'workspace')),\n  subject_person_id TEXT,\n  subject_label TEXT,\n  channel TEXT,\n  summary TEXT NOT NULL,\n  expected_state TEXT NOT NULL,\n  due_at_ms INTEGER,\n  trigger_spec_json TEXT NOT NULL CHECK(json_valid(trigger_spec_json)),\n  evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),\n  status TEXT NOT NULL CHECK(status IN ('open', 'kept', 'broken', 'right', 'wrong', 'expired', 'dismissed')),\n  surprise_score REAL CHECK(surprise_score IS NULL OR (surprise_score >= 0.0 AND surprise_score <= 1.0)),\n  resolution_note TEXT,\n  resolution_evidence_json TEXT CHECK(resolution_evidence_json IS NULL OR json_valid(resolution_evidence_json)),\n  created_at_ms INTEGER NOT NULL,\n  updated_at_ms INTEGER NOT NULL,\n  last_evidence_at_ms INTEGER,\n  resolved_at_ms INTEGER,\n  revision INTEGER NOT NULL DEFAULT 0,\n  UNIQUE(agent_id, dedup_key)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_status_due ON expectations(agent_id, status, due_at_ms);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_audience ON expectations(agent_id, status, audience_key);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_channel ON expectations(agent_id, status, channel);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_person ON expectations(agent_id, status, subject_person_id);\nCREATE INDEX IF NOT EXISTS idx_expectations_agent_resolved_source ON expectations(agent_id, json_extract(evidence_json, '$.sourcePath'))\n  WHERE status != 'open';";
 export type ExpectationTriggerSpec = {
     channels?: string[];
     personIds?: string[];
@@ -69,6 +69,7 @@ export type Expectation = {
     resolutionEvidence: unknown;
     createdAtMs: number;
     updatedAtMs: number;
+    lastEvidenceAtMs: number | null;
     resolvedAtMs: number | null;
     revision: number;
 };
@@ -144,6 +145,14 @@ export declare function normalizeTriggerSpec(value: unknown): ExpectationTrigger
 export declare function ensureExpectationsSchema(db: DatabaseSync): void;
 /** Upsert by `(agent_id, dedup_key)`, creating the table on first use. */
 export declare function upsertExpectation(db: DatabaseSync, input: ExpectationInput): ExpectationUpsertResult;
+/** Refresh `last_evidence_at_ms` when fresh transcript evidence confirms an open item is still active (never regresses). */
+export declare function touchExpectationEvidence(db: DatabaseSync, input: {
+    id: string;
+    agentId: string;
+    evidenceAtMs?: number;
+    nowMs?: number;
+    expectedRevision?: number;
+}): boolean;
 /** Resolve an `open` expectation once. Returns false when it is missing, belongs to another agent, or is already resolved. */
 export declare function resolveExpectation(db: DatabaseSync, input: ResolveExpectationInput): boolean;
 /** Due-first (undated last), then oldest first. Missing table → `[]`. Safe on read-only connections. */
@@ -176,21 +185,22 @@ export declare class ExpectationsStore {
     static readOnly<T>(path: string, fallback: T, fn: (db: DatabaseSync) => T): T;
 }
 export type DeterministicSyncOptions = {
-    /**
-     * Auto-expire a mirrored Captain's Log blocker whose topic has not been re-captured within this many minutes, also
-     * resolving its linked ledger entries (default `4320` = 72h; `0` = never auto-expire).
-     */
+    /** Auto-expire open non-manual blockers without fresh evidence within this many minutes (default `4320` = 72h; `0` = never). */
     blockerAutoExpireMinutes?: number;
-    /** Mirror new open `[BLOCKED]` entries (default `true`). Off, already-mirrored rows still reconcile and expire. */
-    mirrorCaptainsLog?: boolean;
+    /** Auto-expire open undated non-blocker expectations without fresh evidence within this many minutes (default `20160` = 14d; `0` = never). */
+    undatedExpireMinutes?: number;
+    /** Auto-expire open overdue expectations once dueAt and last evidence are both older than this many minutes (default `10080` = 7d; `0` = never). */
+    overdueGraceMinutes?: number;
 };
 export declare const DEFAULT_BLOCKER_AUTO_EXPIRE_MINUTES = 4320;
+export declare const DEFAULT_UNDATED_EXPIRE_MINUTES = 20160;
+export declare const DEFAULT_OVERDUE_GRACE_MINUTES = 10080;
 export type DeterministicSyncResult = {
-    captainsLog: {
-        upserted: number;
-        resolved: number;
-        expired: number;
-        skipped: boolean;
+    expired: {
+        blockers: number;
+        overdue: number;
+        undated: number;
+        legacyCaptainsLog: number;
     };
     peopleTodos: {
         upserted: number;
@@ -199,16 +209,20 @@ export type DeterministicSyncResult = {
         suppressed: number;
         skipped: boolean;
     };
-    /** Open pre-0.20 Steward rows retired because their audience cannot be proven (pooled group/channel, provider-less DM). */
+    /** Open pre-0.20 rows retired because their audience cannot be proven (pooled group/channel, provider-less DM). */
     retired: number;
 };
-/** `resolutionEvidence.source` of a post-Captain's-Log d1.2 resolution. */
-export declare const CAPTAINS_LOG_DECISION_SOURCE = "captains_log_decision";
 /** `resolutionEvidence.source` of an OODA Signal Bus d1.2 resolution. */
 export declare const SIGNAL_DECISION_SOURCE = "signal_decision";
 export declare function isAdministrativePeopleTodo(kind: string): boolean;
-/** Recurring captures of one blocker collapse onto this key (case, punctuation and `[BLOCKED]` prefixes ignored). */
-export declare function normalizeBlockerTopic(topic: string): string;
-/** Mirror just the appended entries. Existing topic receipts supply the previous references without a source rescan. */
-export declare function mirrorCaptainsLogAppend(db: DatabaseSync, agentId: string, ids: readonly string[], nowMs?: number): void;
+/**
+ * Source-agnostic deterministic TTL expiry for open non-manual, non-`people_todo` expectations, plus cleanup of legacy
+ * open `captains_log_entries` blockers. Auto-expiry leaves `surprise_score = NULL` (never fabricates a broken score).
+ */
+export declare function expireStaleExpectations(db: DatabaseSync, agentId: string, nowMs: number, ttl: ReturnType<typeof expectationTtl>, result: DeterministicSyncResult, pendingThrough?: ReadonlyMap<string, number>): void;
+export declare function expectationTtl(options: DeterministicSyncOptions): {
+    blockerMinutes: number;
+    undatedMinutes: number;
+    overdueMinutes: number;
+};
 export declare function syncDeterministicExpectations(db: DatabaseSync, agentId: string, nowMs?: number, options?: DeterministicSyncOptions): DeterministicSyncResult;

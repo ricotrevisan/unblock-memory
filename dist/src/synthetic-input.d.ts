@@ -27,6 +27,10 @@ type Classification = {
     reason: string;
 };
 export declare function syntheticFamilyEnabled(family: SyntheticInputFamily, config?: SyntheticInputFilterConfig): boolean;
+/** True when `text` is strictly an internal control token (optionally stripping surrounding backticks). */
+export declare function isExactControlToken(text: string, options?: {
+    stripBackticks?: boolean;
+}): boolean;
 /** Classify host input, not general prose about OpenClaw or its controls. */
 export declare function classifySyntheticInput(input: string | Input, config?: SyntheticInputFilterConfig): Classification;
 /**
@@ -34,6 +38,9 @@ export declare function classifySyntheticInput(input: string | Input, config?: S
  * reaches the caller: mixed human + runtime-context turns yield only the human part.
  */
 export declare function humanEvidenceText(input: string | Input, config?: SyntheticInputFilterConfig): string | undefined;
+/** Select the query before filtering: a synthetic vector query must never expose its lexical fallback.
+ * Routing can use the task inside an automation wrapper. Human-only readers exclude the entire family. */
+export declare function recallQueryEvidenceText(vec: unknown, lex: unknown, purpose: "human" | "routing", config?: SyntheticInputFilterConfig): string | undefined;
 /** Human-evidence consumers don't mine unattended tasks, even if those tasks have a usable retrieval payload. */
 export declare function isSyntheticEvidence(input: Classification): boolean;
 /** Legacy ledger rows have no provenance. Only recognize exact tokens or actual envelopes. */

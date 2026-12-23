@@ -109,6 +109,7 @@ type SnapshotOptions = {
     maxAliasLength?: number;
     /** Local selection key when it differs from the reporting alias. Never exported. */
     sourceAgentId?: string;
+    responseCohort?: string;
     nowMs?: number;
     drift?: Omit<SentimentDriftOptions, "now">;
 };

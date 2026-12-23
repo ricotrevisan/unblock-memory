@@ -36,6 +36,7 @@ export declare function discoverLaneCandidates(qmd: QMDStore, query: string, col
         score: number;
         rank: number;
     } | undefined;
+    modifiedAt?: string | undefined;
     ref?: import("@unblocklabs/qmd").PassageRef | undefined;
     file: string;
     body: string;

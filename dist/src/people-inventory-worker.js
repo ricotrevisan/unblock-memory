@@ -131,8 +131,12 @@ async function runInventory(request) {
                 const prior = window();
                 if (ooda) {
                     const bounds = reviewWindow(now, prior?.timezone ?? request.timezone, kind, prior?.localDay ?? request.day);
+                    // Session-level prefilter only: skip sessions with zero events in `[since, until)`; still scan the full active branch of matching sessions.
+                    const activeSessionIds = ooda.activeWindowSessionIds(bounds.since, bounds.until);
                     for (const session of ooda.listSessions()) {
                         if (session.status === "archived" || !["user", "api", "cli"].includes(session.lane))
+                            continue;
+                        if (activeSessionIds !== null && !activeSessionIds.has(session.sessionId))
                             continue;
                         const branch = ooda.branchMetadata(session.sessionId);
                         const accountScope = nonBlank(branch?.conversation.accountId);

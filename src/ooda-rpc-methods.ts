@@ -11,7 +11,7 @@ const families = {
   sync: ["run", "status"],
   extract: ["run", "report"],
   steward: ["status", "run", "shadow-report", "captains-log", "outcomes", "blockers", "expectations", "crystals",
-    "overnight", "skills", "skill-review", "skill-apply", "fleet-telemetry", "fleet-brief", "fleet-commons", "requeue"],
+    "overnight", "skills", "skill-review", "skill-apply", "skill-revert", "maintenance", "fleet-telemetry", "fleet-brief", "fleet-commons", "requeue"],
   responses: ["audit", "report", "tasks", "review", "annotate", "retry-failed"],
   emotions: ["link-people", "run", "baseline-refresh", "baselines", "drift", "purge", "report", "export"],
   people: ["inventory", "status"],
@@ -37,7 +37,7 @@ const page = { limit: "int", offset: "int" } as const;
 const fleet = { agentAlias: "text", node: "text", push: "text", tokenFile: "text", pushTimeoutMs: "int" } as const;
 const emotionReport = { person: "text", session: "text", sender: "text", emotion: INSIDE_OUT_EMOTIONS, bucket: buckets,
   since: "date", min: "probability", deviationHistory: "bool" } as const;
-const stewardKinds = ["outcome_ledger", "expectations", "people_shadow", "captains_log", "memory_crystals", "overnight_thinking", "steward_skills"] as const;
+const stewardKinds = ["outcome_ledger", "expectations", "people_shadow", "captains_log", "memory_crystals", "overnight_thinking", "steward_skills", "steward_maintenance"] as const;
 const rpcArgs: Record<OodaRpcMethod, Record<string, Arg>> = {
   diagnostics: {},
   "sync.run": { force: "bool", wait: "bool" },
@@ -56,6 +56,8 @@ const rpcArgs: Record<OodaRpcMethod, Record<string, Arg>> = {
   "steward.skills": { run: "bool", limit: "int", status: SKILL_PROPOSAL_STATUSES, kind: SKILL_PROPOSAL_KINDS },
   "steward.skill-review": { id: "required", decision: OODA_RPC_ENUMS.skillReviewDecision, approve: "bool", reject: "bool", by: "text", note: "text" },
   "steward.skill-apply": { id: "required", targetDir: "text", lockWaitMs: "int", lockStaleMs: "int" },
+  "steward.skill-revert": { id: "required", by: "text", note: "text", lockWaitMs: "int", lockStaleMs: "int" },
+  "steward.maintenance": { run: "bool" },
   "steward.fleet-telemetry": { ...fleet, sinceHours: "number", format: OODA_RPC_ENUMS.fleetTelemetryFormat },
   "steward.fleet-brief": { ...fleet, limit: "int", dueSoonHours: "number", format: OODA_RPC_ENUMS.fleetBriefFormat },
   "steward.fleet-commons": { sync: "bool" },

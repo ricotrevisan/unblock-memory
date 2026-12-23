@@ -22,7 +22,7 @@ import {
 import { PERSON_MATCH, openInsideOutStore, refreshInsideOutBaselinesAsync } from "./inside-out-store.js";
 import { jsonHash } from "./json-hash.js";
 import { conversationUserText } from "./response-text.js";
-import { humanEvidenceText, type SyntheticInputFilterConfig } from "./synthetic-input.js";
+import { humanEvidenceText, isExactControlToken, type SyntheticInputFilterConfig } from "./synthetic-input.js";
 import { readTableColumns, tableExists, withReadOnlyMemoryDb } from "./memory-database.js";
 import { WorkFenceLostError, WorkStore, safeDeadline, startWorkHeartbeat, type WorkClaim } from "./work-store.js";
 import { LEASE_MS, HEARTBEAT_MS } from "./inside-out-config.js";
@@ -117,7 +117,7 @@ export function humanIdentity(source: InsideOutSource, message: NonNullable<Insi
 /** A message's gradeable text, or `undefined` for a bare control reply that grading skips without touching history. */
 function gradeableText(text: string, strip: (text: string) => string): string | undefined {
   const stripped = strip(text).trim();
-  return ["NO_REPLY", "HEARTBEAT_OK", "NO_HEARTBEAT"].includes(stripped) ? undefined : stripped;
+  return isExactControlToken(stripped) ? undefined : stripped;
 }
 
 const HOST_PREFIX = /^(?:\[cron:|\[OpenClaw heartbeat poll\]|\[Inter-session message\]|\[Subagent Context\]|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>)/;
@@ -156,6 +156,7 @@ export function* interactions(source: InsideOutSource, budget: number, cached: (
   syntheticInput?: SyntheticInputFilterConfig, purged: (sessionId: string, messageId: string) => boolean = () => false,
   strip = stripOodaReasoning) {
   let history: Message[] = [], thread: string | undefined;
+  const messageCosts = new WeakMap<Message, number>();
   const classify = userTurnClassifier(syntheticInput, strip);
   const events = source.events.filter(e => e.type === "message" || e.type === "reset");
   // Queued humans may be persisted after a later assistant answer. Unknown times retain source order.
@@ -203,9 +204,14 @@ export function* interactions(source: InsideOutSource, budget: number, cached: (
       const oversized = size > budget;
       for (let i = history.length - 1; !oversized && i >= 0; i--) {
         if (i === assistant) continue;
-        const cost = estimateDecisionTokens(history[i]) + 2;
+        const item = history[i]!;
+        let cost = messageCosts.get(item);
+        if (cost === undefined) {
+          cost = estimateDecisionTokens(item) + 2;
+          messageCosts.set(item, cost);
+        }
         if (size + cost > budget) break;
-        selected.push({ message: history[i]!, position: i }); size += cost;
+        selected.push({ message: item, position: i }); size += cost;
       }
       const state = { history: selected.sort((a, b) => a.position - b.position).map(s => s.message), target: message };
       const targetAt = eventTimestamp(event);

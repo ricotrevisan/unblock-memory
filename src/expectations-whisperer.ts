@@ -6,7 +6,7 @@ import { conversationAudienceKey, directAudienceKey } from "./expectations-store
 import { nonBlank, record } from "./guards.js";
 import { queryUserText } from "./response-text.js";
 import { WhispererAdmissionTracker } from "./whisperer-admission.js";
-import type { WhispererContribution, WhispererPrompt } from "./whisperer-prompt.js";
+import { withFinalize, type WhispererContribution, type WhispererPrompt } from "./whisperer-prompt.js";
 
 export type ExpectationsWhispererConfig = {
   enabled: boolean;
@@ -123,10 +123,11 @@ function normalizedChannel(value: unknown): string | undefined {
   return nonBlank(nonBlank(value)?.replace(/^#/u, ""))?.toLowerCase();
 }
 
-function hasKeyword(prompt: string, keyword: string): boolean {
+const WORD_CHAR = "[\\p{L}\\p{N}\\p{M}\\p{Pc}]";
+
+function compileKeyword(keyword: string): RegExp | undefined {
   const literal = keyword.trim().replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const word = "[\\p{L}\\p{N}\\p{M}\\p{Pc}]";
-  return !!literal && new RegExp(`(?<!${word})${literal}(?!${word})`, "iu").test(prompt);
+  return literal ? new RegExp(`(?<!${WORD_CHAR})${literal}(?!${WORD_CHAR})`, "iu") : undefined;
 }
 
 function priority(item: TriggeredExpectation): number {
@@ -162,7 +163,14 @@ function loadTriggers(db: DatabaseSync, query: Pick<ExpectationsQuery, keyof Tur
     )`}
   `).all(query.agentId, ...(selectedIds === undefined ? [] : [selectedIds]),
     ...(allAudiences ? [] : [query.chatType ?? null, scopedAudience(query)])) as ExpectationRow[];
-  return rows.map(row => ({ row, trigger: record(JSON.parse(row.trigger_spec_json)) }));
+  return rows.map(row => {
+    const trigger = record(JSON.parse(row.trigger_spec_json));
+    const keywordRegexes = strings(trigger?.keywords).flatMap(keyword => {
+      const compiled = compileKeyword(keyword);
+      return compiled ? [compiled] : [];
+    });
+    return { row, trigger, keywordRegexes };
+  });
 }
 
 function matchTriggers(db: DatabaseSync, query: ExpectationsQuery, rows: ReturnType<typeof loadTriggers>): TriggeredExpectation[] {
@@ -179,7 +187,7 @@ function matchTriggers(db: DatabaseSync, query: ExpectationsQuery, rows: ReturnT
   const isWidened = widened(query);
   const audience = isWidened ? scopedAudience(query) : null;
   const triggered: TriggeredExpectation[] = [];
-  for (const { row, trigger } of rows) {
+  for (const { row, trigger, keywordRegexes } of rows) {
     // People-derived rows (people todos, any row about a person) only surface for an active, injectable person.
     if (row.subject_person_id !== null && !injectable(row.subject_person_id)) continue;
     const rowLead = trigger?.dueLeadMs;
@@ -195,7 +203,7 @@ function matchTriggers(db: DatabaseSync, query: ExpectationsQuery, rows: ReturnT
     const activeBlocker = row.kind === "blocker" &&
       (channelMatch || (row.chat_type === "workspace" ? workspaceBlockers
         : !isWidened || row.audience_key === audience));
-    const keywordMatch = !!prompt && strings(trigger?.keywords).some(keyword => hasKeyword(prompt, keyword));
+    const keywordMatch = !!prompt && keywordRegexes.some(regex => regex.test(prompt));
     const reasons: Reason[] = [];
     if (channelMatch) reasons.push("channel_match");
     if (personMatch) reasons.push("person_match");
@@ -270,6 +278,8 @@ function encodeHint(item: TriggeredExpectation): string {
   }).replace(/</gu, "\\u003c").replace(/>/gu, "\\u003e").replace(/&/gu, "\\u0026");
 }
 
+type SelectedHint = { id: string; hint: string; status: HintStatus };
+type Replay = (signal?: AbortSignal) => WhispererContribution | undefined;
 type RecentHints = Map<string, { turn: number; status: HintStatus }>;
 
 export function createExpectationsWhisperer(
@@ -282,15 +292,22 @@ export function createExpectationsWhisperer(
   };
   const busyTimeoutMs = config.busyTimeoutMs ?? HOT_PATH_BUSY_TIMEOUT_MS;
   if (!enabled) return () => undefined;
-  const readers = createMemoryReaders<ReturnType<typeof loadTriggers>>(busyTimeoutMs);
+  const readExpectationsRevision = (db: DatabaseSync): number | undefined => {
+    if (!tableExists(db, "expectations_revision")) return undefined;
+    const row = db.prepare("SELECT rev FROM expectations_revision WHERE id=1").get();
+    return row === undefined ? undefined : Number(row.rev);
+  };
+  const readers = createMemoryReaders<ReturnType<typeof loadTriggers>>(busyTimeoutMs, {
+    domainRevision: readExpectationsRevision,
+  });
   api.on("gateway_start", () => readers.start());
-  const sessions = new WhispererAdmissionTracker<RecentHints, WhispererContribution>({
+  const sessions = new WhispererAdmissionTracker<RecentHints, Replay>({
     maxSessions: DEFAULTS.memoryWhisperer.maxTrackedSessions,
     maxRunsPerSession: DEFAULTS.memoryWhisperer.maxRunsPerSession,
   });
   sessions.attach(api, readers.stop);
 
-  return (event, context) => {
+  return (event, context, surface) => {
     const { agentId, sessionId, sessionKey, runId } = context;
     const session = sessionId || sessionKey;
     if (!agentId || !session || !runId) return;
@@ -303,10 +320,8 @@ export function createExpectationsWhisperer(
     const scope = JSON.stringify([session, audience.chatType, scopedAudience(audience), audience.provider, audience.accountId, audience.senderId]);
     const target = { agentId, scope, runId };
     const previous = sessions.lookup(target);
-    if (previous.kind === "replay") return previous.result?.then(result => {
-      const live = result?.finalize?.();
-      return live && { ...live, finalize: result?.finalize };
-    });
+    const signal = context.ooda ? context.abortSignal : undefined;
+    if (previous.kind === "replay") return previous.result?.then(replay => replay?.(signal));
     if (previous.kind === "superseded") return;
     const entry = sessions.admit({ ...target, sessionId, sessionKey, init: recent => recent ?? new Map() });
 
@@ -321,33 +336,59 @@ export function createExpectationsWhisperer(
       // Session recall scope `all` widens only the operator's own DM, never a shared turn or another person's DM.
       allAudiences: context.ooda?.principal.trustTier === "trusted_operator" && config.allAudiences?.(context.ooda.conversationId),
     };
-    const readItems = (selectedIds?: string) => readers.read(agentId, dbPathForAgent(agentId),
-      JSON.stringify([widened(query), query.chatType, scopedAudience(query)]),
-      db => loadTriggers(db, query), (rows, db) =>
-        matchTriggers(db, { ...query, nowMs: Date.now() }, selectedIds === undefined ? rows : loadTriggers(db, query, selectedIds)), []);
-    const selected = new Map<string, string>();
+    const readItems = (selectedIds?: string) => selectedIds !== undefined
+      ? readers.readDirect(agentId, dbPathForAgent(agentId),
+        db => matchTriggers(db, { ...query, nowMs: Date.now() }, loadTriggers(db, query, selectedIds)), [])
+      : readers.read(agentId, dbPathForAgent(agentId),
+        JSON.stringify([widened(query), query.chatType, scopedAudience(query)]),
+        db => loadTriggers(db, query),
+        (rows, db) => matchTriggers(db, { ...query, nowMs: Date.now() }, rows), []);
+    const selected: SelectedHint[] = [];
     let chars = PREFIX.length + SUFFIX.length;
     for (const item of readItems()) {
       const last = recent.get(item.id);
       if (last && !(item.status === "overdue" && last.status !== "overdue")) continue;
       const hint = encodeHint(item);
-      const cost = hint.length + (selected.size ? 1 : 0);
+      const cost = hint.length + (selected.length ? 1 : 0);
       if (maxPayloadChars > 0 && chars + cost > maxPayloadChars) continue;
-      selected.set(item.id, hint);
+      selected.push({ id: item.id, hint, status: item.status });
       chars += cost;
-      if (cooldownTurns > 0) recent.set(item.id, { turn: entry.turn, status: item.status });
-      if (maxHints > 0 && selected.size >= maxHints) break;
+      if (maxHints > 0 && selected.length >= maxHints) break;
     }
-    const render = (encoded: readonly string[]) => encoded.length ? { appendContext: PREFIX + encoded.join(",") + SUFFIX } : undefined;
-    const preview = render([...selected.values()]);
-    const selectedIds = JSON.stringify([...selected.keys()]);
-    const result = preview && Object.defineProperty(preview, "finalize", { value: () => {
-      if (!sessions.isCurrent(entry)) return;
+    if (!selected.length) return;
+    const render = (items: readonly SelectedHint[]) => ({
+      appendContext: PREFIX + items.map(item => item.hint).join(",") + SUFFIX,
+    });
+    const renderLive = (subset: readonly SelectedHint[]) => {
       // Re-read ACLs and open rows. Only deliver unchanged, originally selected payloads.
-      const live = new Map(readItems(selectedIds).map(item => [item.id, encodeHint(item)]));
-      return render([...selected].filter(([id, hint]) => live.get(id) === hint).map(([, hint]) => hint));
-    } }) as WhispererContribution | undefined;
-    entry.result = Promise.resolve(result);
-    return result;
+      const ids = JSON.stringify(subset.map(item => item.id));
+      const live = new Map(readItems(ids).map(item => [item.id, encodeHint(item)]));
+      const surviving = subset.filter(({ id, hint }) => live.get(id) === hint);
+      return { surviving, rendered: surviving.length ? render(surviving) : undefined };
+    };
+    const commit = (items: readonly SelectedHint[]) => {
+      if (cooldownTurns <= 0) return;
+      for (const { id, status } of items) {
+        if ((recent.get(id)?.turn ?? 0) >= entry.turn) continue;
+        recent.set(id, { turn: entry.turn, status });
+      }
+    };
+    const contribution = (preview: WhispererContribution, subset: readonly SelectedHint[], abort?: AbortSignal) =>
+      withFinalize(preview, () => {
+        if (!sessions.isCurrent(entry) || abort?.aborted) return;
+        const { surviving, rendered } = renderLive(subset);
+        if (rendered) commit(surviving);
+        return rendered;
+      });
+
+    // A replay is budgeted independently. Its final delivery can only shrink from this live preview.
+    const replay: Replay = abort => {
+      if (!sessions.isCurrent(entry) || abort?.aborted) return;
+      const { surviving, rendered } = renderLive(selected);
+      return rendered && contribution(rendered, surviving, abort);
+    };
+    entry.result = Promise.resolve(replay);
+    if (surface === undefined) commit(selected);
+    return contribution(render(selected), selected, signal);
   };
 }

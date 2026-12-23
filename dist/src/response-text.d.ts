@@ -1,4 +1,6 @@
 export declare const CONVERSATION_INFO: RegExp;
+/** Strip OpenClaw assembled-context and `<unblock_memory>` scaffolding from already-exported user text. */
+export declare function stripInjectedUserScaffolding(input: string, senderId?: string): string;
 /** Infer legacy transport sender metadata only to unwrap visible conversation text. */
 export declare function conversationUserText(raw: string, sender?: unknown): {
     text: string;

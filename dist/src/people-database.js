@@ -1,7 +1,7 @@
 import { DEFAULTS } from "./defaults.js";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { ensureSchemaUnderWriteLock, immediateTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
+import { ensureSchemaUnderWriteLock, immediateTransaction, inTransaction, openMemoryDatabase, tableExists, withBusyTimeout } from "./memory-database.js";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { AGENT_LESSON_MAX_TTL_MS, backgroundWordCount, INTERACTION_DOSSIER_CATEGORIES, isInteractionCategory, PEOPLE_BACKGROUND_MAX_WORDS, } from "./people-background.js";
@@ -158,11 +158,18 @@ function identity(row) {
     };
 }
 function todo(row) {
+    let context = {};
+    try {
+        context = JSON.parse(row.context_json);
+    }
+    catch {
+        context = {};
+    }
     return {
         id: row.id,
         deduplicationKey: row.deduplication_key,
         kind: row.kind,
-        context: JSON.parse(row.context_json),
+        context,
         status: row.status,
         occurrenceCount: row.occurrence_count,
         firstSeenAt: row.first_seen_at,
@@ -333,7 +340,9 @@ export class PeopleStore {
             // The second index serves cross-scope matches (inside-out-store PERSON_MATCH).
             // Additive, self-healing indexes: the dossier-change one serves the latest-rowid revision lookup,
             // the people ones serve both listActivePeople shapes in index order.
-            this.#db.exec(`CREATE INDEX IF NOT EXISTS person_identities_person
+            this.#db.exec(`CREATE INDEX IF NOT EXISTS person_whisper_receipts_injected ON person_whisper_receipts(injected_at, run_id);
+        CREATE INDEX IF NOT EXISTS person_whisper_receipts_run ON person_whisper_receipts(run_id, person_id, injected_at);
+        CREATE INDEX IF NOT EXISTS person_identities_person
         ON person_identities(person_id, provider, account_scope, external_id);
         CREATE INDEX IF NOT EXISTS person_identities_provider_external
         ON person_identities(provider, external_id);
@@ -382,11 +391,19 @@ export class PeopleStore {
     }
     cachePrimerJudgment(personId, key, judgment) {
         this.#ensurePrimerCache();
-        this.#db.prepare("INSERT OR REPLACE INTO person_primer_judgments VALUES (?, ?, ?, ?)")
-            .run(key, personId, JSON.stringify(judgment), new Date().toISOString());
-        this.#db.exec(`DELETE FROM person_primer_judgments WHERE cache_key IN (
-      SELECT cache_key FROM person_primer_judgments ORDER BY created_at DESC, cache_key LIMIT -1 OFFSET 2000
-    )`);
+        const maxRows = DEFAULTS.people.primerCacheMaxRows;
+        immediateTransaction(this.#db, () => {
+            this.#db.prepare("INSERT OR REPLACE INTO person_primer_judgments VALUES (?, ?, ?, ?)")
+                .run(key, personId, JSON.stringify(judgment), new Date().toISOString());
+            if (maxRows > 0) {
+                const count = Number(this.#db.prepare("SELECT COUNT(*) AS count FROM person_primer_judgments").get().count);
+                if (count > maxRows) {
+                    this.#db.prepare(`DELETE FROM person_primer_judgments WHERE cache_key IN (
+            SELECT cache_key FROM person_primer_judgments ORDER BY created_at DESC, cache_key LIMIT -1 OFFSET ?
+          )`).run(maxRows);
+                }
+            }
+        });
     }
     upsertIdentity(input) {
         return immediateTransaction(this.#db, () => {
@@ -888,6 +905,58 @@ export class PeopleStore {
             return restored;
         });
     }
+    /** Run multiple store writes in a single transaction to avoid per-row `synchronous=FULL` fsyncs. */
+    inTransaction(fn) {
+        return inTransaction(this.#db, fn);
+    }
+    /**
+     * Read-only indexed lookup of active, injectable people who hold at least one active non-bot identity in the
+     * caller's exact `(provider, accountId)` scope (case-insensitive). Returns people in `last_seen_at DESC, id` order
+     * with their matching identities in `(provider, account_scope, external_id)` order so callers can apply JS
+     * Unicode-safe matching without N+1 `listIdentities(person.id)` queries.
+     */
+    *iterateScopedPeople(origin) {
+        const provider = origin.provider.toLowerCase();
+        const accountId = origin.accountId.toLowerCase();
+        const asciiOnly = !/[^\x00-\x7f]/u.test(provider) && !/[^\x00-\x7f]/u.test(accountId);
+        const scopeSql = asciiOnly ? " AND lower(i.provider) = ? AND lower(i.account_scope) = ?" : "";
+        const scopeArgs = asciiOnly ? [provider, accountId] : [];
+        const personRows = this.#db.prepare(`
+      SELECT DISTINCT p.*
+      FROM people p
+      JOIN person_identities i ON i.person_id = p.id
+      WHERE p.status = 'active' AND p.injection_enabled = 1
+        AND i.is_deactivated = 0 AND (i.is_bot IS NULL OR i.is_bot = 0)${scopeSql}
+      ORDER BY p.last_seen_at DESC, p.id
+    `).all(...scopeArgs);
+        if (!personRows.length)
+            return;
+        const identityRows = this.#db.prepare(`
+      SELECT i.*
+      FROM person_identities i
+      JOIN people p ON p.id = i.person_id
+      WHERE p.status = 'active' AND p.injection_enabled = 1
+        AND i.is_deactivated = 0 AND (i.is_bot IS NULL OR i.is_bot = 0)${scopeSql}
+      ORDER BY i.provider, i.account_scope, i.external_id
+    `).all(...scopeArgs);
+        const byPerson = new Map();
+        for (const row of identityRows) {
+            const parsed = identity(row);
+            if (parsed.provider.toLowerCase() !== provider || parsed.accountScope.toLowerCase() !== accountId)
+                continue;
+            const list = byPerson.get(parsed.personId);
+            if (list)
+                list.push(parsed);
+            else
+                byPerson.set(parsed.personId, [parsed]);
+        }
+        for (const row of personRows) {
+            const p = person(row);
+            const scoped = byPerson.get(p.id);
+            if (scoped?.length)
+                yield { person: p, identities: scoped };
+        }
+    }
     resolveTodoByKey(deduplicationKey, note) {
         const now = new Date().toISOString();
         if (!this.#resolveTodoRow(deduplicationKey, note, now))
@@ -905,7 +974,8 @@ export class PeopleStore {
         });
     }
     listTodos(limit = 100, offset = 0) {
-        const bounded = Math.max(1, Math.min(100, Math.floor(limit)));
+        const requested = Math.floor(limit);
+        const bounded = Number.isFinite(requested) && requested > 0 ? requested : requested === 0 ? -1 : 1;
         return this.#db
             .prepare(`
       SELECT * FROM people_todos
@@ -913,7 +983,7 @@ export class PeopleStore {
       ORDER BY first_seen_at, id
       LIMIT ? OFFSET ?
     `)
-            .all(bounded, offset)
+            .all(bounded, Math.max(0, Math.floor(offset)) || 0)
             .map((row) => todo(row));
     }
     #upsertTodoRow(input, now) {

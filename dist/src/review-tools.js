@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { jsonResult } from "./tool-result.js";
 import { getContext } from "./tool-context.js";
-import { resolveDecisionCredential } from "./decision-client.js";
+import { resolveDecisionCredential, resolveExtractionCredential, sharesDecisionCredential, } from "./decision-client.js";
 import { safetyStatus } from "./safety-whisperer.js";
 import { abortable } from "./abortable.js";
 const { maxCitations, maxCitationPathChars } = DEFAULTS.review;
@@ -53,6 +53,7 @@ export function registerReviewTools(api, runtime, config, diagnostics, includeDi
                 async execute(_id, params) {
                     Value.Parse(noParameters, params);
                     let status = "disabled";
+                    let extractionStatus = "disabled";
                     if (config.decisionModel.enabled) {
                         try {
                             status = await credential() ? "available" : "missing";
@@ -60,8 +61,20 @@ export function registerReviewTools(api, runtime, config, diagnostics, includeDi
                         catch {
                             status = "unreadable";
                         }
+                        if (sharesDecisionCredential(config.decisionModel, config.extractionModel)) {
+                            extractionStatus = status;
+                        }
+                        else {
+                            try {
+                                extractionStatus = await resolveExtractionCredential(config.decisionModel, config.extractionModel)
+                                    ? "available" : "missing";
+                            }
+                            catch {
+                                extractionStatus = "unreadable";
+                            }
+                        }
                     }
-                    const result = { status: "ok", credential: status,
+                    const result = { status: "ok", credential: status, extractionCredential: extractionStatus,
                         enabled: { skill: config.skillWhisperer.enabled, memory: config.memoryWhisperer.enabled && config.decisionModel.enabled,
                             complementaryHints: config.memoryWhisperer.complementaryHints, qualityAudit: config.qualityAudit.enabled, evidenceReview: config.evidenceReview.enabled,
                             safety: config.safetyWhisperer.enabled, myTurn: config.myTurn.enabled && config.decisionModel.enabled },

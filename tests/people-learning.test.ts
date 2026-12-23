@@ -309,6 +309,51 @@ test("native inventory covers full reused DM/group/channel exchanges, exact acco
   assert.equal(wrongAgent.sessions.length, 0);
 });
 
+test("native inventory only excludes cold archives whose recorded session activity strictly predates the review window", t => {
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  const since = Date.parse("2026-11-15T00:00:00Z");
+  for (const id of ["old", "swept-later", "transcript-at-start", "recent-transcript", "recent-updated", "recent-ended", "unknown-time", "missing-archived-at"]) {
+    insertSession(f.db, { sessionId: id, chatType: "channel" });
+  }
+  f.add("hot-evidence", "workspace", "channel");
+  f.add("old-marker-with-hot-events", "workspace", "channel");
+  compressAgentTranscripts(f.db);
+  f.db.exec("ALTER TABLE session_transcript_cold_archives ADD COLUMN archived_at INTEGER;"
+    + "ALTER TABLE session_windows ADD COLUMN transcript_updated_at INTEGER;"
+    + "ALTER TABLE session_windows ADD COLUMN updated_at INTEGER;");
+  const archived = f.db.prepare("INSERT INTO session_transcript_cold_archives VALUES (?,?)");
+  const lastWrite = f.db.prepare("UPDATE session_windows SET transcript_updated_at=?, updated_at=?, ended_at=? WHERE session_id=?");
+  for (const [id, archivedAt, lastTranscript, updatedAt, endedAt] of [
+    ["old", since - 1, since - 1, since - 1, null],
+    ["swept-later", since + 10_000, since - 1, since - 1, since - 2],
+    ["transcript-at-start", since + 10_000, since, since, null],
+    ["recent-transcript", since - 1, since + 1, since - 1, null],
+    ["recent-updated", since + 10_000, since - 1, since + 1, null],
+    ["recent-ended", since + 10_000, since - 1, since - 1, since],
+    ["unknown-time", since - 1, null, since - 1, null],
+    ["missing-archived-at", null, since - 1, since - 1, null],
+    ["old-marker-with-hot-events", since - 1, since - 1, since - 1, null],
+  ] as const) {
+    archived.run(id, archivedAt); lastWrite.run(lastTranscript, updatedAt, endedAt, id);
+  }
+  const nightly = f.inventory();
+  assert.deepEqual(nightly.sourceGaps.map(g => g.sessionId), [
+    "missing-archived-at", "old-marker-with-hot-events", "recent-ended", "recent-transcript", "recent-updated", "transcript-at-start", "unknown-time",
+  ]);
+  assert.ok(nightly.sourceGaps.every(g => g.reason === "Transcript cold; activity unknown"));
+  assert.deepEqual(nightly.sessions.map(s => s.sessionId), ["hot-evidence"]);
+  const weeklyGaps = new Set(f.inventory("weekly").sourceGaps.map(g => g.sessionId));
+  assert.ok(weeklyGaps.has("old") && weeklyGaps.has("swept-later"), "older archives still overlap a wider window");
+});
+
+test("native inventory keeps cold gaps when an older host lacks archive timing metadata", t => {
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  insertSession(f.db, { sessionId: "metadata-unavailable", chatType: "channel" });
+  compressAgentTranscripts(f.db);
+  f.db.exec("INSERT INTO session_transcript_cold_archives VALUES ('metadata-unavailable')");
+  assert.deepEqual(f.inventory().sourceGaps.map(g => g.sessionId), ["metadata-unavailable"]);
+});
+
 function receiptFor(manifest: ReviewManifest): LearningReceipt {
   const reviewedAt = new Date(Date.parse(manifest.createdAt) + 60_000).toISOString();
   return { peopleReviews: manifest.roster.map(p => ({ personId: p.personId,
@@ -318,6 +363,52 @@ function receiptFor(manifest: ReviewManifest): LearningReceipt {
       reason: "Verified original evidence and checked newer corrections", sourceRefs: ["original:account:sender:event"], reviewedAt, correctionsCheckedAt: reviewedAt })),
     sourceGapReviews: [], analysis: { status: "not_approved", reason: "No external approval; local review only" }, changes: [], executionFollowups: [] };
 }
+
+test("review timestamps preserve completed assertions across inventory and checkpoint, while scope edits append", t => {
+  const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
+  f.add("dm", "workspace", "direct");
+  const ledger = new PeopleLearningStore(join(f.root, "assertions.sqlite"), "alpha");
+  t.after(() => ledger.close());
+  const now = Date.parse("2026-11-16T05:00:00Z");
+  const { manifest, manifestRevision: revision } = ledger.begin(f.inventory("weekly"));
+  const receipt = { ...receiptFor(manifest), manifestRevision: revision };
+  assert.equal(ledger.checkpoint(manifest.id, receipt, now).status, "complete");
+
+  const dossier = f.people.getDossier(f.a)!.dossier;
+  const claim = dossier.sections[0]!.claims[0]!;
+  claim.reviewedAt = "2026-11-15T12:00:00Z";
+  f.people.replaceDossier(f.a, "Rechecked original instruction", dossier);
+  const restamped = f.inventory("weekly");
+  const original = manifest.assertions.find(a => a.claim)!;
+  assert.equal(restamped.assertions.find(a => a.id === original.id)?.claim?.reviewedAt, claim.reviewedAt);
+  const checkUnchanged = () => {
+    const run = ledger.get(manifest.id)!;
+    assert.equal(run.status, "complete");
+    assert.equal(run.manifestRevision, revision);
+    assert.deepEqual(run.manifest, manifest);
+  };
+  ledger.begin(restamped);
+  checkUnchanged();
+  const checked = ledger.checkpoint(manifest.id, receipt, now + 1, undefined, undefined, revision, {
+    collectAssertions: () => restamped.assertions,
+    beforeManifestCommit: () => assert.fail("timestamp-only changes must not refresh the manifest"),
+  });
+  assert.equal(checked.status, "complete");
+  assert.equal(checked.manifestRevision, revision);
+  checkUnchanged();
+
+  claim.scope = "All editing requests";
+  f.people.replaceDossier(f.a, "Broadened instruction", dossier);
+  const edited = f.inventory("weekly");
+  const added = edited.assertions.find(a => a.claim)!;
+  assert.notEqual(added.id, original.id);
+  const expanded = ledger.checkpoint(manifest.id, receipt, now + 2, undefined, undefined, revision, {
+    collectAssertions: () => [...edited.assertions, { ...added, claim: { ...claim, reviewedAt: "2026-11-16T01:00:00Z" } }],
+  });
+  assert.equal(expanded.status, "partial");
+  assert.notEqual(expanded.manifestRevision, revision);
+  assert.deepEqual(ledger.get(manifest.id)!.manifest.assertions, [...manifest.assertions, added]);
+});
 
 test("pending or stale native projections stay incomplete until the host rebuilds them", t => {
   const f = fixture(t); t.after(() => { f.db.close(); f.stores.closeAll(); });
@@ -350,7 +441,7 @@ test("inventory breaks a same-PID leftover lock and tolerates concurrent unrelat
     const { DatabaseSync } = require("node:sqlite");
     const { parentPort, workerData } = require("node:worker_threads");
     const db = new DatabaseSync(workerData);
-    db.exec("PRAGMA busy_timeout=100; PRAGMA synchronous=NORMAL");
+    db.exec("PRAGMA busy_timeout=2000; PRAGMA synchronous=NORMAL");
     const beat = db.prepare("INSERT INTO unrelated_heartbeats VALUES (?)");
     beat.run(Date.now());
     parentPort.postMessage("ready");

@@ -58,6 +58,8 @@ type MemoryAnalysisMember = {
     /** UTF-16 offset/length of this chunk inside the indexed document (`content.doc`). */
     chunkPos: number;
     chunkLen: number;
+    startLine?: number;
+    endLine?: number;
     /** EVERY distinct active `documents.collection` holding this hash (uncapped): the ACL input. */
     sourceCollections: string[];
 };
@@ -128,6 +130,11 @@ export declare function latestAnalysisCollections(db: AnalysisDatabase): readonl
 export declare function readAnalysisSummary(db: AnalysisDatabase): MemoryAnalysisSummary | undefined;
 /** Binds `(keysJson, runId, clusterId, sessionCollection)`. Exported for query-plan regression tests. */
 export declare const MEMBER_HYDRATION_SQL: string;
+/**
+ * Run one page read (count, key selection, hydration, aliases) on a single SQLite read snapshot, so a concurrent
+ * recluster/sync commit can never mix orderings or counts across its queries. Joins an outer transaction as-is.
+ */
+export declare function readSnapshot<T>(db: AnalysisDatabase, read: () => T): T;
 export declare function readClusters(db: AnalysisDatabase, requestedLimit?: number, requestedOffset?: number, display?: AliasDisplayOptions): MemoryClusterList;
 export declare function readCluster(db: AnalysisDatabase, clusterReferenceId: string, requestedLimit?: number, requestedOffset?: number, sort?: MemoryClusterSort, temporal?: TemporalReadOptions): MemoryClusterDetail;
 export type ClusterSessionPolicy = {
@@ -151,6 +158,8 @@ export type ClusterRead = {
 export declare function inspectCluster(db: AnalysisDatabase, request: ClusterRead, annotations: TemporalAnnotation[]): {
     detail: MemoryClusterDetail;
     duplicates: {
+        startLine?: number | undefined;
+        endLine?: number | undefined;
         collection: string;
         path: string;
         content_fingerprint: string;

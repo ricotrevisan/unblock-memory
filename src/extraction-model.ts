@@ -90,7 +90,7 @@ export function extractionValidationTranscriptBudget(): number {
 }
 
 type ProposeParams = { messages: ExtractionMessage[]; newIds: string[]; existing?: PriorMemory[];
-  apiKey: string; endpoint?: string; model?: string; signal: AbortSignal; timeoutMs?: number } & ExtractionProposalLimits;
+  apiKey: string; endpoint?: string | null; model?: string; signal: AbortSignal; timeoutMs?: number } & ExtractionProposalLimits;
 type QuotedMessage = { message: ExtractionMessage; quote: string };
 
 function spanQuotes(bodies: ReturnType<typeof transcript>["bodies"], span: [number, number]): QuotedMessage[] {

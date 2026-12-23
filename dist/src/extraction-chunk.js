@@ -40,6 +40,24 @@ function prefixThatFits(message, offset, tokens, bytes) {
         throw new Error("No room for extraction message");
     return end;
 }
+const cachedMessageBytes = new WeakMap();
+const cachedMessageTokens = new WeakMap();
+function memoizedMessageBytes(message) {
+    let value = cachedMessageBytes.get(message);
+    if (value === undefined) {
+        value = extractionMessageBytes(message);
+        cachedMessageBytes.set(message, value);
+    }
+    return value;
+}
+function memoizedMessageTokens(message) {
+    let value = cachedMessageTokens.get(message);
+    if (value === undefined) {
+        value = extractionMessageTokens(message);
+        cachedMessageTokens.set(message, value);
+    }
+    return value;
+}
 export function extractionHistory(messages, count) {
     if (!count)
         return [];
@@ -48,8 +66,8 @@ export function extractionHistory(messages, count) {
     // Give history the same share of the validation byte budget as of the input token budget.
     let remainingBytes = Math.floor(extractionValidationTranscriptBudget() * remaining / EXTRACTION_INPUT_LIMIT);
     for (const message of messages.slice(-count).reverse()) {
-        const bytes = extractionMessageBytes(message);
-        const tokens = bytes <= remainingBytes ? extractionMessageTokens(message) : Infinity;
+        const bytes = memoizedMessageBytes(message);
+        const tokens = bytes <= remainingBytes ? memoizedMessageTokens(message) : Infinity;
         if (tokens <= remaining) {
             kept.unshift(message);
             remaining -= tokens;
@@ -112,8 +130,8 @@ export async function readExtractionChunk(params) {
     const startingFence = resume?.fence;
     let cursor = resume ? resume.before : params.cursor;
     const messages = [...params.context];
-    let tokens = extractionOverhead() + messages.reduce((n, m) => n + extractionMessageTokens(m), 0);
-    let bytes = messages.reduce((n, m) => n + extractionMessageBytes(m), 0);
+    let tokens = extractionOverhead() + messages.reduce((n, m) => n + memoizedMessageTokens(m), 0);
+    let bytes = messages.reduce((n, m) => n + memoizedMessageBytes(m), 0);
     const byteLimit = extractionValidationTranscriptBudget();
     let entryCount = 0;
     const newIds = [];
@@ -147,8 +165,8 @@ export async function readExtractionChunk(params) {
             if (offset >= message.text.length)
                 throw new Error("Invalid extraction text offset");
             const candidate = offset ? fragment(message, offset, message.text.length) : message;
-            const byteCost = extractionMessageBytes(candidate);
-            const cost = bytes + byteCost <= byteLimit ? extractionMessageTokens(candidate) : Infinity;
+            const byteCost = memoizedMessageBytes(candidate);
+            const cost = bytes + byteCost <= byteLimit ? memoizedMessageTokens(candidate) : Infinity;
             if (tokens + cost > EXTRACTION_INPUT_LIMIT) {
                 if (newIds.length)
                     return finish(i, offset);

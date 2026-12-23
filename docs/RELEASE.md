@@ -1,9 +1,9 @@
 # Release
 
 GitHub Actions publishes this plugin to npm when a GitHub Release is published.
-The release tag, `package.json`, and `openclaw.plugin.json` must all contain the
-same version. Stable releases use npm's `latest` tag; GitHub prereleases use
-`next`.
+The release tag, `package.json`, `package-lock.json`, `openclaw.plugin.json`, and
+`ooda.plugin.json` must all contain the same version (verified by `npm run release:check`).
+Stable releases use npm's `latest` tag; GitHub prereleases use `next`.
 
 ## Trusted publisher
 
@@ -21,18 +21,23 @@ publishing gives workflow runs short-lived credentials through OIDC.
 
 ## Publish a release
 
-1. Update the version in `package.json`, `package-lock.json`, and
-   `openclaw.plugin.json`.
-2. Run `npm run preflight`.
-3. Commit and push the version change to `main`.
-4. Create and publish an annotated `vX.Y.Z` Git tag and matching GitHub Release.
-
-For example:
+Never hand-edit version fields across manifests — use the release script so all
+five version fields (`package.json`, `package-lock.json` x2, `openclaw.plugin.json`,
+and `ooda.plugin.json`) plus `dist/` stay in lockstep:
 
 ```bash
-git tag -a v0.1.1 -m v0.1.1
-git push origin main refs/tags/v0.1.1
-gh release create v0.1.1 --verify-tag --generate-notes --title v0.1.1
+npm run release -- patch          # or minor / major / X.Y.Z (supports --dry-run, --no-tag, --no-commit)
+```
+
+The script also checks whether the `@unblocklabs/qmd` pin in `package.json` is behind
+the sibling `../qmd` checkout or npm `latest`, runs `npm run preflight` (including
+`release:check` and `dist:check`), commits, and creates the annotated `vX.Y.Z` tag.
+
+Then push and create the GitHub Release:
+
+```bash
+git push origin main refs/tags/vX.Y.Z
+gh release create vX.Y.Z --verify-tag --generate-notes --title vX.Y.Z
 ```
 
 Publishing the GitHub Release runs `.github/workflows/release.yml`, which:

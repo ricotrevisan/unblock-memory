@@ -9,6 +9,7 @@ import type { CanonicalEvent, ConversationRecord, IngestCommitReceipt, IngestMes
   OodaService, OodaTool, OodaTranscriptReader, Principal, SessionRecord, ToolCallContext, ToolResultTransform,
   ToolExecutionResult, TranscriptCommitEvent, WakeContext, WakeContributor } from "@unblocklabs/ooda-sdk";
 import plugin from "../../src/ooda-plugin.js";
+import { deepFreeze } from "../helpers/steward-config.js";
 
 type EventInput = Pick<CanonicalEvent, "kind" | "role" | "payload"> & Partial<Omit<CanonicalEvent, "sessionId" | "eventId" | "seq">>;
 type Writer = {
@@ -70,7 +71,7 @@ export async function oodaMemory(t: TestContext, pluginConfig: Record<string, un
   const host: OodaHostContext = {
     sdkApiVersion: 1, sdkMinorVersion: 4, agentId: "bill", agent: "bill", configPath: join(root, "ooda.json"), agentName: "Bill",
     workspace, stateDir: root, timezone: "UTC", defaults: { thinkingLevel: "off", autoApproveRunnerPrompts: false, claudeIdleTimeoutSec: 60 },
-    pluginConfig: { embeddings: false, decisionModel: { enabled: false }, syncIntervalMs: 0, ...pluginConfig },
+    pluginConfig: deepFreeze({ embeddings: false, decisionModel: { enabled: false }, syncIntervalMs: 0, ...pluginConfig }),
     logger, transcripts: reader, children: { onEvent: notExpected, setCardMessageId: notExpected },
     registerCapability: (name, capability) => { capabilities.set(name, capability); },
     capability: <T,>(name: string) => capabilities.get(name) as T | undefined,

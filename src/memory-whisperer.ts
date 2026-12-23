@@ -2,7 +2,17 @@ import { DEFAULTS } from "./defaults.js";
 import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
 import type { UnblockMemoryConfig } from "./config.js";
 import type { CorpusMemorySearchResult } from "./contracts.js";
-import { CODEX_ORIGIN, decisionErrorFields, decisionStageDeadline, resolveDecisionCredential, DecisionRequestError } from "./decision-client.js";
+import {
+  CODEX_ORIGIN,
+  decisionErrorFields,
+  decisionStageDeadline,
+  effectiveExtraction,
+  resolveDecisionCredential,
+  resolveExtractionCredential,
+  sharesDecisionCredential,
+  DecisionRequestError,
+  type HostDecisionCredential,
+} from "./decision-client.js";
 import { complementaryIndices, reviewMemoryRedundancy } from "./decision-review.js";
 import type { WhispererDiagnostics } from "./diagnostics.js";
 import { ApiQueryGenerator, fallbackQueries, QueryApiError, visibleQueryConversation } from "./query-generator.js";
@@ -139,10 +149,12 @@ type CrystalWhisperOptions = {
 };
 
 /** Optional: re-order usefulness-qualified finalists by Brightness evidence (never on the `off` recipe). */
-type BrightnessWhisperOptions = BrightnessConfig & { dbPathForAgent: (agentId: string) => string; baselineMinInteractions?: number };
+type BrightnessWhisperOptions = BrightnessConfig & { responseCohort?: string; dbPathForAgent: (agentId: string) => string; baselineMinInteractions?: number };
 
 export type MemoryWhispererOptions = {
   syntheticInput?: SyntheticInputFilterConfig;
+  extractionModel?: UnblockMemoryConfig["extractionModel"];
+  hostCredential?: HostDecisionCredential;
   derivedObservations?: DerivedObservationWhisperOptions;
   crystals?: CrystalWhisperOptions;
   brightness?: BrightnessWhisperOptions;
@@ -396,6 +408,7 @@ async function planQueriesV2(params: {
   asOf: string;
   apiKey: string;
   decisionModel: UnblockMemoryConfig["decisionModel"];
+  extraction?: { apiKey?: string; endpoint?: string | null; model: string; timeoutMs?: number };
   turnTimeoutMs: number;
   /** Resolved `memoryWhisperer` planning limits (`0` keeps each one's documented unlimited/inherit meaning). */
   limits: Pick<UnblockMemoryConfig["memoryWhisperer"],
@@ -406,7 +419,7 @@ async function planQueriesV2(params: {
   diagnostics?: WhispererDiagnostics;
   log: TurnLogger;
 }): Promise<RecallPlan> {
-  const { conversation, corpora, asOf, apiKey, decisionModel, turnTimeoutMs, limits, signal, turn, agentId, diagnostics, log } = params;
+  const { conversation, corpora, asOf, apiKey, decisionModel, extraction, turnTimeoutMs, limits, signal, turn, agentId, diagnostics, log } = params;
   turn.stage = "gate";
   const started = performance.now();
   const endPlanning = startTiming("generationMs", turn.measurement, signal);
@@ -414,6 +427,7 @@ async function planQueriesV2(params: {
   try {
     plan = await planRecall({
       apiKey, endpoint: decisionModel.endpoint, model: decisionModel.model, timeoutMs: decisionModel.timeoutMs,
+      ...(extraction ? { extraction } : {}),
       conversation, asOf, corpora, signal, turnTimeoutMs, onStage: stage => { turn.stage = stage; },
       ...definedLimits(limits),
     });
@@ -624,33 +638,68 @@ function finalizeTurnDiagnostics(params: {
 export async function warnIfMemoryWhispererCredentialMissing(params: {
   config: Pick<UnblockMemoryConfig["memoryWhisperer"], "enabled">;
   decisionModel: Pick<UnblockMemoryConfig["decisionModel"], "enabled" | "endpoint" | "apiKey" | "apiKeyFile">;
+  extractionModel?: UnblockMemoryConfig["extractionModel"];
   resolve: () => Promise<string | undefined>;
+  resolveExtraction?: () => Promise<string | undefined>;
   warn: (message: string) => void;
   hostProviders?: boolean;
 }): Promise<boolean> {
-  const { config, decisionModel } = params;
+  const { config, decisionModel, extractionModel } = params;
   if (!config.enabled || !decisionModel.enabled) return false;
+  let warned = false;
   let failure: string | undefined;
+  let hasDecisionKey = false;
   try {
-    if (await params.resolve()) return false;
+    hasDecisionKey = Boolean(await params.resolve());
   } catch (error) {
     failure = decisionErrorFields(error).code ?? "error";
   }
-  let origin = "the configured decision endpoint";
-  try { origin = new URL(decisionModel.endpoint).origin; } catch {}
-  // Explicit settings take precedence and never fall back, so only fixing (or removing) them helps.
-  const fix = decisionModel.apiKey !== undefined
-    ? "decisionModel.apiKey is set but blank or invalid; set a valid key or remove it"
-    : decisionModel.apiKeyFile !== undefined
-      ? "decisionModel.apiKeyFile is set but missing, empty or unreadable and never falls back; fix that file or remove the setting"
-      : [
-        "set decisionModel.apiKeyFile to an absolute path of a file holding the key",
-        ...(params.hostProviders ? [`configure a host runtime.providers entry whose baseUrl matches ${origin}`] : []),
-        `export CODEX_LB_API_KEY (used only for ${CODEX_ORIGIN})`,
-      ].join("; or ");
-  params.warn(`unblock-memory memory_whisperer is enabled but no decision-model credential resolves for ${origin}` +
-    (failure ? ` (credential error: ${failure})` : "") + `; memory recall will be skipped on every turn. To fix: ${fix}.`);
-  return true;
+  if (!hasDecisionKey) {
+    let origin = "the configured decision endpoint";
+    try { origin = new URL(decisionModel.endpoint).origin; } catch {}
+    // Explicit settings take precedence and never fall back, so only fixing (or removing) them helps.
+    const fix = decisionModel.apiKey !== undefined
+      ? "decisionModel.apiKey is set but blank or invalid; set a valid key or remove it"
+      : decisionModel.apiKeyFile !== undefined
+        ? "decisionModel.apiKeyFile is set but missing, empty or unreadable and never falls back; fix that file or remove the setting"
+        : [
+          "set decisionModel.apiKeyFile to an absolute path of a file holding the key",
+          ...(params.hostProviders ? [`configure a host runtime.providers entry whose baseUrl matches ${origin}`] : []),
+          `export CODEX_LB_API_KEY (used only for ${CODEX_ORIGIN})`,
+        ].join("; or ");
+    params.warn(`unblock-memory memory_whisperer is enabled but no decision-model credential resolves for ${origin}` +
+      (failure ? ` (credential error: ${failure})` : "") + `; memory recall will be skipped on every turn. To fix: ${fix}.`);
+    warned = true;
+  }
+
+  if (extractionModel && !sharesDecisionCredential(decisionModel, extractionModel)) {
+    const resolveExt = params.resolveExtraction ?? (() => resolveExtractionCredential(decisionModel, extractionModel));
+    let extFailure: string | undefined;
+    let hasExtKey = false;
+    try {
+      hasExtKey = Boolean(await resolveExt());
+    } catch (error) {
+      extFailure = decisionErrorFields(error).code ?? "error";
+    }
+    if (!hasExtKey) {
+      const targetEndpoint = extractionModel.endpoint ?? decisionModel.endpoint;
+      let origin = "the configured extraction endpoint";
+      try { origin = new URL(targetEndpoint).origin; } catch {}
+      const fix = extractionModel.apiKey !== undefined
+        ? "extractionModel.apiKey is set but blank or invalid; set a valid key or remove it"
+        : extractionModel.apiKeyFile !== undefined
+          ? "extractionModel.apiKeyFile is set but missing, empty or unreadable and never falls back; fix that file or remove the setting"
+          : [
+            "set extractionModel.apiKeyFile to an absolute path of a file holding the key",
+            ...(params.hostProviders ? [`configure a host runtime.providers entry whose baseUrl matches ${origin}`] : []),
+            `export CODEX_LB_API_KEY (used only for ${CODEX_ORIGIN})`,
+          ].join("; or ");
+      params.warn(`unblock-memory memory_whisperer has a separate extractionModel configured but no extraction-model credential resolves for ${origin}` +
+        (extFailure ? ` (credential error: ${extFailure})` : "") + `; topic extraction will fall back to deterministic queries. To fix: ${fix}.`);
+      warned = true;
+    }
+  }
+  return warned;
 }
 
 export function registerMemoryWhisperer(
@@ -852,7 +901,20 @@ export function registerMemoryWhisperer(
         ? prepareQueryConversation(visible.history, visible.currentRequest).conversation
         : undefined;
       turn.stage = "credentials";
-      const apiKey = await timeStage("setupMs", turn.measurement, signal, credential ?? (() => resolveDecisionCredential(decisionModel)));
+      const effExtraction = effectiveExtraction(decisionModel, options.extractionModel);
+      const shareCred = sharesDecisionCredential(decisionModel, options.extractionModel);
+      const resolveDec = credential ?? (() => resolveDecisionCredential(decisionModel, options.hostCredential));
+      const [apiKey, extractionApiKey] = await timeStage("setupMs", turn.measurement, signal, async () => {
+        if (legacyConversation || shareCred) {
+          const key = await resolveDec();
+          return [key, key] as const;
+        }
+        const [decKey, extKey] = await Promise.all([
+          resolveDec(),
+          resolveExtractionCredential(decisionModel, options.extractionModel, options.hostCredential).catch(() => undefined),
+        ]);
+        return [decKey, extKey] as const;
+      });
       if (signal.aborted) return;
       if (!apiKey) {
         turn.reason = "missing_key";
@@ -871,7 +933,14 @@ export function registerMemoryWhisperer(
         turn.queryCount = 2;
       } else {
         const plan = await planQueriesV2({
-          conversation: judgeConversation.conversation, corpora, asOf, apiKey, decisionModel, turnTimeoutMs: config.timeoutMs,
+          conversation: judgeConversation.conversation, corpora, asOf, apiKey, decisionModel,
+          extraction: {
+            apiKey: extractionApiKey,
+            endpoint: effExtraction.endpoint ?? null,
+            model: effExtraction.model,
+            ...(options.extractionModel?.timeoutMs !== undefined ? { timeoutMs: options.extractionModel.timeoutMs } : {}),
+          },
+          turnTimeoutMs: config.timeoutMs,
           inputFamily: classifiedFamily,
           limits: planningLimits, signal, turn, agentId, diagnostics, log,
         });
@@ -911,7 +980,7 @@ export function registerMemoryWhisperer(
         ...(brightness && brightnessPool ? { brightness: {
           recipe: brightness.recipe, weight: brightness.weight, maxBoost: brightness.maxBoost,
           lookup: (subjects: readonly string[]) => brightnessPool.lookup(brightness.dbPathForAgent(agentId), {
-            agentId, recipe: brightness.recipe, subjects, decayRate: brightness.decayRate, lookbackDays: brightness.lookbackDays,
+            agentId, recipe: brightness.recipe, subjects, responseCohort: brightness.responseCohort, decayRate: brightness.decayRate, lookbackDays: brightness.lookbackDays,
             emotionDecayStretch: brightness.emotionDecayStretch, emotionMaxBonus: brightness.emotionMaxBonus,
             ...(brightness.baselineMinInteractions !== undefined ? { baselineMinInteractions: brightness.baselineMinInteractions } : {}),
           }, config.timeoutMs ? judgment.signal : signal),

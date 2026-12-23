@@ -19,6 +19,7 @@ export function registerStewardRuntime(api, options) {
                 return ensurePeopleLearningManifests({ cfg, config, agentId, signal });
             } }) : undefined,
     };
-    registerStewardCli(api, resolved, resolved.dbPathForAgent, resolved.openWorkStore, resolved.transcriptDbForAgent, resolved.workspaceDirForAgent);
-    return createStewardRuntime(api, resolved);
+    const runtime = createStewardRuntime(api, resolved);
+    registerStewardCli(api, resolved, resolved.dbPathForAgent, resolved.openWorkStore, resolved.transcriptDbForAgent, resolved.workspaceDirForAgent, runtime.runNow);
+    return runtime;
 }

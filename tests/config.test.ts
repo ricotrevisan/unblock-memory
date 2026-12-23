@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { LEGACY_SYSTEMONE_ENDPOINT } from "@unblocklabs/decisions";
 import manifest from "../openclaw.plugin.json" with { type: "json" };
@@ -82,6 +83,32 @@ async function manifestValidator(cacheKey: string) {
     applyDefaults: true,
   });
 }
+
+test("qmdMaintenance resolves production defaults, accepts 0 sentinels and rejects invalid values on both surfaces", async () => {
+  const validate = await manifestValidator("unblock-memory:test:qmd-maintenance");
+  assert.deepEqual(resolveConfig({}).qmdMaintenance, {
+    supersededOptimizeIntervalMs: 600_000, vacuumMinFreelistRatio: 0.25, vacuumCooldownMs: 86_400_000,
+    incrementalVacuumPages: 256, shutdownFlushTimeoutMs: 5000,
+  });
+  assert.deepEqual(resolveConfig({}).qmdMaintenance, { ...DEFAULTS.qmdMaintenance });
+  const zeros = { supersededOptimizeIntervalMs: 0, vacuumMinFreelistRatio: 0, vacuumCooldownMs: 0, incrementalVacuumPages: 0,
+    shutdownFlushTimeoutMs: 0 };
+  for (const qmdMaintenance of [zeros, { vacuumMinFreelistRatio: 1 }, { supersededOptimizeIntervalMs: 60_000 }]) {
+    const valid = validate({ qmdMaintenance });
+    assert.equal(valid.ok, true, JSON.stringify(valid.errors));
+    assert.deepEqual(resolveConfig({ qmdMaintenance }).qmdMaintenance, { ...DEFAULTS.qmdMaintenance, ...qmdMaintenance });
+  }
+  for (const invalid of [null, [], { supersededOptimizeIntervalMs: -1 }, { supersededOptimizeIntervalMs: 1.5 },
+    { vacuumMinFreelistRatio: -0.1 }, { vacuumMinFreelistRatio: 1.5 }, { vacuumMinFreelistRatio: "0.25" },
+    { vacuumCooldownMs: -1 }, { incrementalVacuumPages: -1 }, { incrementalVacuumPages: 2.5 },
+    { shutdownFlushTimeoutMs: 2_147_483_648 }, { extra: 1 }]) {
+    assert.equal(validate({ qmdMaintenance: invalid }).ok, false, JSON.stringify(invalid));
+    assert.throws(() => resolveConfig({ qmdMaintenance: invalid }), /qmdMaintenance/, JSON.stringify(invalid));
+  }
+  // NaN is not JSON, but a programmatic config can still carry it.
+  assert.throws(() => resolveConfig({ qmdMaintenance: { vacuumMinFreelistRatio: Number.NaN } }), /qmdMaintenance/);
+  assert.throws(() => resolveConfig({ qmdMaintenance: { vacuumCooldownMs: Number.NaN } }), /qmdMaintenance/);
+});
 
 test("event tool config inherits the session ACL, rejects invalid settings, and preserves unlimited caps", async () => {
   const validate = await manifestValidator("unblock-memory:test:events-tools");
@@ -221,15 +248,15 @@ test("keeps PeopleSQL off by default and validates its bounded controls", () => 
       people: {
         enabled: true,
         whisperer: { enabled: true, maxChars: 800 },
-        todos: { maxOpen: 20 },
+        todos: { maxOpen: 20, autoResolve: true, incompleteIdentityExpireMinutes: 10080, softDeleteReviewExpireMinutes: 10080 },
       },
     }).people,
     {
       enabled: true,
       whisperer: { enabled: true, maxChars: 800, siblingChatTypes: ["direct"] },
-      todos: { maxOpen: 20 },
+      todos: { maxOpen: 20, autoResolve: true, incompleteIdentityExpireMinutes: 10080, softDeleteReviewExpireMinutes: 10080 },
       learning: { ...DEFAULT_PEOPLE_CONFIG.learning, enabled: true },
-      slackDirectory: { maxEntriesPerRun: 200 },
+      slackDirectory: { maxEntriesPerRun: 200, autoSyncIntervalMinutes: 1440, autoSyncMaxEntriesPerRun: 0 },
     },
   );
   assert.throws(() => resolveConfig({ people: true }), /people must be an object/);
@@ -593,7 +620,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
   for (const fleet of [{}, { decisionModel: { enabled: true } }]) {
     const host = validate(fleet);
     assert.equal(host.ok, true);
-    assert.deepEqual(host.value?.steward, { enabled: true, maxActiveBackground: 1 });
+    assert.deepEqual(host.value?.steward, { enabled: true, maxActiveBackground: 1, maxPassMinutes: 0 });
     const steward = resolveConfig(host.value).steward;
     assert.equal(steward.enabled, true);
     assert.equal(steward.deepThought.enabled, true);
@@ -605,13 +632,11 @@ test("steward is optional and enabled by default; host manifest and runtime reso
       matchWindowMs: 1_800_000, retentionDays: 0,
     }, "lateEvidenceRescanMs stays unset: the ledger's own two-day default applies");
     assert.deepEqual(steward.expectations, {
-      enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, sweepAfterMinutes: 1440, maxSessionsPerRun: 0,
-      maxCharsPerSession: 0, maxSweepItems: 0, sweepBatchSize: 25, maxSweepEvidenceChars: 100_000, timeoutMs: 0,
-      excludeChatTypes: ["direct"], workspaceSweepChatTypes: ["channel"],
-      extract: true, sweep: true, blockerAutoExpireMinutes: 4320,
-      captainsLogDecisionResolve: true, captainsLogResolveChatTypes: ["workspace", "channel"],
-      captainsLogResolveMinConfidence: 0.85, captainsLogResolveTimeoutMs: 15_000,
-      decisionBatchSize: 24, maxVerifyAttempts: 3, mirrorSelfWork: true, signalBridge: true,
+      enabled: true, intervalMinutes: 60, lookbackMinutes: 70, dueLeadMinutes: 60, maxSessionsPerRun: 0,
+      maxCharsPerSession: 0, timeoutMs: 0, excludeChatTypes: ["direct"], extract: true,
+      blockerAutoExpireMinutes: 4320, undatedExpireMinutes: 20160, overdueGraceMinutes: 10080,
+      decisionResolveChatTypes: ["workspace", "channel"], decisionResolveMinConfidence: 0.85,
+      decisionResolveTimeoutMs: 15_000, decisionBatchSize: 24, mirrorSelfWork: true, signalBridge: true,
     });
     assert.deepEqual(resolveConfig(fleet).steward, steward);
   }
@@ -632,6 +657,7 @@ test("steward is optional and enabled by default; host manifest and runtime reso
       captainsLog: {
         enabled: true, intervalMinutes: 120, lookbackMinutes: 130, maxSessionsPerRun: 10,
         maxCharsPerSession: 8_000, maxExistingLogChars: 12_000, timeoutMs: 60_000, excludeChatTypes: ["direct" as const],
+        dailyLogChatTypes: ["workspace" as const, "channel" as const, "direct" as const],
         includeEmotionalSalience: false, minSalienceScore: 0.6, minAbsoluteIntensity: 2.5, minRelativeIntensity: 1,
       },
       outcomeLedger: {
@@ -639,15 +665,12 @@ test("steward is optional and enabled by default; host manifest and runtime reso
         lateEvidenceRescanMs: 0, publicationChunkSize: 11,
       },
       expectations: {
-        enabled: false, intervalMinutes: 30, lookbackMinutes: 40, dueLeadMinutes: 0, sweepAfterMinutes: 0, maxSessionsPerRun: 10,
-        maxCharsPerSession: 4_000, maxSweepItems: 25, sweepBatchSize: 0, maxSweepEvidenceChars: 0, timeoutMs: 45_000,
-        excludeChatTypes: ["direct" as const, "group" as const],
-        workspaceSweepChatTypes: ["channel" as const, "group" as const, "direct" as const],
-        extract: false, sweep: false, blockerAutoExpireMinutes: 0,
-        captainsLogDecisionResolve: false,
-        captainsLogResolveChatTypes: ["workspace" as const, "channel" as const, "group" as const, "direct" as const],
-        captainsLogResolveMinConfidence: 0.9, captainsLogResolveTimeoutMs: 0,
-        decisionBatchSize: 0, maxVerifyAttempts: 0, mirrorSelfWork: false, signalBridge: false,
+        enabled: false, intervalMinutes: 30, lookbackMinutes: 40, dueLeadMinutes: 0, maxSessionsPerRun: 10,
+        maxCharsPerSession: 4_000, timeoutMs: 45_000, excludeChatTypes: ["direct" as const, "group" as const],
+        extract: false, blockerAutoExpireMinutes: 0, undatedExpireMinutes: 0, overdueGraceMinutes: 0,
+        decisionResolveChatTypes: ["workspace" as const, "channel" as const, "group" as const, "direct" as const],
+        decisionResolveMinConfidence: 0.9, decisionResolveTimeoutMs: 0,
+        decisionBatchSize: 0, mirrorSelfWork: false, signalBridge: false,
       },
     },
   };
@@ -869,9 +892,10 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
   });
   assert.deepEqual(steward.overnight, {
     enabled: true, intervalMinutes: 720, voltaireEnabled: true, postmortemsEnabled: true, preAnswerEnabled: true, lookbackDays: 30,
+    includeResponseExcerpts: false, maxExcerptChars: 1200,
     minRecurrence: 2, lookaheadMinutes: 720, maxVoltairePerRun: 5, maxPostmortemsPerRun: 5, maxPreAnswersPerRun: 3,
     minConfidence: "medium", recallChatTypes: ["channel", "group"], saveDerivedObservations: true, writeDailyLogNotes: true,
-    dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, timeoutMs: 0,
+    dailyLogChatTypes: ["workspace", "channel"], dailyLogCorpora: ["memory", "knowledge"], dailyLogMaxSources: 3, minReinvestigateMinutes: 1440, timeoutMs: 0,
   });
   const tuned = { steward: {
     crystals: { enabled: false, intervalMinutes: 30, reclusterMinIntervalMinutes: 0, autoRecluster: false, minClusterSize: 1,
@@ -880,11 +904,11 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
       allowedCorpora: ["memory", "knowledge", "sessions"], timeoutMs: 5000,
       prioritizeEmotionalSalience: false },
     overnight: { enabled: false, intervalMinutes: 60, quietHoursStartHour: 22, quietHoursEndHour: 6, voltaireEnabled: false,
-      postmortemsEnabled: false, preAnswerEnabled: false, lookbackDays: 0, minRecurrence: 1, lookaheadMinutes: 0, maxVoltairePerRun: 0,
+      postmortemsEnabled: false, includeResponseExcerpts: true, maxExcerptChars: 0, preAnswerEnabled: false, lookbackDays: 0, minRecurrence: 1, lookaheadMinutes: 0, maxVoltairePerRun: 0,
       maxPostmortemsPerRun: 0, maxPreAnswersPerRun: 0, minConfidence: "high", recallChatTypes: ["channel", "group", "direct"],
       saveDerivedObservations: false, writeDailyLogNotes: false,
       dailyLogChatTypes: ["workspace", "channel", "group", "direct"], dailyLogCorpora: ["memory", "knowledge", "sessions", "extracted"],
-      dailyLogMaxSources: 0, timeoutMs: 1 },
+      dailyLogMaxSources: 0, minReinvestigateMinutes: 0, timeoutMs: 1 },
   } };
   const hosted = validate(tuned);
   assert.equal(hosted.ok, true, JSON.stringify(hosted.errors));
@@ -892,6 +916,8 @@ test("steward.crystals and steward.overnight are on by default; host manifest an
   assert.deepEqual(resolved.crystals, tuned.steward.crystals, "explicit 0 = unlimited/never values are preserved");
   assert.deepEqual(resolved.overnight, tuned.steward.overnight);
   for (const invalid of [
+    { steward: { overnight: { includeResponseExcerpts: "true" } } },
+    { steward: { overnight: { maxExcerptChars: -1 } } },
     { steward: { crystals: { extra: true } } },
     { steward: { crystals: { enabled: "true" } } },
     { steward: { crystals: { intervalMinutes: 0 } } },
@@ -938,7 +964,7 @@ test("steward.skills is on by default (review-only), mirrors SKILLS_DEFAULTS, an
   assert.equal(host.ok, true);
   const skills = resolveConfig(host.value).steward.skills;
   assert.deepEqual(skills, { enabled: true, ...SKILLS_DEFAULTS, allowedCorpora: ["memory", "knowledge"], allowedAudiences: ["workspace"],
-    allowedChatTypes: ["workspace", "channel"] });
+    allowedChatTypes: ["workspace", "channel"], autoApplyKinds: ["description_update", "pitfall_patch", "new_skill"] });
   const tuned = { steward: { skills: {
     enabled: false, intervalMinutes: 60, lookbackDays: 0, enableDescriptionOptimizer: false, enablePitfallPatches: false,
     enableNewSkills: false, minSamplesPerSkill: 0, minRecallGainPp: -5, maxFalseActivationPp: 0, maxCriticalRegressions: 2,
@@ -946,11 +972,22 @@ test("steward.skills is on by default (review-only), mirrors SKILLS_DEFAULTS, an
     replayTimeoutMs: 5000, replayMinUsefulness: 0.5, minPitfallEvidence: 1, maxEvidencePerSkill: 0, maxEvidenceChars: 0,
     maxSkillBodyChars: 0, maxDescriptionChars: 300, allowedCorpora: ["memory", "sessions", "extracted"], allowedAudiences: ["*"],
     allowedChatTypes: ["workspace", "channel", "group", "direct", "unknown"], newSkillMinHits: 0, newSkillMinBrightness: 0,
-    coverageMinOverlap: 1, timeoutMs: 1,
+    coverageMinOverlap: 1, timeoutMs: 1, autoApplyEnabled: false, autoApplyKinds: ["description_update"], autoApplyMaxPerRun: 0,
   } } };
   const hosted = validate(tuned);
   assert.equal(hosted.ok, true, JSON.stringify(hosted.errors));
   assert.deepEqual(resolveConfig(hosted.value).steward.skills, tuned.steward.skills, "explicit 0 = unlimited values are preserved");
+  const maintenanceTuned = { steward: { maintenance: {
+    enabled: false, intervalMinutes: 30, maxTasksPerRun: 0, maxTaskAttempts: 0, maxContextChars: 0, timeoutMs: 0, autoAuditQuality: false, auditMaxPagesPerRun: 0,
+  } } };
+  const maintenanceHosted = validate(maintenanceTuned);
+  assert.equal(maintenanceHosted.ok, true, JSON.stringify(maintenanceHosted.errors));
+  assert.deepEqual(resolveConfig(maintenanceHosted.value).steward.maintenance, maintenanceTuned.steward.maintenance);
+  for (const maxTaskAttempts of [-1, 1.5]) {
+    const config = { steward: { maintenance: { maxTaskAttempts } } };
+    assert.equal(validate(config).ok, false);
+    assert.throws(() => resolveConfig(config), /maxTaskAttempts/u);
+  }
   for (const invalid of [
     { extra: true }, { enabled: "true" }, { intervalMinutes: 0 }, { lookbackDays: -1 }, { enableNewSkills: 1 },
     { minRecallGainPp: 101 }, { maxFalseActivationPp: -101 }, { maxDescriptionsPerRun: 1.5 }, { replayConcurrency: -1 },
@@ -1022,5 +1059,91 @@ test("insideOut, extraction and responseAudit reject an explicit null for every 
     for (const key of keys) {
       assert.throws(() => resolveConfig({ [section]: { [key]: null } }), new RegExp(section, "u"), `${section}.${key}: null`);
     }
+  }
+});
+
+test("extractionModel stores validated overrides, normalizes /decisions to /extractions, and stays aligned with manifest schema", async () => {
+  const validate = await manifestValidator("unblock-memory:test:extraction-model");
+  assert.equal(resolveConfig({}).extractionModel, undefined);
+  assert.equal(resolveConfig({ extractionModel: {} }).extractionModel, undefined);
+
+  const normalized = resolveConfig({
+    decisionModel: { endpoint: "https://codex.unblocklabs.ai/v1/decisions", model: "openai/gpt-6-luna-decisions" },
+    extractionModel: { endpoint: "https://codex.unblocklabs.ai/v1/decisions", model: "liquid/d1.2-ultra", timeoutMs: 8000 },
+  });
+  assert.deepEqual(normalized.extractionModel, {
+    endpoint: "https://codex.unblocklabs.ai/v1/extractions",
+    model: "liquid/d1.2-ultra",
+    timeoutMs: 8000,
+  });
+
+  const literal = resolveConfig({
+    extractionModel: { endpoint: "http://127.0.0.1:18820/custom-extract", model: "LiquidAI/d1-2B-MLX-8bit", apiKeyFile: "/tmp/ext.env" },
+  });
+  assert.deepEqual(literal.extractionModel, {
+    endpoint: "http://127.0.0.1:18820/custom-extract",
+    model: "LiquidAI/d1-2B-MLX-8bit",
+    apiKeyFile: "/tmp/ext.env",
+  });
+  assert.equal(validate({ extractionModel: literal.extractionModel }).ok, true);
+
+  for (const invalid of [
+    { enabled: true },
+    { apiKey: "a", apiKeyFile: "/tmp/ext.env" },
+    { timeoutMs: 0 },
+    { timeoutMs: 60_001 },
+    { endpoint: "http://example.com/v1/extractions" },
+    { extra: 1 },
+  ]) {
+    assert.equal(validate({ extractionModel: invalid }).ok, false, JSON.stringify(invalid));
+    assert.throws(() => resolveConfig({ extractionModel: invalid }), /extractionModel/u, JSON.stringify(invalid));
+  }
+  for (const invalid of [
+    { endpoint: "https://api.typesafe.ai/v1/systemone" },
+    { apiKeyFile: "relative/ext.env" },
+    { apiKey: "has space" },
+    { endpoint: "https://codex.unblocklabs.ai/v1/extractions", model: "liquid/d1.2-ultra-20261116" },
+  ]) {
+    assert.throws(() => resolveConfig({ extractionModel: invalid }), /extractionModel/u, JSON.stringify(invalid));
+  }
+});
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
+  }
+  return value;
+}
+
+test("resolveConfig handles deeply frozen inputs across all sections without throwing", () => {
+  const frozen = deepFreeze({
+    corpora: [{ name: "memory", kind: "files", paths: ["MEMORY.md"] }],
+    decisionModel: { enabled: true, endpoint: "https://codex.unblocklabs.ai/v1/decisions", model: "liquid/d1.2-ultra" },
+    extractionModel: { endpoint: "https://codex.unblocklabs.ai/v1/extractions", model: "liquid/d1.2-ultra", timeoutMs: 8000 },
+    people: { enabled: true },
+    peoplePrimer: { enabled: true, corpora: ["memory"] },
+    fleetCommons: { enabled: true, feedPath: "/srv/fleet/feed.json" },
+    whispererTriggers: { cron: ["safety"], heartbeat: [], subagent: ["skill"] },
+    steward: {
+      enabled: true,
+      maintenance: { enabled: true, maxTaskAttempts: 0, maxTasksPerRun: 0 },
+      skills: { enabled: true, allowedCorpora: ["memory", "knowledge"] },
+      overnight: { enabled: true, minReinvestigateMinutes: 0 },
+    },
+  });
+  const resolved = resolveConfig(frozen);
+  assert.equal(resolved.peoplePrimer.enabled, true);
+  assert.equal(resolved.steward.maintenance.maxTaskAttempts, 0);
+  assert.equal(resolved.fleetCommons.enabled, true);
+});
+
+test("every npm run script referenced in root AGENTS.md exists in package.json", () => {
+  const agentsMd = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { scripts?: Record<string, string> };
+  const matches = [...agentsMd.matchAll(/\bnpm run ([a-z0-9:_-]+)/giu)];
+  assert.ok(matches.length > 0, "expected AGENTS.md to reference at least one npm run script");
+  for (const [, script] of matches) {
+    assert.ok(pkg.scripts && Object.hasOwn(pkg.scripts, script!), `AGENTS.md references unknown script: npm run ${script}`);
   }
 });

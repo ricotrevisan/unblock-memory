@@ -1,6 +1,6 @@
 import type { QMDStore } from "@unblocklabs/qmd";
 import type { CorpusMemorySearchResult } from "./contracts.js";
-import { readPurgeDebt, syncProjectedOwingPurge } from "./qmd-purge-debt.js";
+import { readPurgeDebt, syncProjectedOwingPurge, type QmdMaintenanceOptions } from "./qmd-purge-debt.js";
 import { readExtractedKeys, readExtractedRecords, type ExtractedKey, type ExtractedRecord } from "./extraction-store.js";
 
 export const EXTRACTED_COLLECTION = "unblock-extracted";
@@ -44,21 +44,25 @@ export function extractedHit(record: ExtractedRecord, score: number): CorpusMemo
  * Single adapter for QMD's projected-collection API: no Markdown and no private SQL writes. The complete
  * published set replaces the collection atomically; retracted plaintext and vectors are cleaned up, then
  * the collection is embedded (incremental, and repairs interruptions between publication and embedding). Every sync owes
- * `removed` purge debt before it mutates; a withdrawal keeps it (FTS optimize + VACUUM), an upsert-only publish settles
- * to the `superseded` purge (FTS optimize, no VACUUM), and either is securely purged before this resolves.
+ * `removed` purge debt before it mutates; a withdrawal keeps it (FTS optimize under `secure_delete`, plus a full VACUUM
+ * only when the connection lacks `secure_delete`), an upsert-only publish settles to the `superseded` purge (FTS
+ * optimize, no VACUUM), and either is securely purged before this resolves.
  */
-export async function syncExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0], records: ExtractedRecord[], signal?: AbortSignal, embed = true) {
+export async function syncExtractedIndex(store: Parameters<typeof syncProjectedOwingPurge>[0], records: ExtractedRecord[],
+  signal?: AbortSignal, embed = true, maintenance?: QmdMaintenanceOptions) {
   const documents = records.map(record => {
     const date = new Date(record.observedAt).toISOString();
     return { path: extractedPath(record), content: record.text, createdAt: date, modifiedAt: date };
   });
-  return syncProjectedOwingPurge(store, EXTRACTED_COLLECTION, documents, { embed, chunkStrategy: "semantic", cleanup: true, signal });
+  return syncProjectedOwingPurge(store, EXTRACTED_COLLECTION, documents, { embed, chunkStrategy: "semantic", cleanup: true, signal },
+    maintenance);
 }
 
 /** Project and purge first; the caller writes the returned receipt only after embedding succeeds. */
 export async function prepareExtractedPublication(
   store: Parameters<typeof syncProjectedOwingPurge>[0] & Pick<QMDStore, "getCollectionGeneration">,
   revision: string | undefined, records: () => ExtractedRecord[], signal?: AbortSignal, embed = true,
+  maintenance?: QmdMaintenanceOptions,
 ) {
   const db = store.internal.db;
   db.exec(`CREATE TABLE IF NOT EXISTS ${PUBLICATION_TABLE} (
@@ -76,7 +80,7 @@ export async function prepareExtractedPublication(
   signal?.throwIfAborted();
   // Purge may clear the last reason to retry this same revision before embedding fails.
   if (receipt) db.exec(`DELETE FROM ${PUBLICATION_TABLE} WHERE id=1`);
-  const result = await syncExtractedIndex(store, records(), signal, false);
+  const result = await syncExtractedIndex(store, records(), signal, false, maintenance);
   return () => {
     if (revision !== undefined) {
       db.prepare(`INSERT OR REPLACE INTO ${PUBLICATION_TABLE} VALUES(1, ?, ?)`).run(revision, result.generation);

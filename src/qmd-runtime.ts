@@ -9,7 +9,7 @@ import type { CorpusConfig } from "./config.js";
 import type { ExtractionConfig } from "./extraction-config.js";
 import type { FleetCommonsConfig, FleetCommonsSyncResult } from "./fleet-commons.js";
 import type { MemoryPluginRuntimeContract } from "./contracts.js";
-import { QmdMemoryManager, type ManagerSessionConfig, type SkillCatalogEntry } from "./manager.js";
+import { QmdMemoryManager, type ManagerSessionConfig, type QmdMaintenanceConfig, type SkillCatalogEntry } from "./manager.js";
 import { resolveTimezone } from "./session-projector.js";
 import { createSessionSyncWorkerTracker, unchangedSessionSync, type SessionSyncResult } from "./session-sync.js";
 import { createWorkerTracker } from "./worker-threads.js";
@@ -98,6 +98,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
   readonly #onError?: (error: unknown) => void;
   readonly #recallLedgerEnabled: boolean;
   readonly #candidatesPerLane?: number;
+  readonly #qmdMaintenance?: QmdMaintenanceConfig;
   readonly #embeddings?: boolean;
   readonly #legacyImport?: import("./qmd-legacy-import.js").LegacyImport;
   readonly #sessionCurrent?: ManagerSessionConfig["isCurrent"];
@@ -295,6 +296,8 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       recallLedgerEnabled?: boolean;
       /** `retrieval.candidatesPerLane`: passages per lane before fusion (`0` = backend maximum). */
       candidatesPerLane?: number;
+      /** `qmdMaintenance`: QMD purge maintenance policy for every agent's index. */
+      qmdMaintenance?: QmdMaintenanceConfig;
       onError?: (error: unknown) => void;
     } = {},
   ) {
@@ -308,6 +311,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
     this.#agentEnv = options.agentEnv;
     this.#recallLedgerEnabled = options.recallLedgerEnabled ?? false;
     this.#candidatesPerLane = options.candidatesPerLane;
+    this.#qmdMaintenance = options.qmdMaintenance;
     this.#onError = options.onError;
     this.#embeddings = options.embeddings;
     this.#legacyImport = options.legacyImport;
@@ -785,6 +789,7 @@ export class QmdMemoryRuntime implements MemoryPluginRuntimeContract {
       oodaAgentId: this.#env(agentId)?.host === "ooda" ? agentId : undefined,
       trackRecallLocators: this.#recallLedgerEnabled,
       ...(this.#candidatesPerLane !== undefined ? { candidatesPerLane: this.#candidatesPerLane } : {}),
+      ...(this.#qmdMaintenance ? { maintenance: this.#qmdMaintenance } : {}),
     });
   }
 

@@ -6,6 +6,7 @@ import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { setTimeout as delayAsync } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import picomatch from "picomatch";
 import { isMap, isNode, isScalar, parseDocument, type Document } from "yaml";
 import { DEFAULTS } from "./defaults.js";
@@ -55,7 +56,8 @@ const SKILL_PROPOSALS_SCHEMA = `CREATE TABLE IF NOT EXISTS skill_proposals (
   reviewed_by TEXT,
   review_note TEXT,
   applied_at_ms INTEGER,
-  applied_path TEXT
+  applied_path TEXT,
+  base_content TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_skill_proposals_agent_status ON skill_proposals(agent_id, status, created_at_ms);
 CREATE INDEX IF NOT EXISTS idx_skill_proposals_subject ON skill_proposals(agent_id, kind, skill_name, status);
@@ -95,6 +97,8 @@ export type SkillProposal = {
   proposalHash: string; recipeHash: string; createdAtMs: number; updatedAtMs: number;
   reviewedAtMs: number | null; reviewedBy: string | null; reviewNote: string | null;
   appliedAtMs: number | null; appliedPath: string | null;
+  /** Exact pre-apply file bytes captured when an edit/patch lands (`null` for `new_skill` or unapplied rows). */
+  baseContent: string | null;
 };
 
 export type SkillProposalInput = {
@@ -158,18 +162,25 @@ export class SkillProposalError extends Error {
   }
 }
 
+export class SkillProposalValidationError extends SkillProposalError {
+  constructor(message: string) {
+    super("invalid_input", message);
+    this.name = "SkillProposalValidationError";
+  }
+}
+
 /* ───────────────────────────── Helpers ───────────────────────────── */
 
 export const sha256 = (text: string | Buffer) => createHash("sha256").update(text).digest("hex");
 
 function requireText(value: unknown, field: string): string {
-  if (typeof value !== "string" || !value.trim()) throw new SkillProposalError("invalid_input", `Skill proposal ${field} must be a non-empty string`);
+  if (typeof value !== "string" || !value.trim()) throw new SkillProposalValidationError(`Skill proposal ${field} must be a non-empty string`);
   return value.trim();
 }
 
 function requireEnum<T extends string>(value: unknown, allowed: readonly T[], field: string): T {
   if (typeof value !== "string" || !allowed.includes(value as T)) {
-    throw new SkillProposalError("invalid_input", `Skill proposal ${field} must be one of ${allowed.join(", ")}`);
+    throw new SkillProposalValidationError(`Skill proposal ${field} must be one of ${allowed.join(", ")}`);
   }
   return value as T;
 }
@@ -180,7 +191,7 @@ function optionalText(value: unknown): string | null {
 
 function requireNow(value: number | undefined): number {
   const now = value ?? Date.now();
-  if (!Number.isSafeInteger(now) || now < 0) throw new SkillProposalError("invalid_input", "nowMs must be a non-negative integer");
+  if (!Number.isSafeInteger(now) || now < 0) throw new SkillProposalValidationError("nowMs must be a non-negative integer");
   return now;
 }
 
@@ -205,6 +216,7 @@ function proposal(row: Record<string, unknown>): SkillProposal {
     createdAtMs: Number(row.created_at_ms), updatedAtMs: Number(row.updated_at_ms),
     reviewedAtMs: nullableNumber(row.reviewed_at_ms), reviewedBy: nullableText(row.reviewed_by), reviewNote: nullableText(row.review_note),
     appliedAtMs: nullableNumber(row.applied_at_ms), appliedPath: nullableText(row.applied_path),
+    baseContent: nullableText(row.base_content),
   };
 }
 
@@ -212,17 +224,24 @@ function hasTable(db: DatabaseSync): boolean {
   try { return tableExists(db, TABLE); } catch { return false; }
 }
 
-/** Create the table and register `memory_schema('skill_proposals', 1)`. Idempotent; refuses unknown future versions. */
+/** Create or upgrade the table and register `memory_schema('skill_proposals', 1)`. Additive nullable columns stay rollback-safe. */
 export function ensureSkillProposalsSchema(db: DatabaseSync): void {
+  const hasBaseContentColumn = () =>
+    (db.prepare("PRAGMA table_info(skill_proposals)").all() as Array<{ name: string }>).some(col => col.name === "base_content");
   const ready = () => {
     if (!tableExists(db, "memory_schema")) return false;
     const version = db.prepare("SELECT version FROM memory_schema WHERE component=?").get(SKILL_PROPOSALS_COMPONENT)?.version;
-    if (version !== undefined && version !== SKILL_PROPOSALS_SCHEMA_VERSION) throw new Error("Unsupported skill_proposals schema version");
-    return version === SKILL_PROPOSALS_SCHEMA_VERSION && tableExists(db, TABLE);
+    if (version !== undefined && version !== SKILL_PROPOSALS_SCHEMA_VERSION) {
+      throw new Error("Unsupported skill_proposals schema version");
+    }
+    return version === SKILL_PROPOSALS_SCHEMA_VERSION && tableExists(db, TABLE) && hasBaseContentColumn();
   };
   const install = () => {
     db.exec("CREATE TABLE IF NOT EXISTS memory_schema (component TEXT PRIMARY KEY, version INTEGER NOT NULL) STRICT");
     db.exec(SKILL_PROPOSALS_SCHEMA);
+    if (!hasBaseContentColumn()) {
+      db.exec("ALTER TABLE skill_proposals ADD COLUMN base_content TEXT");
+    }
     db.prepare("INSERT OR IGNORE INTO memory_schema VALUES (?,?)").run(SKILL_PROPOSALS_COMPONENT, SKILL_PROPOSALS_SCHEMA_VERSION);
   };
   // Joins a caller's transaction (a fenced commit) instead of nesting `BEGIN`.
@@ -242,15 +261,7 @@ function quality(metrics: SkillReplayMetrics | null | undefined): number | undef
 
 /* ───────────────────────────── Writes ───────────────────────────── */
 
-/**
- * Insert a `pending` proposal, deduplicated by `(agent_id, kind, skill_name, proposal_hash)` (open twins must also share
- * `skill_path` and `base_sha256`). Competition is scoped to one target file, `(agent_id, kind, skill_name, skill_path)`:
- * a new proposal supersedes older `pending` ones for that same file, unless one of them targets the same live file revision
- * with strictly better replay metrics (then that one is kept). Two skills sharing a name in different roots never compete.
- * `approved` rows are never superseded here: an operator decision outranks a background pass.
- */
-export function upsertSkillProposal(db: DatabaseSync, input: SkillProposalInput): SkillProposalUpsertResult {
-  ensureSkillProposalsSchema(db);
+export function validateSkillProposalInput(input: SkillProposalInput) {
   const agentId = requireText(input.agentId, "agentId");
   const kind = requireEnum(input.kind, SKILL_PROPOSAL_KINDS, "kind");
   const skillName = requireText(input.skillName, "skillName");
@@ -260,25 +271,38 @@ export function upsertSkillProposal(db: DatabaseSync, input: SkillProposalInput)
   const title = requireText(input.title, "title");
   const rationale = requireText(input.rationale, "rationale");
   if (typeof input.proposedContent !== "string" || !input.proposedContent.trim()) {
-    throw new SkillProposalError("invalid_input", "Skill proposal proposedContent must be a non-empty string");
+    throw new SkillProposalValidationError("Skill proposal proposedContent must be a non-empty string");
   }
-  if (basename(skillPath) !== SKILL_FILE_NAME) throw new SkillProposalError("invalid_input", `Skill proposal skillPath must name a ${SKILL_FILE_NAME}`);
+  if (basename(skillPath) !== SKILL_FILE_NAME) throw new SkillProposalValidationError(`Skill proposal skillPath must name a ${SKILL_FILE_NAME}`);
   const baseSha256 = optionalText(input.baseSha256)?.toLowerCase() ?? null;
   if (kind === "new_skill") {
     if (isAbsolute(skillPath) || skillPath.split(/[\\/]/u).some(part => part === "" || part === "." || part === "..")) {
-      throw new SkillProposalError("invalid_input", "new_skill skillPath must be a plain relative <name>/SKILL.md");
+      throw new SkillProposalValidationError("new_skill skillPath must be a plain relative <name>/SKILL.md");
     }
   } else {
-    if (!isAbsolute(skillPath)) throw new SkillProposalError("invalid_input", `${kind} skillPath must be absolute`);
-    if (!baseSha256 || !/^[a-f0-9]{64}$/u.test(baseSha256)) throw new SkillProposalError("invalid_input", `${kind} requires a SHA-256 baseSha256`);
+    if (!isAbsolute(skillPath)) throw new SkillProposalValidationError(`${kind} skillPath must be absolute`);
+    if (!baseSha256 || !/^[a-f0-9]{64}$/u.test(baseSha256)) throw new SkillProposalValidationError(`${kind} requires a SHA-256 baseSha256`);
   }
   if (kind === "description_update" && !optionalText(input.proposedDescription)) {
-    throw new SkillProposalError("invalid_input", "description_update requires proposedDescription");
+    throw new SkillProposalValidationError("description_update requires proposedDescription");
   }
+  const nowMs = requireNow(input.nowMs);
+  return { agentId, kind, skillName, skillPath, title, rationale, baseSha256, nowMs };
+}
+
+/**
+ * Insert a `pending` proposal, deduplicated by `(agent_id, kind, skill_name, proposal_hash)` (open twins must also share
+ * `skill_path` and `base_sha256`). Competition is scoped to one target file, `(agent_id, kind, skill_name, skill_path)`:
+ * a new proposal supersedes older `pending` ones for that same file, unless one of them targets the same live file revision
+ * with strictly better replay metrics (then that one is kept). Two skills sharing a name in different roots never compete.
+ * `approved` rows are never superseded here: an operator decision outranks a background pass.
+ */
+export function upsertSkillProposal(db: DatabaseSync, input: SkillProposalInput): SkillProposalUpsertResult {
+  ensureSkillProposalsSchema(db);
+  const { agentId, kind, skillName, skillPath, title, rationale, baseSha256, nowMs } = validateSkillProposalInput(input);
   const evidenceJson = JSON.stringify(input.evidence ?? {});
   const metricsJson = input.replayMetrics ? JSON.stringify(input.replayMetrics) : null;
   const proposalHash = optionalText(input.proposalHash) ?? skillProposalHash({ ...input, kind, skillName });
-  const nowMs = requireNow(input.nowMs);
 
   return inTransaction(db, () => {
     // An open (pending/approved) twin only counts when it targets the same file revision: a stale-base twin can never
@@ -313,6 +337,13 @@ export function upsertSkillProposal(db: DatabaseSync, input: SkillProposalInput)
   });
 }
 
+/** Same evidence may have several bases after a rebase. Break timestamp ties by insertion order. */
+export function latestPitfallProposal(db: DatabaseSync, agentId: string, path: string, digest: string): SkillProposal | undefined {
+  const row = db.prepare(`SELECT * FROM skill_proposals WHERE agent_id=? AND kind='pitfall_patch' AND skill_path=?
+    AND json_extract(evidence_json, '$.inputDigest')=? ORDER BY created_at_ms DESC, rowid DESC LIMIT 1`).get(agentId, path, digest);
+  return row ? proposal(row) : undefined;
+}
+
 function requireProposal(db: DatabaseSync, id: string, agentId: string): SkillProposal {
   const found = getSkillProposal(db, id, agentId);
   if (!found) throw new SkillProposalError("not_found", `Skill proposal ${id} not found`);
@@ -340,21 +371,53 @@ export function reviewSkillProposal(db: DatabaseSync, input: { id: string; agent
  * derived from the bytes just displaced (`base_sha256` = this proposal's base) is superseded: its base is gone. Drafts
  * already based on the newly installed bytes (or any other revision) are left alone.
  */
-export function markSkillProposalApplied(db: DatabaseSync, input: { id: string; agentId: string; appliedPath: string; nowMs?: number }): SkillProposal {
+export function markSkillProposalApplied(db: DatabaseSync, input: { id: string; agentId: string; appliedPath: string;
+  baseContent?: string | null; nowMs?: number }): SkillProposal {
   const appliedPath = requireText(input.appliedPath, "appliedPath");
   const nowMs = requireNow(input.nowMs);
   if (!hasTable(db)) throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
+  ensureSkillProposalsSchema(db);
   return inTransaction(db, () => {
     const current = requireProposal(db, input.id, input.agentId);
     if (current.status !== "approved") throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not approved`);
-    db.prepare(`UPDATE skill_proposals SET status='applied', applied_at_ms=?, applied_path=?, updated_at_ms=?
-      WHERE id=? AND agent_id=? AND status='approved'`).run(nowMs, appliedPath, nowMs, input.id, input.agentId);
+    db.prepare(`UPDATE skill_proposals SET status='applied', applied_at_ms=?, applied_path=?, base_content=?, updated_at_ms=?
+      WHERE id=? AND agent_id=? AND status='approved'`)
+      .run(nowMs, appliedPath, input.baseContent ?? null, nowMs, input.id, input.agentId);
     if (current.kind !== "new_skill" && current.baseSha256) {
       db.prepare(`UPDATE skill_proposals SET status='superseded', updated_at_ms=?
         WHERE agent_id=? AND id!=? AND skill_path=? AND kind!='new_skill' AND base_sha256=? AND status IN ('pending','approved')`)
         .run(nowMs, input.agentId, input.id, current.skillPath, current.baseSha256);
     }
     return requireProposal(db, input.id, input.agentId);
+  });
+}
+
+/** Mark a stale `pending` or `approved` proposal `superseded` (e.g. target drifted before auto-apply). */
+export function supersedeSkillProposal(db: DatabaseSync, input: { id: string; agentId: string; note?: string; nowMs?: number }): SkillProposal {
+  const nowMs = requireNow(input.nowMs);
+  if (!hasTable(db)) throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
+  return inTransaction(db, () => {
+    const current = requireProposal(db, input.id, input.agentId);
+    if (current.status !== "pending" && current.status !== "approved") {
+      throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not pending or approved`);
+    }
+    db.prepare(`UPDATE skill_proposals SET status='superseded', review_note=COALESCE(?, review_note), updated_at_ms=?
+      WHERE id=? AND agent_id=? AND status IN ('pending','approved')`)
+      .run(optionalText(input.note), nowMs, input.id, input.agentId);
+    return requireProposal(db, input.id, input.agentId);
+  });
+}
+
+/** Revert an auto-approved row back to `pending` when a transient lock/abort interrupts apply before writing. */
+export function requeueAutoApprovedProposal(db: DatabaseSync, input: { id: string; agentId: string; reviewedBy: string; nowMs?: number }): boolean {
+  const nowMs = requireNow(input.nowMs);
+  if (!hasTable(db)) return false;
+  return inTransaction(db, () => {
+    const res = db.prepare(`UPDATE skill_proposals
+      SET status='pending', reviewed_at_ms=NULL, reviewed_by=NULL, review_note=NULL, updated_at_ms=?
+      WHERE id=? AND agent_id=? AND status='approved' AND reviewed_by=?`)
+      .run(nowMs, input.id, input.agentId, input.reviewedBy);
+    return Number(res.changes) > 0;
   });
 }
 
@@ -369,6 +432,7 @@ export type ApplySkillProposalResult = {
   bytesWritten: number;
 };
 
+export const bundledSkills = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../skills" : "../../skills", import.meta.url));
 /** One configured skills source: a root directory plus the corpus glob (relative to it) a `SKILL.md` must match. */
 export type SkillSource = { root: string; pattern: string };
 
@@ -413,6 +477,7 @@ export function isAdmittedSkillPath(path: string, sources: readonly SkillSource[
   if (basename(lexical) !== SKILL_FILE_NAME) return false;
   let real: string;
   try { real = realLocation(lexical); } catch { return false; }
+  if (isInside(bundledSkills, real)) return false;
   return sources.some(source => {
     if (!validSource(source)) return false;
     const root = resolve(source.root);
@@ -721,7 +786,13 @@ function assertDescriptionRoundTrip(proposal: SkillProposal): void {
   }
 }
 
-type ApplyInput = { id: string; agentId: string; allowedSources: readonly SkillSource[]; targetDirForNewSkills?: string;
+export const AUTO_APPLY_REVIEWER = "steward:auto-apply";
+export function hasPitfallIncidents(proposal: SkillProposal, minimum: number, live?: ReadonlySet<string>) {
+  const ids = proposal.evidence.evidenceIds;
+  return Array.isArray(ids) && new Set(ids.filter(id => typeof id === "string" && (!live || live.has(id)) && /^incident:\S+:[^:\s]+$/u.test(id))).size >= minimum;
+}
+
+type ApplyInput = { liveIncidents?: (path: string) => ReadonlySet<string>; minPitfallEvidence?: number; id: string; agentId: string; allowedSources: readonly SkillSource[]; targetDirForNewSkills?: string;
   dryRun?: boolean; nowMs?: number;
   /** How long to wait for another process's apply of the same file (default 30 s; `0` = wait indefinitely). */
   lockWaitMs?: number;
@@ -816,6 +887,10 @@ export async function applyApprovedProposalAsync(db: DatabaseSync, input: ApplyI
 function applyUnderLock(db: DatabaseSync, input: ApplyInput, target: string): ApplySkillProposalResult {
   // Lock order is always file lock, then SQLite write lock, so two appliers can never deadlock on each other.
   const current = approvedProposal(db, input);
+  if (current.reviewedBy === AUTO_APPLY_REVIEWER && current.kind === "pitfall_patch" &&
+      (!input.liveIncidents || !hasPitfallIncidents(current, input.minPitfallEvidence ?? 2, input.liveIncidents(current.skillPath)))) {
+    throw new SkillProposalError("invalid_input", "Insufficient distinct shortfall incidents");
+  }
   if (targetOf(current, input) !== target) throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during apply`);
   const plan = planApply(current, target);
   const expectedSha = sha256(current.proposedContent);
@@ -834,6 +909,7 @@ function applyUnderLock(db: DatabaseSync, input: ApplyInput, target: string): Ap
         .get(current.id, current.agentId, current.skillPath, current.kind, current.proposedContent, current.baseSha256, current.updatedAtMs);
       if (!live) throw new SkillProposalError("conflict", `Skill proposal ${input.id} changed during apply`);
       return markSkillProposalApplied(db, { id: current.id, agentId: current.agentId, appliedPath: target,
+        baseContent: plan.prior?.toString("utf8") ?? null,
         ...(input.nowMs === undefined ? {} : { nowMs: input.nowMs }) });
     });
     return { status: "applied" as const, proposal: applied, targetPath: target, diff: plan.diff, bytesWritten };
@@ -846,6 +922,118 @@ function applyUnderLock(db: DatabaseSync, input: ApplyInput, target: string): Ap
     }
     throw error;
   }
+}
+
+export type RevertSkillProposalResult = {
+  status: "reverted";
+  proposal: SkillProposal;
+  targetPath: string;
+  action: "restored" | "deleted";
+};
+
+type RevertInput = {
+  id: string;
+  agentId: string;
+  allowedSources: readonly SkillSource[];
+  reviewedBy?: string;
+  note?: string;
+  nowMs?: number;
+  lockWaitMs?: number;
+  lockStaleMs?: number;
+};
+
+function prepareRevert(db: DatabaseSync, input: RevertInput) {
+  if (db.isTransaction) throw new Error("Skill revert must own its publication transaction");
+  if (!hasTable(db)) throw new SkillProposalError("not_found", `Skill proposal ${input.id} not found`);
+  const lockWaitMs = input.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS, lockStaleMs = input.lockStaleMs ?? DEFAULT_LOCK_STALE_MS;
+  for (const [name, value] of [["lockWaitMs", lockWaitMs], ["lockStaleMs", lockStaleMs]] as const) {
+    if (!Number.isSafeInteger(value) || value < 0) throw new SkillProposalError("invalid_input", `${name} must be a non-negative integer`);
+  }
+  const current = requireProposal(db, input.id, input.agentId);
+  if (current.status !== "applied" || !current.appliedPath) {
+    throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not applied`);
+  }
+  if (current.kind !== "new_skill" && current.baseContent === null) {
+    throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} has no saved pre-apply base_content snapshot`);
+  }
+  const target = confinedTarget(current.appliedPath, input.allowedSources);
+  return { target, lockWaitMs, lockStaleMs };
+}
+
+function revertUnderLock(db: DatabaseSync, input: RevertInput, target: string): RevertSkillProposalResult {
+  const current = requireProposal(db, input.id, input.agentId);
+  if (current.status !== "applied" || !current.appliedPath) {
+    throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} is ${current.status}, not applied`);
+  }
+  if (confinedTarget(current.appliedPath, input.allowedSources) !== target) {
+    throw new SkillProposalError("conflict", `Skill proposal ${input.id} target changed during revert`);
+  }
+  const live = statSync(target, { throwIfNoEntry: false });
+  const bytes = live?.isFile() ? readFileSync(target) : undefined;
+  const appliedSha = sha256(current.proposedContent);
+  const action: "restored" | "deleted" = current.kind === "new_skill" ? "deleted" : "restored";
+  if (action === "restored" && current.baseContent === null) {
+    throw new SkillProposalError("invalid_state", `Skill proposal ${input.id} has no saved pre-apply base_content snapshot`);
+  }
+  // Crash recovery: if an earlier revert already restored/deleted the file before failing its DB write, finish the DB commit.
+  const alreadyReverted = action === "deleted"
+    ? !live
+    : Boolean(bytes && current.baseContent !== null && sha256(bytes) === sha256(current.baseContent));
+  if (!alreadyReverted && (!bytes || !live || sha256(bytes) !== appliedSha)) {
+    throw new SkillProposalError("conflict", `${target} changed since proposal ${input.id} was applied; refusing to overwrite`);
+  }
+  const mode = live ? live.mode & 0o777 : 0o644;
+  let mutatedDisk = false;
+  try {
+    if (alreadyReverted) {
+      fsyncDirectory(dirname(target));
+    } else if (action === "deleted") {
+      unlinkSync(target);
+      fsyncDirectory(dirname(target));
+      mutatedDisk = true;
+    } else {
+      replaceAtomically(target, current.baseContent!, mode, appliedSha);
+      mutatedDisk = true;
+    }
+    const nowMs = requireNow(input.nowMs);
+    const updated = immediateTransaction(db, () => {
+      db.prepare(`UPDATE skill_proposals SET status='rejected', reviewed_at_ms=?, reviewed_by=COALESCE(?, reviewed_by),
+        review_note=?, updated_at_ms=? WHERE id=? AND agent_id=? AND status='applied'`)
+        .run(nowMs, optionalText(input.reviewedBy) ?? "steward:revert", optionalText(input.note) ?? "reverted applied proposal",
+          nowMs, current.id, current.agentId);
+      return requireProposal(db, current.id, current.agentId);
+    });
+    return { status: "reverted", proposal: updated, targetPath: target, action };
+  } catch (error) {
+    // Roll back our own disk change if the DB commit failed so file and row stay consistent.
+    if (mutatedDisk && bytes) {
+      try {
+        if (action === "deleted") createFileExclusively(target, current.proposedContent, mode);
+        else replaceAtomically(target, bytes, mode, sha256(current.baseContent!));
+      } catch {
+        // Crash recovery on the next revert will reconcile if rollback also fails.
+      }
+    }
+    throw error;
+  }
+}
+
+/** Revert an `applied` proposal back to its saved `base_content` snapshot (or delete a `new_skill` file). */
+export function revertAppliedProposal(db: DatabaseSync, input: RevertInput): RevertSkillProposalResult {
+  const plan = prepareRevert(db, input);
+  const release = acquireApplyLock(dirname(plan.target), plan.lockWaitMs, plan.lockStaleMs);
+  try { return revertUnderLock(db, input, plan.target); } finally { release(); }
+}
+
+/** Async, abortable variant of {@link revertAppliedProposal}. */
+export async function revertAppliedProposalAsync(db: DatabaseSync, input: RevertInput, signal: AbortSignal): Promise<RevertSkillProposalResult> {
+  signal.throwIfAborted();
+  const plan = prepareRevert(db, input);
+  const release = await waitForApplyLock(dirname(plan.target), plan.lockWaitMs, plan.lockStaleMs, signal);
+  try {
+    signal.throwIfAborted();
+    return revertUnderLock(db, input, plan.target);
+  } finally { release(); }
 }
 
 /* ───────────────────────────── Reads ───────────────────────────── */
@@ -1064,6 +1252,42 @@ const setextAt = (lines: readonly string[], fenced: readonly boolean[], i: numbe
   i + 1 < lines.length && !fenced[i] && !fenced[i + 1] && !NOT_PARAGRAPH.test(lines[i]!) &&
   (SETEXT_H1.test(lines[i + 1]!) || SETEXT_H2.test(lines[i + 1]!));
 
+function pitfallSection(content: string) {
+  // Each element keeps its own terminator, so untouched lines stay byte-for-byte identical.
+  const rows = content.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
+  const lines = rows.map(row => row.replace(/\r?\n$/u, ""));
+  // Markdown starts strictly AFTER the YAML frontmatter's closing `---`: a `# comment` (or a ``` inside a block scalar)
+  // up there is YAML, never a heading or a fence, so frontmatter rows are masked out of every scan below.
+  const frontmatter = frontmatterRows(content);
+  const scanned = fencedLines(lines.slice(frontmatter));
+  const fenced = [...Array.from({ length: frontmatter }, () => true), ...scanned.fenced];
+  const open = scanned.open && { ...scanned.open, at: scanned.open.at + frontmatter };
+  let bodyStart = -1;
+  for (let i = 0; i < lines.length && bodyStart < 0; i++) {
+    if (fenced[i]) continue;
+    if (PITFALLS_HEADING.test(lines[i]!)) bodyStart = i + 1;
+    else if (PITFALLS_SETEXT_TEXT.test(lines[i]!) && setextAt(lines, fenced, i) && SETEXT_H2.test(lines[i + 1]!)) bodyStart = i + 2;
+  }
+  if (bodyStart < 0) return { rows, lines, fenced, open, bodyStart, end: 0 };
+  let end = bodyStart;
+  while (end < lines.length && (fenced[end] || !(SECTION_HEADING.test(lines[end]!) || setextAt(lines, fenced, end)))) end++;
+  // A fence left open inside the section swallows the rest of the file: insert before it.
+  if (open && open.at >= bodyStart && open.at < end) end = open.at;
+  return { rows, lines, fenced, open, bodyStart, end };
+}
+
+/** Compare only real bullets in the section where patches land. */
+export function existingSkillPitfalls(content: string): Set<string> {
+  const { lines, fenced, bodyStart, end } = pitfallSection(content);
+  const bullets = new Set<string>();
+  if (bodyStart < 0) return bullets;
+  for (let i = bodyStart; i < end; i++) {
+    const bullet = !fenced[i] && /^ {0,3}[-+*]\s+(.+)$/u.exec(lines[i]!);
+    if (bullet) bullets.add(bullet[1]!.trim().replace(/\s+/gu, " ").toLowerCase());
+  }
+  return bullets;
+}
+
 /**
  * Append bullets under the file's `## Pitfalls` section (created at the end when missing). Existing text is untouched,
  * the file's line endings are kept, and section detection follows CommonMark: a heading needs at most 3 spaces of indent
@@ -1074,30 +1298,12 @@ export function appendSkillPitfalls(content: string, bullets: readonly string[])
   const items = bullets.map(bullet => bullet.replace(/\s+/gu, " ").trim()).filter(Boolean).map(bullet => `- ${bullet}`);
   if (!items.length) return content;
   const eol = eolOf(content);
-  // Each element keeps its own terminator, so untouched lines stay byte-for-byte identical.
-  const rows = content.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
-  const lines = rows.map(row => row.replace(/\r?\n$/u, ""));
-  // Markdown starts strictly AFTER the YAML frontmatter's closing `---`: a `# comment` (or a ``` inside a block scalar)
-  // up there is YAML, never a heading or a fence, so frontmatter rows are masked out of every scan below.
-  const frontmatter = frontmatterRows(content);
-  const scanned = fencedLines(lines.slice(frontmatter));
-  const fenced = [...Array.from({ length: frontmatter }, () => true), ...scanned.fenced];
-  const open = scanned.open && { ...scanned.open, at: scanned.open.at + frontmatter };
-  let heading = -1, bodyStart = -1;
-  for (let i = 0; i < lines.length && heading < 0; i++) {
-    if (fenced[i]) continue;
-    if (PITFALLS_HEADING.test(lines[i]!)) { heading = i; bodyStart = i + 1; }
-    else if (PITFALLS_SETEXT_TEXT.test(lines[i]!) && setextAt(lines, fenced, i) && SETEXT_H2.test(lines[i + 1]!)) { heading = i; bodyStart = i + 2; }
-  }
-  if (heading < 0) {
+  const { rows, lines, open, bodyStart, end } = pitfallSection(content);
+  if (bodyStart < 0) {
     // An unclosed fence runs to the end of the file: close it first so the new section is never code.
     const body = `${content.replace(/\s+$/u, "")}${open ? `${eol}${open.marker}` : ""}`;
     return `${body}${eol}${eol}## Pitfalls${eol}${eol}${items.join(eol)}${eol}`;
   }
-  let end = bodyStart;
-  while (end < lines.length && (fenced[end] || !(SECTION_HEADING.test(lines[end]!) || setextAt(lines, fenced, end)))) end++;
-  // A fence left open inside the section swallows the rest of the file: insert before it.
-  if (open && open.at >= bodyStart && open.at < end) end = open.at;
   let insert = end;
   while (insert > bodyStart && lines[insert - 1]!.trim() === "") insert--;
   const before = rows.slice(0, insert), after = rows.slice(insert);

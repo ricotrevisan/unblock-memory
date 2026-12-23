@@ -38,7 +38,7 @@ async function deletedFixture(t: AfterContext, marker: string) {
   return { dbPath, store, changed: update.updated + update.removed };
 }
 
-test("file-backed purge runs VACUUM off the main thread and removes deleted plaintext from disk", async (t) => {
+test("file-backed purge runs off the main thread and removes deleted plaintext from disk", async (t) => {
   const marker = "offthreadpurgemarkerqq";
   const { dbPath, store, changed } = await deletedFixture(t, marker);
   try {
@@ -72,17 +72,19 @@ test("purges of one database serialize and the superseded mode runs off-thread t
   }
 });
 
-test("in-memory stores purge inline on the caller's connection", async () => {
-  const store = await createStore({ dbPath: ":memory:", config: { collections: {} } });
-  try {
-    let vacuums = 0;
-    const internal = Object.assign(Object.create(store.internal), {
-      deleteInactiveDocuments: () => 1, vacuumDatabase: () => { vacuums += 1; },
-    });
-    assert.deepEqual(await purgeQmdStore({ internal }, "removed"), { cleaned: 1, completed: true });
-    assert.equal(vacuums, 1);
-  } finally {
-    await store.close();
+test("in-memory stores purge inline on the caller's connection; only the vacuum mode VACUUMs", async () => {
+  for (const [mode, expected] of [["removed", 0], ["vacuum", 1]] as const) {
+    const store = await createStore({ dbPath: ":memory:", config: { collections: {} } });
+    try {
+      let vacuums = 0;
+      const internal = Object.assign(Object.create(store.internal), {
+        deleteInactiveDocuments: () => 1, vacuumDatabase: () => { vacuums += 1; },
+      });
+      assert.deepEqual(await purgeQmdStore({ internal }, mode), { cleaned: 1, completed: true });
+      assert.equal(vacuums, expected, mode);
+    } finally {
+      await store.close();
+    }
   }
 });
 
@@ -129,12 +131,14 @@ test("superseded purges compact FTS before certifying when content was cleaned o
   }
 });
 
-test("a retried removed purge that deletes 0 rows still runs FTS optimize, VACUUM and the WAL checkpoint", async () => {
-  const { store, maintenance, calls } = await spiedStore();
-  try {
-    assert.deepEqual(await purgeQmdStore(maintenance, "removed", 0, "removed"), { cleaned: 0, completed: true });
-    assert.deepEqual(calls, ["optimize", "vacuum", "checkpoint"]);
-  } finally {
-    await store.close();
+test("a retried withdrawal purge that deletes 0 rows still compacts FTS and checkpoints; only vacuum debt VACUUMs", async () => {
+  for (const [owed, expected] of [["removed", ["optimize", "checkpoint"]], ["vacuum", ["optimize", "vacuum", "checkpoint"]]] as const) {
+    const { store, maintenance, calls } = await spiedStore();
+    try {
+      assert.deepEqual(await purgeQmdStore(maintenance, owed, 0, owed), { cleaned: 0, completed: true });
+      assert.deepEqual(calls, expected, owed);
+    } finally {
+      await store.close();
+    }
   }
 });

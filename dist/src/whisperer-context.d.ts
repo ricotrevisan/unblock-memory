@@ -1,5 +1,5 @@
 export declare const MAX_SKILL_QUERY_CHARS: number;
-/** Only visible user/assistant text; never system, tool, image, or thinking blocks. */
+/** Only visible user/assistant text; never system, tool, image, thinking, hidden analysis, or replaced drafts. */
 export declare function messageText(message: unknown): {
     role: "user" | "assistant";
     text: string;

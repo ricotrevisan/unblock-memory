@@ -41,8 +41,10 @@ test("producer output fires channel_match on a real OpenClaw host hook context",
       ? { shouldAppend: true, entries: [{ topic: "Shopify API quota", summary: "Acme sync blocked on the Shopify rate limit",
         blocked: true, sessionRefs: ["s1"] }] }
       : "expectations" in prompt ? { judgments: [] }
-        : { expectations: [{ kind: "commitment", summary: "Priya ships the Acme retry fix", expectedState: "Acme sync retries succeed",
-          sessionRefs: ["s1"] }] };
+        : { expectations: [
+          { kind: "blocker", summary: "Shopify API quota", expectedState: "Acme sync blocked on the Shopify rate limit", sessionRefs: ["s1"] },
+          { kind: "commitment", summary: "Priya ships the Acme retry fix", expectedState: "Acme sync retries succeed", sessionRefs: ["s1"] },
+        ] };
     return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(value) }] }] });
   } });
   const common = { agentId: "main", owner: "e2e", workStore, runner, databasePath: join(root, "openclaw-agent.sqlite"),
