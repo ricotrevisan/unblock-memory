@@ -28,6 +28,10 @@ export type ValidationRejections = {
 };
 /** `[supported, useful, gate]` of one judged rejection: `s` support, `r` retention, `n` not supported. */
 export type RejectedScore = [supported: number, useful: number, gate: "s" | "r" | "n"];
+/** Thresholds at which the report says how many threshold rejections would have passed validation. */
+export const FUNNEL_WHAT_IF_THRESHOLDS = [0.8, 0.7, 0.6, 0.5] as const;
+export type FunnelWhatIfCounts = Record<`${(typeof FUNNEL_WHAT_IF_THRESHOLDS)[number]}`, number>;
+export const emptyWouldPassAt = (): FunnelWhatIfCounts => ({ "0.8": 0, "0.7": 0, "0.6": 0, "0.5": 0 });
 /** What one committed chunk did at each stage. Counts and scores only: no transcript, quote or proposal text. */
 export type ExtractionFunnel = {
   newMessages: number;
@@ -35,12 +39,12 @@ export type ExtractionFunnel = {
   proposed: number;
   rejections: ValidationRejections;
   rejectedScores: RejectedScore[];
+  /** Exact hypothetical validation passes computed from unrounded scores and support choice before serialization. */
+  wouldPassAt?: FunnelWhatIfCounts;
   accepted: number;
 };
 const FUNNEL_RETENTION_DAYS = 90;
 const FUNNEL_RETENTION_MS = FUNNEL_RETENTION_DAYS * 24 * 60 * 60 * 1000;
-/** Thresholds at which the report says how many threshold rejections would have passed. */
-const FUNNEL_WHAT_IF_THRESHOLDS = [0.8, 0.7, 0.6, 0.5] as const;
 
 function addCounts<T extends Record<string, number>>(total: T, part: Partial<Record<keyof T, unknown>> | undefined): void {
   for (const key of Object.keys(total) as (keyof T)[]) {
@@ -51,23 +55,29 @@ function addCounts<T extends Record<string, number>>(total: T, part: Partial<Rec
 
 function spread(values: readonly number[]) {
   const sorted = [...values].sort((a, b) => a - b);
-  return { min: sorted[0]!, median: sorted[Math.floor(sorted.length / 2)]!, max: sorted.at(-1)! };
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 === 1
+    ? sorted[mid]!
+    : Math.round(((sorted[mid - 1]! + sorted[mid]!) / 2) * 1000) / 1000;
+  return { min: sorted[0]!, median, max: sorted.at(-1)! };
 }
 
 /**
- * Totals of the per-chunk funnel rows: where candidate facts stopped between the model's answer and storage.
- * Read-only. Absent on a store that predates the table or has not committed a chunk since.
+ * Totals of the per-chunk funnel rows within the retention window: where candidate facts stopped between the model's
+ * answer and storage. Read-only. Absent on a store that predates the table or has no rows within the retention window.
  */
 function extractionFunnelSummary(db: DatabaseSync) {
   if (!tableExists(db, "extraction_funnel")) return undefined;
-  const rows = db.prepare("SELECT session_id,processed_at,stats FROM extraction_funnel ORDER BY id").all();
+  const cutoff = Date.now() - FUNNEL_RETENTION_MS;
+  const rows = db.prepare("SELECT session_id,processed_at,stats FROM extraction_funnel WHERE processed_at>=? ORDER BY processed_at,id").all(cutoff);
   if (!rows.length) return undefined;
   const totals = { newMessages: 0, proposed: 0, accepted: 0, written: 0 };
-  const dropped: ProposalDrops = { returned: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0,
-    noNewEvidence: 0, duplicate: 0, overCap: 0 };
+  const dropped: ProposalDrops = { returned: 0, nullAnswer: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0,
+    evidenceLimits: 0, noNewEvidence: 0, duplicate: 0, overCap: 0 };
   const rejected: ValidationRejections = { invalidEvidence: 0, stateTooLarge: 0, supportBelowThreshold: 0,
     retentionBelowThreshold: 0, notSupported: 0, evidenceUnavailable: 0 };
   const scores: RejectedScore[] = [];
+  const wouldPassAt = emptyWouldPassAt();
   const sessions = new Set<string>();
   for (const row of rows) {
     sessions.add(String(row.session_id));
@@ -75,10 +85,24 @@ function extractionFunnelSummary(db: DatabaseSync) {
     addCounts(totals, stats);
     addCounts(dropped, stats.drops);
     addCounts(rejected, stats.rejections);
-    if (Array.isArray(stats.rejectedScores)) scores.push(...stats.rejectedScores);
+    const rowScores = Array.isArray(stats.rejectedScores) ? stats.rejectedScores : [];
+    scores.push(...rowScores);
+    if (stats.wouldPassAt && typeof stats.wouldPassAt === "object") {
+      addCounts(wouldPassAt, stats.wouldPassAt);
+    } else if (rowScores.length) {
+      // Compatibility for pre-existing funnel rows written before unrounded `wouldPassAt` was recorded.
+      for (const [supported, useful, gate] of rowScores) {
+        if (gate === "n") continue;
+        for (const threshold of FUNNEL_WHAT_IF_THRESHOLDS) {
+          if (supported >= threshold && useful >= threshold) {
+            const key = String(threshold) as keyof FunnelWhatIfCounts;
+            wouldPassAt[key]++;
+          }
+        }
+      }
+    }
   }
   const { returned, ...droppedByReason } = dropped;
-  const thresholdRejections = scores.filter(([, , gate]) => gate !== "n");
   return {
     since: new Date(Number(rows[0]!.processed_at)).toISOString(),
     until: new Date(Number(rows.at(-1)!.processed_at)).toISOString(),
@@ -96,9 +120,9 @@ function extractionFunnelSummary(db: DatabaseSync) {
       judged: scores.length,
       supported: spread(scores.map(([supported]) => supported)),
       useful: spread(scores.map(([, useful]) => useful)),
-      // Had both thresholds been this value, this many of the threshold rejections would have been stored.
-      wouldPassAt: Object.fromEntries(FUNNEL_WHAT_IF_THRESHOLDS.map(threshold => [String(threshold),
-        thresholdRejections.filter(([supported, useful]) => supported >= threshold && useful >= threshold).length])),
+      // Had both thresholds been this value, this many threshold rejections would have passed validation
+      // (storage deduplication still skips already-stored occurrences).
+      wouldPassAt,
     } } : {}),
   };
 }

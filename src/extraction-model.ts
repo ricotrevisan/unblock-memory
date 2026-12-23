@@ -124,6 +124,8 @@ function resolveUtf16Span(state: string, span: [number, number], value: string):
 export type ProposalDrops = {
   /** Items in the model's answer, before any filtering. */
   returned: number;
+  /** Items present in an answer suppressed by `p_null === 1`. */
+  nullAnswer: number;
   blank: number;
   lowConfidence: number;
   /** No quote could be located in the transcript for the item. */
@@ -137,7 +139,7 @@ export type ProposalDrops = {
   overCap: number;
 };
 export const emptyProposalDrops = (): ProposalDrops => ({
-  returned: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 0, duplicate: 0, overCap: 0,
+  returned: 0, nullAnswer: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 0, duplicate: 0, overCap: 0,
 });
 
 export async function extractWithDecisionModel(params: ProposeParams, budgetedTokens?: number,
@@ -152,7 +154,12 @@ export async function extractWithDecisionModel(params: ProposeParams, budgetedTo
   const { answers } = await extractWithModel(
     { ...params, timeoutMs: params.timeoutMs ?? limits.proposalTimeoutMs }, state, EXTRACTION_FIELDS,
   );
-  if (answers.memories.p_null === 1) return [];
+  const values = answers.memories.value ?? [];
+  drops.returned += values.length;
+  if (answers.memories.p_null === 1) {
+    drops.nullAnswer += values.length;
+    return [];
+  }
   const { spans, confidences } = answers.memories;
   const seen = new Set<string>();
   const normalize = (text: string) => text.trim().replace(/\s+/gu, " ").toLowerCase();
@@ -160,8 +167,6 @@ export async function extractWithDecisionModel(params: ProposeParams, budgetedTo
   // Without spans a repeated quote is ambiguous. Bind it to the first fresh message containing it; a repeat may
   // only claim another fresh occurrence by the same speaker and role, never an unrelated speaker's message.
   const matchedWithoutSpan = new Map<string, ExtractionMessage[]>();
-  const values = answers.memories.value ?? [];
-  drops.returned += values.length;
   for (const [index, value] of values.entries()) {
     const confidence = confidences?.[index];
     if (typeof value !== "string" || !value.trim()) { drops.blank++; continue; }
@@ -246,7 +251,8 @@ function validationQuestions(index: number) {
 
 type ValidationThresholds = Pick<ExtractionConfig, "minSupport" | "minRetention">;
 type ValidationJudgment = { accepted: false; reason: "invalid_evidence" | "state_too_large" } | {
-  accepted: boolean; reason: "judged"; scores: { supported: number; useful: number }; thresholds: ValidationThresholds;
+  accepted: boolean; reason: "judged"; supportChoice?: "supported" | "contradicted" | "unsupported";
+  scores: { supported: number; useful: number }; thresholds: ValidationThresholds;
 };
 
 export async function validateExtractedMemories(params: { proposals: readonly MemoryProposal[]; messages: ExtractionMessage[];
@@ -297,7 +303,7 @@ export async function validateExtractedMemories(params: { proposals: readonly Me
       judgments[order] = {
         accepted: support.choice === "supported" && scores.supported >= thresholds.minSupport &&
           scores.useful >= thresholds.minRetention,
-        reason: "judged", scores, thresholds,
+        reason: "judged", supportChoice: support.choice, scores, thresholds,
       };
     }
   };

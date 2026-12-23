@@ -1738,31 +1738,37 @@ test("proposal drops are counted by the stage that stopped each item", async t =
 
   reply = () => ({ value: [], p_null: 1 });
   assert.deepEqual(await run(), { proposals: 0, drops: emptyProposalDrops() }, "an empty answer is distinguishable from an answer that was all dropped");
+  reply = () => ({ value: ["No, it is red.", "I also like jazz."], p_null: 1 });
+  assert.deepEqual(await run(), { proposals: 0, drops: { ...emptyProposalDrops(), returned: 2, nullAnswer: 2 } },
+    "nonempty p_null=1 answers are counted in returned and nullAnswer instead of looking empty");
   assert.deepEqual((await extractWithDecisionModel(params)), [], "callers that do not ask for counts are unaffected");
 });
 
 test("each committed chunk records where its candidates stopped, without their text", async t => {
   const f = await fixture(t);
-  const source = ["likes red", "ships on Friday", "maybe likes jazz", "is the tech lead", "prefers tea"].map((text, i) =>
+  const source = ["likes red", "ships on Friday", "maybe likes jazz", "is the tech lead", "prefers tea", "uses vim"].map((text, i) =>
     ({ ...messages[0]!, id: `m${i + 1}`, text: `Bek ${text}.`, timestamp: (i + 1) * 1000 }));
   const proposals = source.map(message => ({ text: `SECRET-FACT ${message.text}`, replaces: null, evidence: [{ messageId: message.id, quote: message.text }] }));
-  const judged = (supported: number, useful: number, accepted = false) => ({ accepted, reason: "judged" as const,
-    scores: { supported, useful }, thresholds: { minSupport: 0.9, minRetention: 0.9 } });
+  const judged = (supported: number, useful: number, accepted = false, supportChoice?: "supported" | "contradicted" | "unsupported") => ({
+    accepted, reason: "judged" as const, ...(supportChoice ? { supportChoice } : {}),
+    scores: { supported, useful }, thresholds: { minSupport: 0.9, minRetention: 0.9 },
+  });
   const result = await runExtraction({ config: config(), storePath: f.storePath, agentId: "main", agentName: "Bill",
     sessions: () => [session], since: 0, signal: signal(), readPage: async () => page("c1", source),
     extract: async (_params, _tokens, drops) => {
-      Object.assign(drops!, { returned: 9, lowConfidence: 3, noNewEvidence: 1 });
+      Object.assign(drops!, { returned: 10, lowConfidence: 3, noNewEvidence: 1 });
       return proposals;
     },
     validate: async () => [
-      judged(0.99, 0.97, true),
-      judged(0.99, 0.6124),          // lasting-fact gate
-      judged(0.55, 0.99),            // support gate
-      judged(0.95, 0.95),            // both scores clear, but the support choice was not "supported"
+      judged(0.99, 0.97, true, "supported"),
+      judged(0.99, 0.6124, false, "supported"),          // lasting-fact gate
+      judged(0.7996, 0.99, false, "supported"),          // support gate: rounds to 0.800, must NOT pass 0.8 unrounded
+      judged(0.55, 0.95, false, "unsupported"),          // below threshold AND unsupported choice: must NOT count in wouldPassAt
+      judged(0.95, 0.95, false),                         // both scores clear, mock omits supportChoice -> notSupported
       { accepted: false, reason: "invalid_evidence" as const },
     ],
   });
-  assert.deepEqual(result, { status: "completed", processed: 1, accepted: 1, rejected: 4, unchanged: 0, failed: 0 },
+  assert.deepEqual(result, { status: "completed", processed: 1, accepted: 1, rejected: 5, unchanged: 0, failed: 0 },
     "the run result keeps its shape");
 
   const store = new ExtractionStore(f.storePath);
@@ -1773,14 +1779,17 @@ test("each committed chunk records where its candidates stopped, without their t
     assert.equal(rows[0]!.prompt_version, EXTRACTION_VERSION);
     assert.doesNotMatch(String(rows[0]!.stats), /SECRET-FACT|Bek |Friday|jazz/u, "counts and scores only");
     const expected = {
-      retentionDays: 90, chunks: 1, sessions: 1, newMessages: 5, returned: 9,
-      dropped: { blank: 0, lowConfidence: 3, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 1, duplicate: 0, overCap: 0 },
-      proposed: 5,
-      rejected: { invalidEvidence: 1, stateTooLarge: 0, supportBelowThreshold: 1, retentionBelowThreshold: 1, notSupported: 1, evidenceUnavailable: 0 },
+      retentionDays: 90, chunks: 1, sessions: 1, newMessages: 6, returned: 10,
+      dropped: { nullAnswer: 0, blank: 0, lowConfidence: 3, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 1, duplicate: 0, overCap: 0 },
+      proposed: 6,
+      rejected: { invalidEvidence: 1, stateTooLarge: 0, supportBelowThreshold: 1, retentionBelowThreshold: 1, notSupported: 2, evidenceUnavailable: 0 },
       accepted: 1, written: 1,
-      rejectedScores: { judged: 3, supported: { min: 0.55, median: 0.95, max: 0.99 }, useful: { min: 0.612, median: 0.95, max: 0.99 },
-        // 0.55/0.99 passes from 0.5 down; 0.99/0.612 from 0.6 down. The "not supported" choice never counts.
-        wouldPassAt: { "0.8": 0, "0.7": 0, "0.6": 1, "0.5": 2 } },
+      // 4 judged rejections (even count!):
+      // supported sorted: [0.55, 0.8, 0.95, 0.99] -> median (0.8 + 0.95) / 2 = 0.875
+      // useful sorted:    [0.612, 0.95, 0.95, 0.99] -> median 0.95
+      // wouldPassAt: 0.7996/0.99 passes from 0.7 down (NOT 0.8!); 0.99/0.6124 passes from 0.6 down; unsupported choice never counts.
+      rejectedScores: { judged: 4, supported: { min: 0.55, median: 0.875, max: 0.99 }, useful: { min: 0.612, median: 0.95, max: 0.99 },
+        wouldPassAt: { "0.8": 0, "0.7": 1, "0.6": 2, "0.5": 2 } },
     };
     assert.partialDeepStrictEqual(store.report().funnel, expected);
     assert.partialDeepStrictEqual(extractionReport(store.db), { funnel: expected });
@@ -1790,14 +1799,16 @@ test("each committed chunk records where its candidates stopped, without their t
   } finally { store.close(); }
 });
 
-test("funnel rows expire after 90 days and a chunk that fails is not counted", async t => {
+test("funnel rows expire after 90 days on reads and commits, and failed or unchanged chunks are not counted", async t => {
   const f = await fixture(t);
   const store = new ExtractionStore(f.storePath);
   try {
     store.db.prepare("INSERT INTO extraction_funnel(session_id,processed_at,prompt_version,stats) VALUES('old',?,'v','{}')")
       .run(Date.now() - 91 * 24 * 60 * 60 * 1000);
+    assert.equal(store.report().funnel, undefined, "expired rows are excluded on read even before any new commit");
     store.db.prepare("INSERT INTO extraction_funnel(session_id,processed_at,prompt_version,stats) VALUES('recent',?,'v','{}')")
       .run(Date.now() - 89 * 24 * 60 * 60 * 1000);
+    assert.equal(store.report().funnel?.chunks, 1, "only rows inside the 90-day window are included");
   } finally { store.close(); }
   const run = (validate: Parameters<typeof runExtraction>[0]["validate"], cursor: string) => runExtraction({ config: config(),
     storePath: f.storePath, agentId: "main", agentName: "Bill", sessions: () => [{ ...session, sourceRevision: cursor }], since: 0,
@@ -1809,13 +1820,15 @@ test("funnel rows expire after 90 days and a chunk that fails is not counted", a
   try {
     assert.deepEqual(after.db.prepare("SELECT session_id FROM extraction_funnel ORDER BY id").all().map(row => row.session_id), ["old", "recent"],
       "a failed chunk is uncommitted, so it adds no funnel row and prunes nothing");
+    assert.equal(after.report().funnel?.chunks, 1, "read cutoff still hides expired rows after a failed chunk");
   } finally { after.close(); }
 
   assert.equal((await run(acceptAll, "c1")).accepted, 1);
+  assert.equal((await run(acceptAll, "c1")).unchanged, 1, "unchanged session skips without adding another funnel row");
   const done = new ExtractionStore(f.storePath);
   try {
     assert.deepEqual(done.db.prepare("SELECT session_id FROM extraction_funnel ORDER BY id").all().map(row => row.session_id), ["recent", session.sessionId]);
-    assert.equal(done.report().funnel?.chunks, 2, "a row with no counts is tolerated and still counts as a chunk");
+    assert.equal(done.report().funnel?.chunks, 2, "a row with no counts is tolerated and unchanged reruns do not inflate counts");
     done.db.exec("DROP TABLE extraction_funnel");
     assert.equal("funnel" in extractionReport(done.db), false, "a store without the table reports as before");
   } finally { done.close(); }

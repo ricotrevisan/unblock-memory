@@ -107,7 +107,7 @@ function resolveUtf16Span(state, span, value) {
     return end <= state.length ? span : undefined;
 }
 export const emptyProposalDrops = () => ({
-    returned: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 0, duplicate: 0, overCap: 0,
+    returned: 0, nullAnswer: 0, blank: 0, lowConfidence: 0, unmappedQuote: 0, evidenceLimits: 0, noNewEvidence: 0, duplicate: 0, overCap: 0,
 });
 export async function extractWithDecisionModel(params, budgetedTokens, drops = emptyProposalDrops()) {
     const { maxProposals, maxFactChars, maxQuoteChars, maxEvidencePerProposal } = extractionProposalLimits(params);
@@ -119,8 +119,12 @@ export async function extractWithDecisionModel(params, budgetedTokens, drops = e
         throw new Error("Extraction input exceeds token budget");
     }
     const { answers } = await extractWithModel({ ...params, timeoutMs: params.timeoutMs ?? limits.proposalTimeoutMs }, state, EXTRACTION_FIELDS);
-    if (answers.memories.p_null === 1)
+    const values = answers.memories.value ?? [];
+    drops.returned += values.length;
+    if (answers.memories.p_null === 1) {
+        drops.nullAnswer += values.length;
         return [];
+    }
     const { spans, confidences } = answers.memories;
     const seen = new Set();
     const normalize = (text) => text.trim().replace(/\s+/gu, " ").toLowerCase();
@@ -128,8 +132,6 @@ export async function extractWithDecisionModel(params, budgetedTokens, drops = e
     // Without spans a repeated quote is ambiguous. Bind it to the first fresh message containing it; a repeat may
     // only claim another fresh occurrence by the same speaker and role, never an unrelated speaker's message.
     const matchedWithoutSpan = new Map();
-    const values = answers.memories.value ?? [];
-    drops.returned += values.length;
     for (const [index, value] of values.entries()) {
         const confidence = confidences?.[index];
         if (typeof value !== "string" || !value.trim()) {
@@ -266,7 +268,7 @@ export async function validateExtractedMemories(params) {
             judgments[order] = {
                 accepted: support.choice === "supported" && scores.supported >= thresholds.minSupport &&
                     scores.useful >= thresholds.minRetention,
-                reason: "judged", scores, thresholds,
+                reason: "judged", supportChoice: support.choice, scores, thresholds,
             };
         }
     };

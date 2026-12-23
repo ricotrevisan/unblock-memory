@@ -98,18 +98,19 @@ store with few facts can be explained instead of guessed at. `memory-extract rep
 | --- | --- |
 | `chunks`, `sessions`, `newMessages` | Committed chunks in the window, the sessions they came from, and the new messages they covered |
 | `returned` | Items in the model's answers. `0` across many chunks means the model proposed nothing |
-| `dropped` | Returned items that never became proposals: `blank`, `lowConfidence` (under 0.50), `unmappedQuote` (no quote found in the transcript), `evidenceLimits`, `noNewEvidence` (quotes only from context), `duplicate`, `overCap` (past `maxProposals`) |
+| `dropped` | Returned items that never became proposals: `nullAnswer` (present when `p_null === 1`), `blank`, `lowConfidence` (under 0.50), `unmappedQuote` (no quote found in the transcript), `evidenceLimits`, `noNewEvidence` (quotes only from context), `duplicate`, `overCap` (past `maxProposals`) |
 | `proposed` | Proposals sent to validation |
-| `rejected` | Proposals validation stopped, by the first gate: `invalidEvidence`, `stateTooLarge`, `supportBelowThreshold`, `retentionBelowThreshold`, `notSupported` (scores cleared but the support choice was not `supported`), `evidenceUnavailable` |
+| `rejected` | Proposals validation stopped, by the first gate: `invalidEvidence`, `stateTooLarge`, `notSupported` (support choice was not `supported`), `supportBelowThreshold`, `retentionBelowThreshold`, `evidenceUnavailable` |
 | `accepted`, `written` | Accepted by validation, and stored (the difference is facts already stored) |
-| `rejectedScores` | For judged rejections: `min`/`median`/`max` of the `supported` and `useful` scores, and `wouldPassAt`, the number of threshold rejections that would have been stored had both thresholds been `0.8`, `0.7`, `0.6` or `0.5` |
+| `rejectedScores` | For judged rejections: `min`/`median`/`max` of the `supported` and `useful` scores, and `wouldPassAt`, the number of threshold rejections (computed from unrounded scores with `support.choice === "supported"`) that would have passed validation had both thresholds been `0.8`, `0.7`, `0.6` or `0.5` (storage deduplication still skips already-stored occurrences) |
 
 The funnel holds counts and scores rounded to three decimals. It never holds
 transcript text, quotes or the text of a rejected proposal, and nothing in it can
 be regraded. A chunk is counted in the same transaction that advances its
 checkpoint, so a failed or retried chunk is counted once; a policy change or a
-wider `--since` replays history and counts those chunks again. Rows are kept for
-90 days. `wouldPassAt` is evidence for a deliberate threshold decision, not a
+wider `--since` replays history and counts those chunks again. Reports include
+only the last 90 days; older rows are pruned opportunistically on the next
+committed chunk. `wouldPassAt` is evidence for a deliberate threshold decision, not a
 recommendation: lower a threshold only as described above.
 
 ## Storage, search, and limits

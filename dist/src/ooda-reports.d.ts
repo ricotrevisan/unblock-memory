@@ -25,9 +25,7 @@ export declare function readOodaReport(method: OfflineMethod, env: AgentEnv, con
                 median: number;
                 max: number;
             };
-            wouldPassAt: {
-                [k: string]: number;
-            };
+            wouldPassAt: import("./extraction-store.js").FunnelWhatIfCounts;
         } | undefined;
         since: string;
         until: string;
@@ -37,6 +35,7 @@ export declare function readOodaReport(method: OfflineMethod, env: AgentEnv, con
         newMessages: number;
         returned: number;
         dropped: {
+            nullAnswer: number;
             blank: number;
             lowConfidence: number;
             unmappedQuote: number;

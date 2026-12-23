@@ -37,6 +37,10 @@ export type ValidationRejections = {
 };
 /** `[supported, useful, gate]` of one judged rejection: `s` support, `r` retention, `n` not supported. */
 export type RejectedScore = [supported: number, useful: number, gate: "s" | "r" | "n"];
+/** Thresholds at which the report says how many threshold rejections would have passed validation. */
+export declare const FUNNEL_WHAT_IF_THRESHOLDS: readonly [0.8, 0.7, 0.6, 0.5];
+export type FunnelWhatIfCounts = Record<`${(typeof FUNNEL_WHAT_IF_THRESHOLDS)[number]}`, number>;
+export declare const emptyWouldPassAt: () => FunnelWhatIfCounts;
 /** What one committed chunk did at each stage. Counts and scores only: no transcript, quote or proposal text. */
 export type ExtractionFunnel = {
     newMessages: number;
@@ -44,6 +48,8 @@ export type ExtractionFunnel = {
     proposed: number;
     rejections: ValidationRejections;
     rejectedScores: RejectedScore[];
+    /** Exact hypothetical validation passes computed from unrounded scores and support choice before serialization. */
+    wouldPassAt?: FunnelWhatIfCounts;
     accepted: number;
 };
 export declare class ExtractionLeaseLostError extends Error {
@@ -98,9 +104,7 @@ export declare function extractionReport(db: DatabaseSync, limit?: number, curso
                 median: number;
                 max: number;
             };
-            wouldPassAt: {
-                [k: string]: number;
-            };
+            wouldPassAt: FunnelWhatIfCounts;
         } | undefined;
         since: string;
         until: string;
@@ -110,6 +114,7 @@ export declare function extractionReport(db: DatabaseSync, limit?: number, curso
         newMessages: number;
         returned: number;
         dropped: {
+            nullAnswer: number;
             blank: number;
             lowConfidence: number;
             unmappedQuote: number;
@@ -201,9 +206,7 @@ export declare class ExtractionStore {
                     median: number;
                     max: number;
                 };
-                wouldPassAt: {
-                    [k: string]: number;
-                };
+                wouldPassAt: FunnelWhatIfCounts;
             } | undefined;
             since: string;
             until: string;
@@ -213,6 +216,7 @@ export declare class ExtractionStore {
             newMessages: number;
             returned: number;
             dropped: {
+                nullAnswer: number;
                 blank: number;
                 lowConfidence: number;
                 unmappedQuote: number;

@@ -43,6 +43,8 @@ type ProposeParams = {
 export type ProposalDrops = {
     /** Items in the model's answer, before any filtering. */
     returned: number;
+    /** Items present in an answer suppressed by `p_null === 1`. */
+    nullAnswer: number;
     blank: number;
     lowConfidence: number;
     /** No quote could be located in the transcript for the item. */
@@ -64,6 +66,7 @@ type ValidationJudgment = {
 } | {
     accepted: boolean;
     reason: "judged";
+    supportChoice?: "supported" | "contradicted" | "unsupported";
     scores: {
         supported: number;
         useful: number;
